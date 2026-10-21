@@ -1307,9 +1307,12 @@ at 2.7- to 22-fold their admixture expectation. On pancreas they are
 led by CFTR, the canonical duct gene, which peaks in duct cells at
 acinar interfaces, followed by interface programs of fibroblasts, immune
 cells and endothelial/mural cells. The same screen applied across
-datasets flags inflammatory and myoepithelial contractile programs on
-breast 5K (CCL2, IL6, LIF; MYH11, MYLK, CNN1) and the classic stress and
-chemokine programs on NSCLC (FOS, JUNB, HSPA1A/B, CCL3/4, CXCL2/3).
+datasets flags, on breast 5K, the myoepithelial contractile and
+matrix-interface programs of epithelial cells at stromal and vascular
+borders (MYH11, MYLK, CNN1, MYL9, DST; THBS1, COL4A1, LTBP2) together
+with chemokine and immediate-early genes (CCL19, CXCL9, CXCL10, CXCL2;
+ATF3, FOSL1), and the classic stress and chemokine programs on NSCLC
+(FOS, JUNB, HSPA1A/B, CCL3/4, CXCL2/3).
 
 ## Induced changes across all genes
 
