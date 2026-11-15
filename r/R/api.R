@@ -101,7 +101,11 @@ celladmix_simulate_nsclc <- function(
 #' This step does not load the full transcript table into R memory.
 #'
 #' @param bundle_dir Path to a Xenium bundle directory or directly to an
-#'   `experiment.xenium` manifest.
+#'   `experiment.xenium` manifest, or to an Atera output directory (or its
+#'   `experiment.spatial`). An Atera bundle's Zarr stores are first written as
+#'   Xenium-layout Parquet tables under `<output_dir>/atera_xenium` by the
+#'   Python command `python -m celladmix.atera`, and those tables are reused
+#'   while the Atera files are unchanged.
 #' @param output_dir Optional output/cache directory for cellAdmix artifacts. If
 #'   `NULL`, a temporary output directory is created.
 #' @param analysis_bbox Optional convenience bounding box for a single crop,
@@ -117,6 +121,10 @@ celladmix_simulate_nsclc <- function(
 #' @param keep_non_gene Logical; whether Xenium control/codeword/non-gene
 #'   features should be retained in the input store. The default `FALSE`
 #'   keeps only biological gene features for downstream analysis.
+#' @param feature_classes Optional named character vector `c(feature =
+#'   class)` that sets the class of named features before the bundle's own
+#'   rules: `"gene"` counts a feature as a gene, any other value sets it aside
+#'   as a control of that class.
 #' @param read_cells Logical; whether later native steps should read Xenium cell
 #'   metadata if present.
 #' @param prefer_parquet Logical; whether later native steps should prefer
@@ -135,16 +143,22 @@ celladmix_prepare_xenium <- function(
     min_qv = NULL,
     keep_unassigned = FALSE,
     keep_non_gene = FALSE,
+    feature_classes = NULL,
     read_cells = TRUE,
     prefer_parquet = TRUE
   ) {
+  output_dir <- output_dir %||% .celladmix_default_output_dir()
+  atera_dir <- .celladmix_atera_bundle_dir(bundle_dir)
+  if (!is.null(atera_dir)) {
+    bundle_dir <- .celladmix_atera_xenium_dir(atera_dir, output_dir)
+  }
   manifest_path <- if (dir.exists(bundle_dir)) {
     file.path(bundle_dir, "experiment.xenium")
   } else {
     bundle_dir
   }
   if (!file.exists(manifest_path)) {
-    stop("Could not find experiment.xenium at ", manifest_path)
+    stop("Could not find experiment.xenium or experiment.spatial at ", bundle_dir)
   }
 
   if (!is.null(analysis_bbox) && is.null(analysis_crops)) {
@@ -158,7 +172,6 @@ celladmix_prepare_xenium <- function(
   }
   crops <- .celladmix_normalize_crops(analysis_crops)
 
-  output_dir <- output_dir %||% .celladmix_default_output_dir()
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   annotations_dir <- file.path(output_dir, "annotations")
   runs_dir <- file.path(output_dir, "runs")
@@ -167,12 +180,20 @@ celladmix_prepare_xenium <- function(
 
   probe <- .celladmix_probe_xenium(manifest_path)
   warnings <- .celladmix_prepare_warning_messages(probe)
+  panel <- .celladmix_xenium_panel_controls(manifest_path)
+  panel <- panel[!names(panel) %in% names(feature_classes)]
+  if (length(panel)) {
+    message("The gene panel lists ", length(panel), " controls under gene-like names, set aside as ",
+      paste(sort(unique(panel)), collapse = ", "), ": ", paste(sort(names(panel)), collapse = ", "),
+      " (features() lists every feature's class; feature_classes= overrides it)")
+  }
   prep <- .celladmix_make_prep_object(list(
     project_dir = output_dir,
     source = list(
       type = "xenium",
       bundle_dir = probe$bundle_dir,
-      manifest_path = probe$manifest_path
+      manifest_path = probe$manifest_path,
+      atera_dir = atera_dir
     ),
     crops = crops,
     defaults = list(
@@ -181,6 +202,7 @@ celladmix_prepare_xenium <- function(
       min_qv = if (is.null(min_qv)) NA_real_ else min_qv,
       keep_unassigned = keep_unassigned,
       keep_non_gene = keep_non_gene,
+      feature_classes = as.list(.celladmix_feature_classes_arg(feature_classes)),
       read_cells = read_cells,
       prefer_parquet = prefer_parquet
     ),
@@ -407,6 +429,7 @@ celladmix_store <- function(
       min_qv = prep$defaults$min_qv,
       keep_unassigned = prep$defaults$keep_unassigned,
       keep_non_gene = prep$defaults$keep_non_gene %||% FALSE,
+      feature_classes = prep$defaults$feature_classes,
       read_cells = prep$defaults$read_cells,
       prefer_parquet = prep$defaults$prefer_parquet,
       store_dir = store_dir,
@@ -845,9 +868,26 @@ celladmix_cluster_cells <- function(
     nmf_n_runs = NA_integer_, nmf_train_max_rows = 10000L,
     nmf_min_molecules = 10L, num_threads = 1L,
     tile_size = 100, parquet_row_group_size = 65536L, report_ncv_umap = FALSE,
-    seed = 1L, verbose = FALSE, annotation_hash = NULL, nmf_fixed_h = NULL) {
+    seed = 1L, verbose = FALSE, annotation_hash = NULL, nmf_fixed_h = NULL,
+    nmf_fixed_h_members = NULL) {
   if (!inherits(prep, "celladmix_prep")) {
     stop(".celladmix_fit_prep() expects a celladmix_prep object")
+  }
+  if (!is.null(nmf_fixed_h_members)) {
+    if (is.null(nmf_fixed_h)) {
+      stop("nmf_fixed_h_members requires nmf_fixed_h")
+    }
+    # Members share the fixed profiles' gene columns and factor count.
+    nmf_fixed_h_members <- lapply(nmf_fixed_h_members, function(member) {
+      member <- as.matrix(member)
+      if (nrow(member) != nrow(nmf_fixed_h)) {
+        stop("every nmf_fixed_h_members matrix must have as many factors as nmf_fixed_h")
+      }
+      if (is.null(colnames(member)) || !all(colnames(nmf_fixed_h) %in% colnames(member))) {
+        stop("every nmf_fixed_h_members matrix must carry the gene columns of nmf_fixed_h")
+      }
+      member[, colnames(nmf_fixed_h), drop = FALSE]
+    })
   }
 
   nmf_init <- match.arg(nmf_init)
@@ -890,7 +930,8 @@ celladmix_cluster_cells <- function(
       report_ncv_umap = report_ncv_umap,
       verbose = verbose,
       nmf_fixed_h = nmf_fixed_h,
-      nmf_fixed_h_genes = if (is.null(nmf_fixed_h)) NULL else colnames(nmf_fixed_h)
+      nmf_fixed_h_genes = if (is.null(nmf_fixed_h)) NULL else colnames(nmf_fixed_h),
+      nmf_fixed_h_members = nmf_fixed_h_members
     ),
     class = "celladmix_run"
   )
@@ -966,6 +1007,14 @@ celladmix_cluster_cells <- function(
 #' @param seed Integer RNG seed.
 #' @param verbose Logical; if `TRUE`, emit `[INFO]` fit-stage progress messages
 #'   from the native backend.
+#' @param nmf_fixed_h Optional factor-by-gene profile matrix with gene column
+#'   names. When supplied no factorization is run: the profiles are fixed and
+#'   every molecule is labeled against them (fixed-profile projection), in the
+#'   given factor order.
+#' @param nmf_fixed_h_members Optional list of profile matrices shaped like
+#'   `nmf_fixed_h` (same factor count and gene columns) that become the run's
+#'   ensemble member pool behind the fixed profiles, so the molecule-vote
+#'   correction is available on a fixed-profile run.
 #'
 #' @return A persisted `celladmix_run` object.
 #' @keywords internal
@@ -979,7 +1028,8 @@ celladmix_fit <- function(
     molecule_scoring = c("gene_loadings", "ncv_projection", "auto"), nmf_n_runs = NA_integer_,
     nmf_train_max_rows = 10000L, nmf_min_molecules = 10L, num_threads = 1L,
     tile_size = 100, parquet_row_group_size = 65536L, report_ncv_umap = FALSE, seed = 1L,
-    verbose = FALSE, annotation_hash = NULL, nmf_fixed_h = NULL) {
+    verbose = FALSE, annotation_hash = NULL, nmf_fixed_h = NULL,
+    nmf_fixed_h_members = NULL) {
   nmf_init <- match.arg(nmf_init)
   nmf_variant <- match.arg(nmf_variant)
   molecule_scoring <- match.arg(molecule_scoring)
@@ -993,7 +1043,8 @@ celladmix_fit <- function(
     num_threads = num_threads, tile_size = tile_size,
     parquet_row_group_size = parquet_row_group_size, report_ncv_umap = report_ncv_umap,
     annotation_hash = annotation_hash,
-    seed = seed, verbose = verbose, nmf_fixed_h = nmf_fixed_h)
+    seed = seed, verbose = verbose, nmf_fixed_h = nmf_fixed_h,
+    nmf_fixed_h_members = nmf_fixed_h_members)
 }
 
 #' Read a Persisted cellAdmix Run
@@ -3035,6 +3086,10 @@ celladmix_plot_coherence_heatmap <- function(
 #'   least `min_votes` member labelings remove them.
 #' @param min_votes Minimum number of member votes required to remove a
 #'   molecule.
+#' @param limit Optional list with `cell_ids`, `genes`, `amounts`, `scale`
+#'   and `seed`: the removal in every cell and gene is capped at `scale`
+#'   times the amount (rounded stochastically), the molecules with the
+#'   fewest votes restored first.
 #'
 #' @return A `celladmix_correction_run` object.
 #' @keywords internal
@@ -3047,7 +3102,8 @@ celladmix_correct <- function(
     annotation_col = c("merged_annotation", "cell_type", "cluster_label", "cluster"),
     cell_id_col = "cell_id",
     rule_member = NULL,
-    min_votes = 1L
+    min_votes = 1L,
+    limit = NULL
   ) {
   if (!inherits(run, "celladmix_run")) {
     stop("celladmix_correct() expects a celladmix_run")
@@ -3061,7 +3117,7 @@ celladmix_correct <- function(
   out_dir <- out_dir %||% file.path(run$paths$corrected_dir, paste0("corrected_", format(Sys.time(), "%Y%m%d_%H%M%S")))
   .celladmix_make_run_object(
     .celladmix_correct_run(run$path, rules, out_dir = out_dir, cell_types = cell_types,
-      rule_member = rule_member, min_votes = min_votes),
+      rule_member = rule_member, min_votes = min_votes, limit = limit),
     class = "celladmix_correction_run"
   )
 }
@@ -3193,6 +3249,538 @@ celladmix_plot_molecule_removal <- function(
       ylab = "Fraction removed", main = title %||% "Fraction of molecules removed")
   }
   invisible(plot_df)
+}
+
+#' Plot the Fraction of Molecules Removed per Cell
+#'
+#' Draws the distribution of the fraction of molecules removed per cell, one
+#' density per cell type as a horizontal row, with the type's median (solid
+#' tick) and mean (dashed tick) and its number of cells. Rows are ordered by
+#' the median, the most affected type at the top. The density is reflected at
+#' 0 and 1 so that mass at the ends is not smeared outside the range. A
+#' second mode near 1 is the cells that are mostly foreign material,
+#' mislabeled or overrun by their neighbors; with `threshold` set, a dotted
+#' line marks it and each row states the share of the type's cells above it.
+#'
+#' @param summary A per-cell table with `fraction_removed` and the column
+#'   `by`, as `cell_summary()` of a generative model or of its correction
+#'   gives it.
+#' @param by The column that groups the rows: `"cell_type"` for the audit's
+#'   types, `"label"` for the finer labels of a two-level fit.
+#' @param bandwidth Kernel width, in units of the fraction.
+#' @param min_cells Types with fewer cells are left out.
+#' @param threshold Optional fraction to mark, with the share of each type's
+#'   cells above it.
+#'
+#' @return A `ggplot2` object.
+#' @export
+celladmix_plot_removed_fraction <- function(summary, by = c("cell_type", "label"),
+                                            bandwidth = 0.03, min_cells = 20L,
+                                            threshold = NULL) {
+  .celladmix_require_ggplot2()
+  by <- match.arg(by)
+  if (!is.data.frame(summary) || !all(c(by, "fraction_removed") %in% names(summary))) {
+    stop("summary must be a per-cell table with fraction_removed and ", by)
+  }
+  d <- summary[!is.na(summary[[by]]), , drop = FALSE]
+  d[[by]] <- as.character(d[[by]])
+  sizes <- table(d[[by]])
+  d <- d[d[[by]] %in% names(sizes)[sizes >= min_cells], , drop = FALSE]
+  if (nrow(d) == 0L) {
+    return(.celladmix_empty_plot("No cell type with enough cells"))
+  }
+  medians <- tapply(d$fraction_removed, d[[by]], stats::median)
+  order_types <- names(sort(medians))             # bottom to top
+  grid <- seq(0, 1, length.out = 301L)
+  rows <- list(); marks <- list(); notes <- list()
+  for (k in seq_along(order_types)) {
+    type <- order_types[[k]]
+    x <- pmin(pmax(d$fraction_removed[d[[by]] == type], 0), 1)
+    if (stats::sd(x) > 1e-6) {
+      f <- stats::density(c(x, -x, 2 - x), bw = bandwidth, from = 0, to = 1, n = 301L)
+      dens <- 3 * f$y
+    } else {
+      dens <- exp(-0.5 * ((grid - mean(x)) / bandwidth)^2)
+    }
+    height <- 0.85 * dens / max(max(dens), 1e-12)
+    rows[[k]] <- data.frame(type = type, x = grid, ymin = k - 1, ymax = k - 1 + height)
+    med <- stats::median(x); mu <- mean(x)
+    at <- function(v) 0.85 * stats::approx(grid, dens, v)$y / max(max(dens), 1e-12)
+    marks[[k]] <- data.frame(type = type, x = c(med, mu), y0 = k - 1,
+      y1 = k - 1 + c(at(med), at(mu)), stat = c("median", "mean"))
+    note <- sprintf("n=%s  median %.2f  mean %.2f", format(length(x), big.mark = ","), med, mu)
+    if (!is.null(threshold)) {
+      note <- sprintf("%s  >%.2f: %.1f%%", note, threshold, 100 * mean(x > threshold))
+    }
+    notes[[k]] <- data.frame(type = type, y = k - 1 + 0.05, note = note)
+  }
+  rows <- do.call(rbind, rows); marks <- do.call(rbind, marks); notes <- do.call(rbind, notes)
+  p <- ggplot2::ggplot() +
+    ggplot2::geom_ribbon(data = rows, ggplot2::aes(x = x, ymin = ymin, ymax = ymax, group = type),
+      fill = "#4e79a7", alpha = 0.55) +
+    ggplot2::geom_line(data = rows, ggplot2::aes(x = x, y = ymax, group = type),
+      color = "#2f4b6e", linewidth = 0.3) +
+    ggplot2::geom_segment(data = marks, ggplot2::aes(x = x, xend = x, y = y0, yend = y1,
+      linetype = stat), color = "black", linewidth = 0.5) +
+    ggplot2::geom_text(data = notes, ggplot2::aes(x = 1.02, y = y, label = note),
+      hjust = 0, vjust = 0, size = 2.3, color = "#333333") +
+    ggplot2::scale_linetype_manual(values = c(median = "solid", mean = "22"), name = NULL) +
+    ggplot2::scale_y_continuous(breaks = seq_along(order_types) - 1, labels = order_types,
+      expand = ggplot2::expansion(add = 0.1)) +
+    ggplot2::scale_x_continuous(breaks = seq(0, 1, 0.2), expand = ggplot2::expansion(add = 0)) +
+    ggplot2::coord_cartesian(xlim = c(0, 1), clip = "off") +
+    ggplot2::labs(x = "fraction of the cell's molecules removed", y = NULL) +
+    ggplot2::theme_classic(base_size = 10) +
+    ggplot2::theme(legend.position = "top", axis.line.y = ggplot2::element_blank(),
+      axis.ticks.y = ggplot2::element_blank(),
+      plot.margin = ggplot2::margin(5.5, 190, 5.5, 5.5, unit = "pt"))
+  if (!is.null(threshold)) {
+    p <- p + ggplot2::geom_vline(xintercept = threshold, color = "#7f7f7f",
+      linewidth = 0.4, linetype = "dotted")
+  }
+  p
+}
+
+.celladmix_decisions <- function(pairs, owners, induced, profiles = list(), owners2 = NULL) {
+  rownames(pairs) <- NULL
+  rownames(induced) <- NULL
+  if (is.null(owners2)) owners2 <- stats::setNames(rep(NA_character_, length(owners)), names(owners))
+  structure(list(pairs = pairs, owners = owners, owners2 = owners2, induced = induced, profiles = profiles),
+    class = "celladmix_decisions")
+}
+
+#' @export
+print.celladmix_decisions <- function(x, ...) {
+  cat(sprintf("celladmix_decisions: %d pairs, %d owned genes (%d contested), %d induced grants, %d profiles\n",
+    nrow(x$pairs), sum(!is.na(x$owners)), sum(!is.na(x$owners2)), nrow(x$induced), length(x$profiles)))
+  invisible(x)
+}
+
+#' @export
+summary.celladmix_decisions <- function(object, ...) {
+  one <- function(df) if (nrow(df)) sum(lengths(df$samples) == 1L) else 0L
+  data.frame(
+    decision = c("pairs", "owned genes", "contested genes", "induced grants"),
+    n = c(nrow(object$pairs), sum(!is.na(object$owners)), sum(!is.na(object$owners2)), nrow(object$induced)),
+    from_one_sample = c(one(object$pairs), 0L, 0L, one(object$induced)),
+    stringsAsFactors = FALSE)
+}
+
+#' Contested Genes of a Decision Set
+#'
+#' The genes a `celladmix_decisions` object assigns to two ownership groups
+#' (`gene`, `owner`, `co_owner`), untouchable in both; see
+#' [celladmix_pool_decisions()] and the fit's `owner_margin`.
+#' @param decisions A `celladmix_decisions` object.
+#' @return A data frame with one row per contested gene.
+#' @export
+celladmix_contested_genes <- function(decisions) {
+  both <- !is.na(decisions$owners2)
+  data.frame(gene = names(decisions$owners)[both], owner = unname(decisions$owners[both]),
+    co_owner = unname(decisions$owners2[both]), stringsAsFactors = FALSE)
+}
+
+#' Align the Association Test Across Samples
+#'
+#' The table `responses()` of a [CellAdmixCollectionGenerativeModel] returns,
+#' aligned with one row per (target, neighboring type, gene) and the samples
+#' as columns, for one value (the rate per neighbor by default; `contact_se`,
+#' `z`, `removed_fraction` or `mean_neighbors` likewise): the input of a
+#' comparison across samples, NA where a sample has no estimate.
+#' @param responses The table `responses()` returned.
+#' @param value The column to align.
+#' @return A data frame with `target`, `source`, `gene` and one column per sample.
+#' @export
+celladmix_influence_table <- function(responses, value = "contact_rate") {
+  keep <- responses[, c("target", "source", "gene", "sample", value)]
+  out <- stats::reshape(keep, idvar = c("target", "source", "gene"), timevar = "sample", direction = "wide")
+  names(out) <- sub(paste0("^", value, "\\."), "", names(out))
+  rownames(out) <- NULL
+  out
+}
+
+#' Pool the Decisions of Generative Fits Across Samples
+#'
+#' The decisions of a generative fit that several samples of one tissue
+#' share when they are fitted alike: the pairs with their marker pool and
+#' strict genes, the owner of every gene at the ownership level, and the
+#' genes granted to each pair's induced term. Every fitted model carries the
+#' decisions it used as `model$decisions`; this function makes one set from
+#' the models of several samples, and `audit$fit_generative(decisions = ...)`
+#' fits a sample with it: the pairs are fitted wherever both types exist,
+#' the owners replace the fit's own ownership for the genes they name, and
+#' the granted genes keep in each pair the part of their excess the
+#' transfer profile does not explain, as genes the pair's own screen selects
+#' do. The amounts (doses, per-cell fractions) stay the sample's own, and so
+#' do the source profiles unless `profiles = TRUE` adds each pair's fitted
+#' profile averaged over the samples (each sample's molecule count as its
+#' weight), with which the pair is then fitted in every sample in place of
+#' the profile measured on its bordering cells.
+#'
+#' @param models A named list of `CellAdmixGenerativeModel` objects, one per
+#'   sample, fitted at the same levels (`program_types`, `owner_types`).
+#' @param profiles Whether the set carries the pooled source profiles.
+#' @param owner_margin `"samples"`: a gene the models' own fits assign to
+#'   different owners is contested when the disagreeing samples hold at
+#'   least `quorum` of the gene's molecules (each sample's vote weighted by
+#'   its molecules of the gene), the pooled owner and the other owner with
+#'   the most molecules behind it both owning it (`owners2`), untouchable
+#'   in both. A number above 1 instead contests every gene whose
+#'   second-highest level over the pooled profiles reaches the highest
+#'   divided by the margin; 1 keeps one owner per gene.
+#' @param quorum The share of a gene's molecules the disagreeing samples
+#'   must hold for the gene to be contested under `"samples"`.
+#' @return A `celladmix_decisions` object: `pairs` (a data frame with
+#'   `source`, `target`, the list columns `pool` and `strict` of gene names,
+#'   and `samples`, the samples whose own fit has the pair), `owners` (a
+#'   character vector of owner labels named by gene) and `induced` (a data
+#'   frame with `source`, `target`, `gene` and `samples`). The pairs are the
+#'   union of the models' pairs, each with the union of the marker pools and
+#'   the strict genes common to the samples that have the pair; every gene's
+#'   owner is the label with the gene's highest level over the samples'
+#'   cells together (the fit's own rule on the pooled profiles); the grants
+#'   are the union of the genes the models' screens selected; `profiles` (a
+#'   list named "<source> -> <target>" of gene shares) is empty unless asked.
+#' @export
+celladmix_pool_decisions <- function(models, profiles = FALSE, owner_margin = 1, quorum = 0.2) {
+  if (!is.list(models) || !length(models)) stop("models must be a non-empty list of generative models")
+  if (is.null(names(models))) names(models) <- as.character(seq_along(models))
+  for (m in models) {
+    if (!inherits(m, "CellAdmixGenerativeModel") || is.null(m$decisions)) {
+      stop("every element of models must be a fitted CellAdmixGenerativeModel")
+    }
+  }
+  gene_order <- rownames(models[[1]]$owner_profiles())
+  ordered <- function(g) g[order(match(g, gene_order))]
+  pool_of <- list(); strict_of <- list(); samples_of <- list()
+  for (s in names(models)) {
+    pr <- models[[s]]$decisions$pairs
+    for (i in seq_len(nrow(pr))) {
+      key <- paste(pr$source[[i]], pr$target[[i]], sep = "\r")
+      pool_of[[key]] <- union(pool_of[[key]], pr$pool[[i]])
+      strict_of[[key]] <- if (is.null(strict_of[[key]])) pr$strict[[i]] else intersect(strict_of[[key]], pr$strict[[i]])
+      samples_of[[key]] <- c(samples_of[[key]], s)
+    }
+  }
+  keys <- as.character(sort(names(pool_of)))
+  st <- strsplit(keys, "\r", fixed = TRUE)
+  pairs <- data.frame(source = vapply(st, `[[`, "", 1), target = vapply(st, `[[`, "", 2), stringsAsFactors = FALSE)
+  pairs$pool <- lapply(keys, function(k) ordered(pool_of[[k]]))
+  pairs$strict <- lapply(keys, function(k) ordered(strict_of[[k]]))
+  pairs$samples <- lapply(keys, function(k) samples_of[[k]])
+  # owners: the fit's rule on the pooled profiles of the ownership level
+  counts <- list(); totals <- list(); typed_molecules <- list()
+  for (s in names(models)) {
+    m <- models[[s]]
+    prof <- m$owner_profiles()
+    typed_molecules[[s]] <- stats::setNames(rowSums(prof), rownames(prof))
+    for (l in colnames(prof)) {
+      v <- stats::setNames(prof[, l], rownames(prof))
+      if (is.null(counts[[l]])) {
+        counts[[l]] <- v
+      } else {
+        genes <- union(names(counts[[l]]), names(v))
+        a <- counts[[l]][genes]; a[is.na(a)] <- 0
+        b <- v[genes]; b[is.na(b)] <- 0
+        counts[[l]] <- stats::setNames(a + b, genes)
+      }
+      totals[[l]] <- (totals[[l]] %||% 0) + sum(v)
+    }
+  }
+  labs <- sort(names(counts))
+  if (length(labs)) {
+    genes <- Reduce(union, lapply(counts, names))
+    cpm <- sapply(labs, function(l) {
+      v <- counts[[l]][genes]; v[is.na(v)] <- 0
+      v * 1e6 / max(totals[[l]], 1)
+    })
+    cpm <- matrix(cpm, nrow = length(genes), dimnames = list(genes, labs))
+    first <- max.col(cpm, ties.method = "first")
+    best <- cpm[cbind(seq_along(genes), first)]
+    owners <- stats::setNames(labs[first], genes)
+    owners[best <= 0] <- NA_character_
+    owners2 <- stats::setNames(rep(NA_character_, length(genes)), genes)
+    if (identical(owner_margin, "samples")) {
+      # contested where the samples' own fits disagree with the pooled
+      # owner, each sample's vote weighted by its molecules of the gene,
+      # and the disagreeing votes reaching the quorum of the gene's total
+      votes <- list(); total <- stats::setNames(rep(0, length(genes)), genes)
+      for (s in names(models)) {
+        mol <- typed_molecules[[s]][genes]; mol[is.na(mol)] <- 0
+        total <- total + mol
+        own <- models[[s]]$decisions$owners[genes]
+        differs <- !is.na(own) & !is.na(owners) & own != owners
+        for (g in genes[differs]) {
+          votes[[g]][[own[[g]]]] <- (votes[[g]][[own[[g]]]] %||% 0) + mol[[g]]
+        }
+      }
+      for (g in names(votes)) {
+        v <- unlist(votes[[g]])
+        if (sum(v) >= quorum * max(total[[g]], 1)) owners2[[g]] <- names(v)[which.max(v)]
+      }
+    } else if (as.numeric(owner_margin) > 1 && length(labs) > 1) {
+      owner_margin <- as.numeric(owner_margin)
+      rest <- cpm
+      rest[cbind(seq_along(genes), first)] <- -Inf
+      second_i <- max.col(rest, ties.method = "first")
+      second <- rest[cbind(seq_along(genes), second_i)]
+      contested <- second > 0 & second * owner_margin >= best
+      owners2[contested] <- labs[second_i[contested]]
+    }
+  } else {
+    owners <- stats::setNames(character(0), character(0))
+    owners2 <- NULL
+  }
+  # induced grants: the union of the screens' selections
+  grants <- list()
+  for (s in names(models)) {
+    ind <- models[[s]]$decisions$induced
+    for (i in seq_len(nrow(ind))) {
+      key <- paste(ind$source[[i]], ind$target[[i]], ind$gene[[i]], sep = "\r")
+      grants[[key]] <- c(grants[[key]], s)
+    }
+  }
+  keys <- as.character(sort(names(grants)))
+  st <- strsplit(keys, "\r", fixed = TRUE)
+  induced <- data.frame(source = vapply(st, `[[`, "", 1), target = vapply(st, `[[`, "", 2),
+    gene = vapply(st, `[[`, "", 3), stringsAsFactors = FALSE)
+  induced$samples <- lapply(keys, function(k) grants[[k]])
+  pooled_profiles <- list()
+  if (isTRUE(profiles)) {
+    acc <- list(); wsum <- list()
+    for (m in models) {
+      weight <- sum(m$owner_profiles())
+      fitted <- m$pair_profiles()
+      for (key in names(fitted)) {
+        v <- fitted[[key]]
+        if (sum(v) <= 0) next
+        v <- v / sum(v) * weight
+        if (is.null(acc[[key]])) {
+          acc[[key]] <- v
+        } else {
+          genes <- union(names(acc[[key]]), names(v))
+          a <- acc[[key]][genes]; a[is.na(a)] <- 0
+          b <- v[genes]; b[is.na(b)] <- 0
+          acc[[key]] <- stats::setNames(a + b, genes)
+        }
+        wsum[[key]] <- (wsum[[key]] %||% 0) + weight
+      }
+    }
+    pooled_profiles <- lapply(stats::setNames(names(acc), names(acc)), function(k) acc[[k]] / wsum[[k]])
+  }
+  .celladmix_decisions(pairs, owners, induced, pooled_profiles, owners2 = owners2)
+}
+
+#' Share the Expression Programs of Generative Fits Across Samples
+#'
+#' The expression programs of several fits of one tissue as one set per
+#' type, for refitting every sample with the same programs (the
+#' collection's `fit_generative()`). Per type, the set
+#' is the union of the samples' fitted programs, genes matched by name;
+#' when it holds more than `max_programs` programs, the two closest (by
+#' total-variation distance) are repeatedly replaced by their mean until
+#' it fits.
+#'
+#' @param models A named list of `CellAdmixGenerativeModel` objects, one per
+#'   sample (the fits with pooled decisions).
+#' @param max_programs The largest number of programs a type keeps.
+#' @return A list named by type of matrices, programs (rows, each a
+#'   distribution over genes) by genes (columns, the union of the samples'
+#'   genes, 0 where a sample lacks a gene).
+#' @export
+celladmix_share_programs <- function(models, max_programs = 24L) {
+  if (!is.list(models) || !length(models)) stop("models must be a non-empty list of generative models")
+  if (max_programs < 1) stop("max_programs must be at least 1")
+  progs <- lapply(models, function(m) m$programs())
+  genes <- unique(unlist(lapply(progs, function(p) unlist(lapply(p, colnames)))))
+  types <- unique(unlist(lapply(progs, names)))
+  out <- list()
+  for (t in types) {
+    rows <- list()
+    for (p in progs) {
+      if (is.null(p[[t]])) next
+      m <- matrix(0, nrow(p[[t]]), length(genes), dimnames = list(NULL, genes))
+      m[, colnames(p[[t]])] <- p[[t]]
+      rows[[length(rows) + 1L]] <- m
+    }
+    P <- do.call(rbind, rows)
+    P <- P[rowSums(P) > 0, , drop = FALSE]
+    P <- P / rowSums(P)
+    weight <- rep(1, nrow(P))
+    while (nrow(P) > max_programs) {
+      # merge the closest pair, each program weighted by the number of programs it already holds
+      d <- 0.5 * as.matrix(stats::dist(P, method = "manhattan"))
+      diag(d) <- Inf
+      ij <- which(d == min(d), arr.ind = TRUE)[1, ]
+      i <- ij[1]; j <- ij[2]
+      merged <- (weight[i] * P[i, ] + weight[j] * P[j, ]) / (weight[i] + weight[j])
+      keep <- setdiff(seq_len(nrow(P)), c(i, j))
+      P <- rbind(P[keep, , drop = FALSE], merged)
+      weight <- c(weight[keep], weight[i] + weight[j])
+    }
+    rownames(P) <- NULL
+    out[[t]] <- P
+  }
+  out
+}
+
+#' Arrange the Labels of an Annotation by Their Expression Distance
+#'
+#' The labels of one annotation arranged by the distance between their pooled
+#' expression profiles, with the sets of labels the admixture model cannot
+#' tell apart. The model takes each label's pooled profile as what its cells
+#' express, so two labels whose profiles are nearly the same are one type to
+#' it: either two names for one population, to be given one label or one
+#' source type, or a population made largely of another's material, which
+#' keeps its label.
+#'
+#' The distance is the total variation between two profiles, half the summed
+#' absolute difference of the share of molecules per gene: the fraction of a
+#' label's molecules that would have to move between genes to turn its
+#' profile into the other's. The tree joins labels by average linkage, and
+#' every branch that lies entirely under `threshold` is colored as a set, its
+#' labels with it. The
+#' gray band is the median distance between two random halves of one label,
+#' the part of a distance that is sampling noise.
+#'
+#' @param counts A gene-by-cell sparse count matrix with cell ids as column
+#'   names.
+#' @param labels A character vector or factor of labels named by cell id;
+#'   cells without a label are ignored.
+#' @param levels Optional named list of coarser annotations of the same
+#'   cells, in the same form, from the coarsest to the finest; each is drawn
+#'   as a colored strip beside the labels showing the value most of a label's
+#'   cells carry there, the finest nearest the labels.
+#' @param threshold Labels closer than this are one type to the model; the
+#'   value of the generative fit's `close_types_tv`.
+#' @param seed Seed of the random split of each label into halves.
+#'
+#' @return A `ggplot2` object.
+#' @export
+celladmix_plot_annotation_tree <- function(counts, labels, levels = NULL,
+                                           threshold = 0.15, seed = 0L) {
+  .celladmix_require_ggplot2()
+  labels <- .celladmix_cell_labels(labels, "labels")
+  cells <- colnames(counts)
+  if (is.null(cells)) stop("counts must carry cell ids as column names")
+  lab <- labels[cells]
+  lab[is.na(lab) | lab == ""] <- NA
+  types <- sort(unique(lab[!is.na(lab)]))
+  k <- length(types)
+  if (k < 2L) stop("plot_annotation_tree needs at least two labels")
+  idx <- match(lab, types)
+  labeled <- which(!is.na(idx))
+  profiles <- function(w) {
+    W <- Matrix::sparseMatrix(i = labeled, j = idx[labeled], x = w[labeled],
+      dims = c(length(cells), k))
+    P <- as.matrix(counts %*% W)
+    sweep(P, 2, pmax(colSums(P), 1), "/")
+  }
+  P <- profiles(rep(1, length(cells)))
+  D <- matrix(0, k, k)
+  for (i in seq_len(k - 1L)) for (j in (i + 1L):k) {
+    D[i, j] <- D[j, i] <- 0.5 * sum(abs(P[, i] - P[, j]))
+  }
+  set.seed(seed)
+  half <- stats::runif(length(cells)) < 0.5
+  noise <- stats::median(0.5 * colSums(abs(profiles(as.numeric(half)) -
+    profiles(as.numeric(!half)))))
+  hc <- stats::hclust(stats::as.dist(D), method = "average")
+  order <- hc$order
+  ypos <- match(seq_len(k), order)
+  flat <- stats::cutree(hc, h = threshold)
+  set_ids <- unique(flat[order][tabulate(flat, nbins = max(flat))[flat[order]] >= 2L])
+  set_of <- ifelse(flat %in% set_ids, paste("set", match(flat, set_ids)), "none")
+  # coordinates of the merges: leaves at x = 0, joins at their distance
+  nx <- numeric(k - 1L); ny <- numeric(k - 1L); members <- vector("list", k - 1L)
+  child <- function(m) {
+    if (m < 0) list(x = 0, y = ypos[-m], members = -m)
+    else list(x = nx[m], y = ny[m], members = members[[m]])
+  }
+  segs <- list()
+  for (r in seq_len(k - 1L)) {
+    a <- child(hc$merge[r, 1]); b <- child(hc$merge[r, 2]); h <- hc$height[r]
+    nx[r] <- h; ny[r] <- (a$y + b$y) / 2; members[[r]] <- c(a$members, b$members)
+    sets <- unique(set_of[members[[r]]])
+    col <- if (length(sets) == 1L && sets != "none") sets else "none"
+    segs[[r]] <- data.frame(x = c(a$x, b$x, h), xend = c(h, h, h),
+      y = c(a$y, b$y, a$y), yend = c(a$y, b$y, b$y), set = col)
+  }
+  segs <- do.call(rbind, segs)
+  xmax <- max(D) * 1.06
+  strip_w <- 0.04 * xmax; gap <- 0.014 * xmax
+  strips <- NULL; strip_names <- NULL; keys <- character(0); fills <- character(0)
+  strip_colors <- c("#8dd3c7", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69",
+    "#fccde5", "#bc80bd", "#ccebc5", "#ffed6f", "#a6cee3", "#b2df8a", "#fb9a99",
+    "#fdbf6f", "#cab2d6", "#1f78b4", "#33a02c", "#e31a1c", "#ff7f00", "#6a3d9a")
+  if (length(levels)) {
+    if (is.null(names(levels))) stop("levels must be a named list")
+    used <- 0L
+    for (li in seq_along(levels)) {
+      name <- names(levels)[[li]]
+      up <- .celladmix_cell_labels(levels[[li]], name)[cells]
+      ok <- labeled[!is.na(up[labeled])]
+      ct <- table(lab[ok], up[ok])
+      major <- colnames(ct)[max.col(ct, ties.method = "first")]
+      names(major) <- rownames(ct)
+      cats <- sort(unique(major))
+      key <- paste0(name, ": ", major[types])
+      keys <- c(keys, paste0(name, ": ", cats))
+      fills <- c(fills, strip_colors[((used + seq_along(cats) - 1L) %% length(strip_colors)) + 1L])
+      used <- used + length(cats)
+      pos <- length(levels) - li + 1L          # the finest level nearest the labels
+      x0 <- -pos * (strip_w + gap)
+      strips <- rbind(strips, data.frame(xmin = x0, xmax = x0 + strip_w,
+        ymin = ypos - 0.5, ymax = ypos + 0.5, key = key)[!is.na(major[types]), ])
+      strip_names <- rbind(strip_names, data.frame(x = x0 + strip_w / 2, y = k + 0.7, name = name))
+    }
+  }
+  xl <- -length(levels) * (strip_w + gap) - 0.01 * xmax
+  set_colors <- c("#0072B2", "#D55E00", "#009E73", "#C0399A", "#8C6D00", "#6F4CBF")
+  set_values <- c(none = "#9a9a9a", ink = "#222222")
+  if (length(set_ids)) {
+    set_values <- c(stats::setNames(set_colors[((seq_along(set_ids) - 1L) %% 6L) + 1L],
+      paste("set", seq_along(set_ids))), set_values)
+  }
+  step <- if (xmax > 0.35) 0.1 else 0.05
+  leaf_text <- data.frame(x = xl, y = ypos, label = types,
+    set = ifelse(set_of == "none", "ink", set_of))
+  left_margin <- 4.2 * max(nchar(leaf_text$label)) + 6
+  p <- ggplot2::ggplot() +
+    ggplot2::annotate("rect", xmin = 0, xmax = noise, ymin = -Inf, ymax = Inf,
+      fill = "#000000", alpha = 0.06) +
+    ggplot2::geom_segment(data = segs, ggplot2::aes(x = x, xend = xend, y = y, yend = yend,
+      color = set), linewidth = 0.45, lineend = "butt") +
+    ggplot2::geom_vline(xintercept = threshold, color = "#c0392b", linewidth = 0.4,
+      linetype = "dashed") +
+    ggplot2::geom_text(data = leaf_text, ggplot2::aes(x = x, y = y, label = label, color = set),
+      hjust = 1, size = 2.8) +
+    ggplot2::scale_color_manual(values = set_values, guide = "none") +
+    ggplot2::scale_y_continuous(breaks = NULL,
+      expand = ggplot2::expansion(add = c(0.7, if (length(levels)) 1.0 else 0.4))) +
+    ggplot2::scale_x_continuous(breaks = seq(0, xmax, by = step)) +
+    ggplot2::coord_cartesian(xlim = c(xl, xmax), clip = "off") +
+    ggplot2::labs(x = "distance between label profiles (total variation)", y = NULL,
+      title = sprintf("%d labels; %d set(s) the admixture model cannot tell apart", k,
+        length(set_ids)),
+      caption = sprintf(paste0("dashed line: threshold %s; gray band: sampling noise ",
+        "(median distance between two halves of one label)"), format(threshold))) +
+    ggplot2::theme_classic(base_size = 10) +
+    ggplot2::theme(axis.line.y = ggplot2::element_blank(),
+      axis.ticks.y = ggplot2::element_blank(),
+      plot.title = ggplot2::element_text(size = 9), plot.caption = ggplot2::element_text(size = 7),
+      legend.title = ggplot2::element_blank(), legend.text = ggplot2::element_text(size = 7),
+      legend.key.size = ggplot2::unit(9, "pt"),
+      plot.margin = ggplot2::margin(5.5, 5.5, 5.5, left_margin, unit = "pt"))
+  if (length(levels)) {
+    p <- p +
+      ggplot2::geom_rect(data = strips, ggplot2::aes(xmin = xmin, xmax = xmax, ymin = ymin,
+        ymax = ymax, fill = key)) +
+      ggplot2::geom_text(data = strip_names, ggplot2::aes(x = x, y = y, label = name),
+        size = 2.4, color = "#333333") +
+      ggplot2::scale_fill_manual(values = stats::setNames(fills, keys), breaks = keys)
+  }
+  p
 }
 
 #' Select a Factor by Marker Enrichment

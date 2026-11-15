@@ -105,6 +105,27 @@ InputStoreManifest build_tabular_input_store(
 
 CellCountMatrix load_input_store_counts(const std::string& store_dir);
 
+// Per-cell counts of the control features of a Xenium-layout bundle
+// (negative control probes and codewords, unassigned and blank codewords,
+// genomic controls), read under the same filters as the genes (crops,
+// minimum QV, cell filter) and never part of the gene matrix, with the
+// cells' areas from cells.parquet (NaN when the bundle has none), and the
+// molecules in cells of each control feature with its class.
+struct CellControlCounts {
+  std::vector<std::string> cell_ids;
+  std::vector<std::string> classes;
+  std::vector<std::vector<int>> counts;  // per class, per cell
+  std::vector<std::string> features;
+  std::vector<std::string> feature_classes;
+  std::vector<long long> feature_molecules;
+  std::vector<double> cell_area;
+  std::vector<double> nucleus_area;
+};
+
+CellControlCounts load_xenium_cell_controls(
+    const std::string& manifest_path_or_dir,
+    const XeniumLoadOptions& load_options);
+
 std::vector<InputStoreCellOffset> load_input_store_cell_offsets(const std::string& store_dir);
 
 InputStoreMoleculeBlock load_input_store_molecule_range(

@@ -1,7 +1,16 @@
 #' High-Level cellAdmix Dataset
 #'
 #' R6 object storing source metadata, active annotations, fitted runs, scores,
-#' and corrections. Construct with [cellAdmix()].
+#' and corrections. Construct with [cellAdmix()]. `controls()` returns, per
+#' cell of a Xenium-layout bundle, the counts of the control features by class
+#' (`control_<class>`), read under the dataset's crops, cell filter and minimum
+#' QV and never part of the gene matrix, with `cell_area` and `nucleus_area`
+#' from cells.parquet. `features()` lists every feature seen in the dataset's
+#' cells with its class (`"gene"` or the control class), the rule that set it
+#' (`source`: `"user"` for the `feature_classes` argument, `"gene panel"` for
+#' a control the bundle's gene_panel.json lists under a gene-like name,
+#' `"bundle"` for the codeword category or the feature name) and its molecules
+#' in the dataset's cells.
 #' @export
 CellAdmixDataset <- R6::R6Class(
   "CellAdmixDataset",
@@ -170,6 +179,73 @@ CellAdmixDataset <- R6::R6Class(
       raw <- .celladmix_collect_input_store_counts(store$path)
       data.frame(cell_id = raw$cells, x = raw$cell_x, y = raw$cell_y,
         stringsAsFactors = FALSE)
+    },
+
+    controls = function() {
+      # Per cell of the dataset (cell_id), the counts of the bundle's control
+      # features by class, control_<class> (negative control probes and
+      # codewords, unassigned and blank codewords, genomic controls: the
+      # bundle's codeword categories, or classes read from the feature
+      # names), and the cell's cell_area and nucleus_area from cells.parquet
+      # (NA when the bundle has none). Control molecules are read under the
+      # dataset's crops, cell filter and minimum QV, as the genes are, and
+      # never enter the gene matrix.
+      if (is.null(private$.controls)) {
+        if (!identical(self$prep$source$type, "xenium")) {
+          stop("controls() reads a Xenium-layout bundle (Xenium, Atera, or a converted CosMx section)")
+        }
+        raw <- .celladmix_load_xenium_cell_controls(self$prep$source$manifest_path,
+          crops = self$prep$crops, cell_filter = self$prep$defaults$cell_filter %||% NULL,
+          min_qv = self$prep$defaults$min_qv %||% NA_real_,
+          feature_classes = self$prep$defaults$feature_classes)
+        private$.control_features <- data.frame(feature = as.character(raw$feature),
+          class = as.character(raw$feature_class), molecules = as.numeric(raw$feature_molecules),
+          stringsAsFactors = FALSE)
+        cells <- as.character(self$cells()$cell_id)
+        at <- match(cells, raw$cell_id)
+        out <- data.frame(cell_id = cells, stringsAsFactors = FALSE)
+        for (k in sort(names(raw$counts))) {
+          v <- raw$counts[[k]][at]
+          v[is.na(v)] <- 0L
+          out[[paste0("control_", k)]] <- v
+        }
+        out$cell_area <- raw$cell_area[at]
+        out$nucleus_area <- raw$nucleus_area[at]
+        private$.controls <- out
+      }
+      private$.controls
+    },
+
+    features = function() {
+      # Every feature seen in the dataset's cells: the genes of the input
+      # store, then the controls by class, with the rule that set each class
+      # and the feature's molecules in the cells.
+      self$controls()
+      store <- self$ensure_store(required = "counts", store_mode = "counts", verbose = FALSE)
+      counts <- .celladmix_sparse_counts_from_raw(.celladmix_collect_input_store_counts(store$path))
+      gene_rows <- data.frame(feature = rownames(counts), class = "gene",
+        molecules = as.numeric(Matrix::rowSums(counts)), stringsAsFactors = FALSE)
+      out <- rbind(gene_rows, private$.control_features)
+      user <- names(self$prep$defaults$feature_classes)
+      panel <- names(.celladmix_xenium_panel_controls(self$prep$source$manifest_path))
+      out$source <- ifelse(out$feature %in% user, "user", ifelse(out$feature %in% panel, "gene panel", "bundle"))
+      out <- out[order(out$class != "gene", out$class, out$feature), c("feature", "class", "source", "molecules")]
+      rownames(out) <- NULL
+      out
+    },
+
+    plot_annotation_tree = function(annotation = NULL, levels = NULL, ...) {
+      # The labels of the active annotation (or of the given one) arranged
+      # by the distance between their pooled expression profiles, with the
+      # sets of labels the admixture model cannot tell apart; levels names
+      # coarser annotations of the same cells drawn as strips. See
+      # celladmix_plot_annotation_tree().
+      ann <- private$resolve_annotation(annotation)
+      store <- self$ensure_store(required = "counts", store_mode = "counts",
+        verbose = FALSE)
+      counts <- .celladmix_sparse_counts_from_raw(
+        .celladmix_collect_input_store_counts(store$path))
+      celladmix_plot_annotation_tree(counts, ann$labels, levels = levels, ...)
     },
 
     audit_admixture = function(annotation = NULL, ...) {
@@ -376,13 +452,22 @@ CellAdmixDataset <- R6::R6Class(
             as.integer(round(20 * sqrt(n_genes / 400)))), call. = FALSE)
         }
       }
+      # Fixed profiles and their member pool are recorded by shape, not
+      # content, in the fit metadata.
+      params_dots <- dots
+      if (!is.null(dots$nmf_fixed_h)) {
+        params_dots$nmf_fixed_h <- NULL
+        params_dots$nmf_fixed_h_members <- NULL
+        params_dots$fixed_profiles <- TRUE
+        params_dots$fixed_profile_members <- length(dots$nmf_fixed_h_members %||% list())
+      }
       fit <- CellAdmixFit$new(
         dataset = self,
         run = run,
         annotation = ann,
-        rank = resolved_rank,
+        rank = if (!is.null(dots$nmf_fixed_h)) nrow(dots$nmf_fixed_h) else resolved_rank,
         params = c(list(rank_policy = "auto_annotation", rank_multiplier = rank_multiplier,
-          rank_cap = rank_cap, overwrite = isTRUE(overwrite)), dots)
+          rank_cap = rank_cap, overwrite = isTRUE(overwrite)), params_dots)
       )
       self$fits[[run_id]] <- fit
       fit$save_metadata()
@@ -392,6 +477,8 @@ CellAdmixDataset <- R6::R6Class(
   private = list(
     .annotations = NULL,
     .domains = NULL,
+    .controls = NULL,
+    .control_features = NULL,
 
     resolve_annotation = function(annotation = NULL, register = FALSE) {
       if (is.null(annotation)) {

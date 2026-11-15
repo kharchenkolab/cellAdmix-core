@@ -288,17 +288,20 @@ celladmix_add_factors_to_seurat <- function(object, fit, prefix = "celladmix_") 
 #' Add Corrected cellAdmix Counts as a Seurat Assay
 #'
 #' @param object A Seurat object.
-#' @param correction A `CellAdmixCorrection` object.
+#' @param correction A correction: from a generative model's `$correct()`, a
+#'   score's or fit's `$correct()`, or a collection's (whose cells are named
+#'   `<sample>_<cell_id>`, as Seurat's `merge()` names them).
 #' @param assay Name of the assay to create.
 #'
 #' @return The Seurat object with a corrected sparse counts assay.
 #' @export
 celladmix_add_corrected_assay <- function(object, correction, assay = "cellAdmix") {
   .celladmix_require_seuratobject()
-  if (!inherits(correction, "CellAdmixCorrection")) {
-    stop("correction must be a CellAdmixCorrection object")
-  }
-  counts <- .celladmix_reorder_counts_for_seurat(correction$counts(), object)
+  .celladmix_add_seurat_assay(object, .celladmix_output_parts(correction)$corrected, assay)
+}
+
+.celladmix_add_seurat_assay <- function(object, counts, assay) {
+  counts <- .celladmix_reorder_counts_for_seurat(counts, object)
   create_assay <- if ("CreateAssay5Object" %in% getNamespaceExports("SeuratObject")) {
     SeuratObject::CreateAssay5Object
   } else {
@@ -308,15 +311,19 @@ celladmix_add_corrected_assay <- function(object, correction, assay = "cellAdmix
   object
 }
 
-.celladmix_add_correction_metadata_to_seurat <- function(object, correction, prefix = "celladmix_") {
-  summary <- correction$cell_summary()
-  if (!is.data.frame(summary) || !nrow(summary) || !("cell_id" %in% names(summary))) {
-    return(object)
+# The per-cell columns of the output layout as metadata (prefix + column),
+# with the generative model's contamination fraction from each source as
+# <prefix>contamination_<source>.
+.celladmix_add_correction_metadata_to_seurat <- function(object, parts, prefix = "celladmix_") {
+  meta <- parts$obs
+  contamination <- parts$obsm$celladmix_contamination
+  if (!is.null(contamination) && ncol(contamination)) {
+    extra <- as.data.frame(contamination)
+    names(extra) <- paste0("contamination_", colnames(contamination))
+    meta <- cbind(meta, extra)
   }
-  keep <- intersect(c("cell_id", "n_removed", "fraction_removed",
-    "n_molecules_before", "n_molecules_after"), names(summary))
-  .celladmix_seurat_add_metadata(object, summary[, keep, drop = FALSE],
-    prefix = paste0(prefix, correction$name, "_"))
+  meta <- cbind(data.frame(cell_id = parts$cells, stringsAsFactors = FALSE), meta)
+  .celladmix_seurat_add_metadata(object, meta, prefix = prefix)
 }
 
 .celladmix_store_seurat_provenance <- function(object, fit = NULL, score = NULL,
@@ -330,7 +337,8 @@ celladmix_add_corrected_assay <- function(object, correction, assay = "cellAdmix
     entry$last_score <- score$metadata()
   }
   if (!is.null(correction)) {
-    entry$last_correction <- correction$metadata()
+    entry$last_correction <- if (is.function(correction$metadata)) correction$metadata() else
+      list(name = correction$name)
   }
   if (!is.null(assay)) {
     entry$corrected_assay <- assay
@@ -342,13 +350,22 @@ celladmix_add_corrected_assay <- function(object, correction, assay = "cellAdmix
 
 #' Add cellAdmix Results Back to a Seurat Object
 #'
-#' Adds fitted cell factors, correction metadata, and optionally a corrected
-#' counts assay to a Seurat object.
+#' Adds fitted cell factors and a correction in the package's output layout
+#' (see `docs/outputs.md`) to a Seurat object: the corrected counts as an
+#' assay, the per-cell columns (molecules before and after, removed, removed
+#' fraction; for the generative model the main source, the contamination
+#' fraction from each source and the ambient fraction) as metadata with
+#' `prefix`, and the tables, the per-gene columns and the per-cell matrices
+#' that have no metadata column (neighbors of each type, factor composition)
+#' in `Misc(object, "cellAdmix")$outputs`.
 #'
 #' @param object A Seurat object.
 #' @param fit Optional `CellAdmixFit` object.
 #' @param score Optional `CellAdmixScore` object.
-#' @param correction Optional `CellAdmixCorrection` object.
+#' @param correction Optional correction: from a generative model's
+#'   `$correct()`, a score's or fit's `$correct()`, or a collection's.
+#' @param responses Optional table from `$detect_responses()` or a
+#'   collection's `$responses()`, stored with its summary.
 #' @param corrected_assay Name of corrected assay to create, or `FALSE` to skip.
 #' @param prefix Metadata column prefix.
 #'
@@ -359,6 +376,7 @@ celladmix_add_to_seurat <- function(
     fit = NULL,
     score = NULL,
     correction = NULL,
+    responses = NULL,
     corrected_assay = "cellAdmix",
     prefix = "celladmix_"
   ) {
@@ -367,10 +385,17 @@ celladmix_add_to_seurat <- function(
     object <- celladmix_add_factors_to_seurat(object, fit = fit, prefix = prefix)
   }
   if (!is.null(correction)) {
-    object <- .celladmix_add_correction_metadata_to_seurat(object, correction, prefix = prefix)
+    parts <- .celladmix_output_parts(correction, responses)
+    object <- .celladmix_add_correction_metadata_to_seurat(object, parts, prefix = prefix)
     if (!identical(corrected_assay, FALSE)) {
-      object <- celladmix_add_corrected_assay(object, correction, assay = corrected_assay)
+      object <- .celladmix_add_seurat_assay(object, parts$corrected, corrected_assay)
     }
+    misc <- methods::slot(object, "misc")
+    entry <- misc$cellAdmix %||% list()
+    entry$outputs <- c(parts$uns, list(genes = parts$var),
+      parts$obsm[setdiff(names(parts$obsm), c("spatial", "celladmix_contamination"))])
+    misc$cellAdmix <- entry
+    methods::slot(object, "misc") <- misc
   }
   .celladmix_store_seurat_provenance(object, fit = fit, score = score,
     correction = correction, assay = if (identical(corrected_assay, FALSE)) NULL else corrected_assay)

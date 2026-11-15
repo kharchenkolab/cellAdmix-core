@@ -9,7 +9,9 @@ celladmix_add_corrected_assay(object, correction, assay = "cellAdmix")
 \arguments{
 \item{object}{A Seurat object.}
 
-\item{correction}{A \code{CellAdmixCorrection} object.}
+\item{correction}{A correction: from a generative model's \verb{$correct()}, a
+score's or fit's \verb{$correct()}, or a collection's (whose cells are named
+\verb{<sample>_<cell_id>}, as Seurat's \code{merge()} names them).}
 
 \item{assay}{Name of the assay to create.}
 }

@@ -1,0 +1,540 @@
+---
+title: "Neighbor Influences Across Patients"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+    html_preview: false
+---
+
+```{r setup, include=FALSE}
+extra_lib <- Sys.getenv("CELLADMIX_R_LIB", "")
+if (nzchar(extra_lib)) {
+  .libPaths(c(extra_lib, .libPaths()))
+}
+library(cellAdmixCore)
+library(ggplot2)
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+  fig.align = "center", dpi = 96, fig.retina = 2)
+options(width = 120, scipen = 999)
+show <- function(df, digits = 3) knitr::kable(df, digits = digits, row.names = FALSE)
+```
+
+Eight sections of five lung tumors, three of one patient and two of
+another, are corrected for admixture patient by patient and then asked
+the same question in every section: which genes rise in each cell type
+with the number of neighboring cells of each other type, beyond what
+admixture from those neighbors and the cells' own expression account
+for. The notebook shows whether the sections' annotations agree, the
+correction with its checks and the admixture estimates before and after
+it, the standard overview of the influences the association test
+detects, how well a patient's result reproduces between its sections
+(the floor any difference between patients has to clear), the
+influences every patient shares, one comparison between two patients,
+and one influence checked against the raw counts and the map. The
+corrected counts, the model's per-cell results and the test's table end
+up in one SingleCellExperiment.
+
+The published cohort has no outcome labels, so the comparison shows the
+procedure and its floor, not a biological contrast. The method is
+described in [docs/multisample.md](../../docs/multisample.md) (the
+section on several patients) and the test in
+[docs/generative.md](../../docs/generative.md).
+
+## Inputs
+
+The sections are the published CosMx lung cancer dataset (He et al.,
+2022), prepared as in the
+[replicate example](../cosmx_lung_replicates/generative_multisample.md):
+`prepare_cosmx_sections.py` writes each section as a bundle with the
+cells' centroids and areas from the section's metadata file, the
+negative-probe molecules kept as control features outside the gene matrix,
+and the published cell types mapped to one scheme across the cohort (the
+patient-specific tumor labels become "malignant"). `data/<section>` links
+to the prepared bundles and `out_r/<section>` holds each section's
+factorization; the three Lung5 sections reuse the replicate example's.
+
+```{r load}
+patient <- c(Lung5_Rep1 = "Lung5", Lung5_Rep2 = "Lung5", Lung5_Rep3 = "Lung5", Lung6 = "Lung6",
+  Lung9_Rep1 = "Lung9", Lung9_Rep2 = "Lung9", Lung12 = "Lung12", Lung13 = "Lung13")
+sections <- names(patient)
+load_section <- function(name) {
+  ann <- read.csv(file.path("data", name, "cell_annotation.csv.gz"), stringsAsFactors = FALSE)
+  cellAdmix(file.path("data", name), output_dir = file.path("out_r", name),
+    annotation = setNames(ann$annotation, ann$cell_id), num_threads = 8)
+}
+collection <- cellAdmixCollection(setNames(lapply(sections, load_section), sections))
+labels_of <- function(name) collection$datasets[[name]]$annotation(as_vector = TRUE)
+show(data.frame(section = sections, patient = unname(patient),
+  cells = sapply(sections, function(s) length(labels_of(s))),
+  malignant_cells = sapply(sections, function(s) sum(labels_of(s) == "malignant", na.rm = TRUE))))
+```
+
+## Per-section fits and audits
+
+The generative model's expression programs start from each section's
+own factorization, so the first step is the ordinary fit per section
+(cached under its output directory), then the admixture audit, which
+finds the source and target pairs of each section. The collection
+gathers the audits.
+
+```{r fits}
+collection$fit()
+audits <- collection$audit_admixture()
+pairs <- audits$pairs(by_sample = TRUE, detected_only = TRUE)
+show(data.frame(section = sections, detected_pairs = as.integer(table(factor(pairs$sample, levels = sections)))))
+```
+
+## Do the sections' annotations agree?
+
+The annotation tree over all sections arranges every section's labels by
+the distance between their pooled expression profiles. A type should sit
+with its counterparts in the other sections; a label that joins another
+type of its own section first is not the same expression population as its
+counterparts. `annotation_agreement()` lists such labels: per section and
+type, the total-variation distance of the type's profile to the same type
+in the patient's other sections and in the other patients, and to the
+nearest other type of the same section.
+
+```{r tree, fig.width=9, fig.height=22}
+audits$plot_annotation_tree()
+```
+
+```{r agreement}
+agree <- audits$annotation_agreement(groups = patient)
+off <- agree[agree$nearer_to_another_type, c("sample", "type", "n_cells", "within_group_distance",
+  "between_group_distance", "nearest_type", "nearest_type_distance")]
+show(off)
+```
+
+No Lung5 label is marked: the three sections agree on every type. In the
+two Lung9 sections 12 of the 30 labels lie nearer to another type of their
+section than to their counterparts, the T cell labels and NK cells nearest
+to each other (0.13 to 0.16) and the B cells and myeloid labels just
+farther. Lung12 stands apart as a whole: 13 of its 15 labels are marked,
+its immune labels nearest to each other and its fibroblasts to its
+endothelial cells, so its labels are not the populations they name in the
+other patients, and a comparison of its influences with theirs carries
+that difference. Lung6 and Lung13 have one section each and so only other
+patients to be compared with; their CD4+ and CD8+ T cells lie nearer to
+each other (0.13 to 0.18) than to any other patient's (0.17 to 0.20), a
+difference between patients larger than that between the two T cell
+labels. The malignant cells differ most between patients (0.28 to 0.39),
+as tumors do. Decisions are pooled only within a patient, so a label that
+does not match another patient's leaves the fit itself unchanged.
+
+## The generative model per patient
+
+`fit_generative(groups = ...)` treats each patient's sections as
+replicates: it fits each section on its own, pools the decisions within
+each patient's sections and not across patients (a pair that none of a
+patient's sections detects on its own is tested once on their summed
+evidence and fitted in all of them when it passes), fits each section
+again with its group's decisions, and once more with one set of expression
+programs per cell type shared by the patient's sections. The sections of
+one patient so describe each cell type alike and agree after the
+correction; different patients keep their own decisions and programs,
+since their differences are part of what the analysis compares. The
+amounts, the source profiles and every cell's admixed fraction stay the
+section's own. A gene the sections' own fits assign to different owners is
+contested and protected in both types. The table counts each group's
+decisions; a patient with one section keeps its own fit's decisions and
+programs.
+
+```{r fit-generative}
+model <- audits$fit_generative(groups = patient, num_threads = 8)
+counts <- sapply(model$decisions, function(d) { s <- summary(d); setNames(s$n, s$decision) })
+show(cbind(decision = rownames(counts), as.data.frame(counts)))
+```
+
+## Correction and verification
+
+The fraction of each type's molecules removed per section, and the
+audit's check of each correction against the withheld markers: the share
+of the admixture-linked excess removed, and whether any type lost its
+own markers. The fit's notices (not shown) name pairs of source types
+whose profiles lie within the distance the model cannot tell apart (the
+T cell labels, NK cells, DC and monocytes), and the check's notices name
+pairs between such types whose admixture the correction left in place
+because their markers are contested and so protected in both.
+
+```{r correction}
+correction <- model$correct()
+removed <- correction$summary()
+wide <- reshape(removed[, c("sample", "label", "removed_fraction")], idvar = "label", timevar = "sample", direction = "wide")
+names(wide) <- sub("^removed_fraction\\.", "", names(wide))
+show(wide[, c("label", sections)])
+```
+
+```{r check}
+report <- audits$evaluate(correction)
+show(report$summary()[, c("sample", "leakage_removed_overall", "own_marker_false_removal")], digits = 4)
+```
+
+The audit's estimate of admixture between every source and target type,
+before the correction and what remains after it, for one section of each
+of the two patients with several sections, on one color scale. A pair
+drawn as an outline has an estimate the audit marks as unreliable: fewer
+than three of its markers are three times higher in the source than in
+the target, so the excess may be the target's own expression of genes
+both types carry, and the estimate multiplies it by a small share of the
+source's transcripts. Dendritic cells into macrophages is such a pair in
+every section: its markers are the antigen-presentation genes CD74 and
+HLA-DR, which macrophages express almost as highly, and much of what
+stays after the correction is on genes the correction may not remove
+from macrophages. A value in parentheses belongs to a pair the section
+did not detect itself, corrected because the patient's other sections
+detect it or their pooled test does; a blank cell is a pair the
+correction does not fit in that section. The table lists the marked pairs
+among the detected ones.
+
+```{r admixture-maps, fig.width=11, fig.height=9}
+report$plot_map(samples = c("Lung5_Rep1", "Lung9_Rep1"))
+```
+
+```{r unreliable-pairs}
+pairs_all <- audits$pairs(by_sample = TRUE, detected_only = TRUE)
+marked <- pairs_all[!pairs_all$reliable, c("sample", "source", "target", "rate", "n_markers", "n_specific_markers")]
+cat(sprintf("detected pairs: %d; marked unreliable: %d, carrying %.1f%% of the estimated admixed molecules\n",
+  nrow(pairs_all), nrow(marked), 100 * sum(pairs_all$admixed_molecules[!pairs_all$reliable]) / sum(pairs_all$admixed_molecules)))
+show(marked[order(marked$source, marked$target, marked$sample), ], digits = 3)
+```
+
+## The association test and the overview of influences
+
+`responses()` runs the association test on every cell type of every
+section: for each target type, gene and neighboring type, the extra
+molecules of the gene per neighboring cell of that type, after the
+cell's own expression (the type's pooled profile scaled to the cell) and
+the admixture from each neighbor have been accounted for. The table
+carries the rate per neighbor with its error and z, the dose (how many
+such neighbors a target cell has) and the removal. It takes one to two
+minutes per section for all types.
+
+The overview condenses the table to one dot per neighboring type (rows)
+and target type (columns). Panel a shows what passed: the number of
+genes rising with the neighbor (a ring for those the test called),
+colored by the share of the target's molecules the response accounts
+for. Panel b shows the effect size: the response to one neighbor as a
+percentage of a target cell's molecules, summed over one gene set for
+every section (the genes rising with that neighbor in any section),
+filled where the estimate exceeds twice its error. Hatched cells have
+fewer than 0.05 neighbors of the type per target cell. The first figure
+shows one section of each of the two patients with several sections.
+
+```{r responses, fig.width=11, fig.height=12}
+resp_all <- model$responses()
+summ_all <- celladmix_influence_summary(resp_all)
+celladmix_plot_influence_overview(summ_all, samples = c("Lung5_Rep1", "Lung9_Rep1"))
+```
+
+The rest of the notebook follows one target, the malignant cells, across
+all eight sections. The same overview with the sections as columns shows
+how each neighboring type's influence on the tumor cells reproduces
+between a patient's sections and differs between patients.
+
+```{r responses-malignant, fig.width=11, fig.height=7}
+resp <- resp_all[resp_all$target == "malignant", ]
+summ <- summ_all[summ_all$target == "malignant", ]
+celladmix_plot_influence_overview(summ, columns = "sample", target = "malignant", samples = sections)
+```
+
+```{r effect-table}
+# the effect size in percent of a cell's molecules per neighbor, blank where it is below twice its error or rests on few contacts
+summ$shown <- ifelse(summ$effect >= 2 * summ$effect_se & !summ$low_dose, sprintf("%.2f", 100 * summ$effect), "")
+effect <- reshape(summ[, c("source", "sample", "shown")], idvar = "source", timevar = "sample", direction = "wide")
+names(effect) <- sub("^shown\\.", "", names(effect))
+show(effect[, c("source", sections)])
+```
+
+## Reproducibility within a patient: the floor
+
+Two sections of one tumor should give the same rates. Per pair of
+sections, the difference of the rates in units of its error over all
+rows (gene by neighboring type), the share of rows that differ at |z|
+above 3, the correlation of the rates among the rows strong in either
+section (z at least 3), and the correlation of the per-pair effect size
+across the neighboring types. Serial sections of one patient set the
+floor: a difference between patients is credible only well above what
+two sections of one tumor show.
+
+```{r floor}
+difference <- function(resp, a, b) {
+  # two sections side by side: the rate difference in units of its error, per gene and neighboring type
+  x <- resp[resp$sample == a & is.na(resp$reason), ]; y <- resp[resp$sample == b & is.na(resp$reason), ]
+  key <- intersect(paste(x$source, x$gene), paste(y$source, y$gene))
+  x <- x[match(key, paste(x$source, x$gene)), ]; y <- y[match(key, paste(y$source, y$gene)), ]
+  se <- sqrt(x$contact_se^2 + y$contact_se^2)
+  ok <- is.finite(x$contact_rate) & is.finite(y$contact_rate) & is.finite(se) & se > 0
+  z <- ((x$contact_rate - y$contact_rate) / se)[ok]
+  strong <- ((x$z >= 3) | (y$z >= 3))[ok]
+  strong[is.na(strong)] <- FALSE
+  data.frame(rows = sum(ok), rows_above_3 = sum(abs(z) > 3), share = mean(abs(z) > 3), strong_rows = sum(strong),
+    rate_correlation_strong = cor(x$contact_rate[ok][strong], y$contact_rate[ok][strong]))
+}
+pairs <- list(c("Lung5_Rep1", "Lung5_Rep2"), c("Lung5_Rep1", "Lung5_Rep3"), c("Lung5_Rep2", "Lung5_Rep3"), c("Lung9_Rep1", "Lung9_Rep2"),
+  c("Lung5_Rep1", "Lung9_Rep1"), c("Lung5_Rep1", "Lung6"), c("Lung5_Rep1", "Lung12"), c("Lung5_Rep1", "Lung13"))
+eff <- reshape(summ[, c("source", "sample", "effect")], idvar = "source", timevar = "sample", direction = "wide")
+names(eff) <- sub("^effect\\.", "", names(eff))
+floor <- do.call(rbind, lapply(pairs, function(p) {
+  d <- difference(resp, p[[1]], p[[2]])
+  e <- eff[, p]; e <- e[complete.cases(e), ]
+  cbind(comparison = paste(p[[1]], "vs", p[[2]]), d, effect_correlation_over_types = cor(e[[1]], e[[2]]))
+}))
+show(floor)
+```
+
+## Influences shared by every patient
+
+Per gene and neighboring type, the number of sections in which the gene
+rises with that neighbor at z 3 or more and the number of patients with
+at least one such section. The rows at the top are the influences most
+patients show, those rising in a majority of the patients. Beside them
+stand the test's caveats, from any section where the row is strong:
+"several sources" when the gene rises with three or more neighboring
+types, so that no single type accounts for it (a regional state, or a
+response beyond the nearest neighbors); "source carries the gene" when
+the neighbor expresses the gene at twice the malignant level or more, so
+that the association may be admixture left in the cells. The cell type
+with the highest level of the gene over the cohort, and how far that
+level stands above the median type (`specificity`), say whether the gene
+belongs to any cell type at all.
+
+```{r shared}
+# the original counts, the corrections, the model's per-cell results and the test's table in one object
+sce <- correction$to_sce(resp_all)
+cd <- SummarizedExperiment::colData(sce)
+counts <- SummarizedExperiment::assay(sce, "counts")
+labelled <- !is.na(cd$cell_type)
+level <- sapply(split(which(labelled), cd$cell_type[labelled]), function(i) Matrix::rowSums(counts[, i, drop = FALSE]))
+level <- sweep(level, 2, colSums(level), "/")
+specificity <- apply(level, 1, max) / apply(level, 1, stats::median)
+top_type <- colnames(level)[max.col(level, ties.method = "first")]
+names(top_type) <- rownames(level)
+d <- resp[is.na(resp$reason), ]
+d$strong <- !is.na(d$z) & d$z >= 3
+d$patient <- patient[d$sample]
+key <- paste(d$source, d$gene)
+by_row <- data.frame(source = d$source[!duplicated(key)], gene = d$gene[!duplicated(key)], row.names = key[!duplicated(key)])
+by_row$sections <- as.integer(tapply(d$strong, key, sum)[rownames(by_row)])
+by_row$patients <- as.integer(tapply(ifelse(d$strong, d$patient, NA), key, function(p) length(unique(p[!is.na(p)])))[rownames(by_row)])
+by_row$rate <- as.numeric(tapply(d$contact_rate, key, median)[rownames(by_row)])
+by_row$rate_min <- as.numeric(tapply(d$contact_rate, key, min)[rownames(by_row)])
+by_row$rate_max <- as.numeric(tapply(d$contact_rate, key, max)[rownames(by_row)])
+by_row$neighbors <- as.numeric(tapply(d$mean_neighbors, key, mean)[rownames(by_row)])
+by_row$caveats <- as.character(tapply(ifelse(d$strong, d$caveats, ""), key, function(x) {
+  x <- unique(unlist(strsplit(x[nzchar(x)], "; "))); paste(sort(x), collapse = "; ")
+})[rownames(by_row)])
+by_row$top_type <- unname(top_type[by_row$gene])
+by_row$specificity <- unname(specificity[by_row$gene])
+n_patients <- length(unique(d$patient))
+cat("rows by the number of patients in which the gene rises with the neighbor:\n")
+print(table(by_row$patients[by_row$patients > 0]))
+shared <- by_row[by_row$patients > n_patients / 2, ]
+shared <- shared[order(nzchar(shared$caveats), -shared$patients, -shared$sections, -shared$rate), ]
+rownames(shared) <- NULL
+show(shared, digits = 3)
+```
+
+The rows without caveats come first. COL9A2, which the uncaveated
+ranking would have put on top, rises with fibroblasts and with several
+other neighboring types in the same sections. Its level is highest in
+neutrophils and barely above the median cell type: it makes up about 1%
+of every type's molecules, and in malignant cells it grows with the
+cell's segmented area rather than with its molecules, as the negative
+control probes do. It is not admixture from fibroblasts, whose own
+markers show no excess left after the correction, and not a response
+any one neighbor explains; whatever its spatial pattern is, it should
+not be read as an influence of fibroblasts. The plot gives the rate per
+neighbor of the leading rows without caveats in every section, with
+twice the standard error.
+
+```{r shared-plot, fig.width=14, fig.height=6.5}
+top <- head(shared[!nzchar(shared$caveats), ], 8)
+pts <- do.call(rbind, lapply(seq_len(nrow(top)), function(i) {
+  r <- resp[resp$source == top$source[[i]] & resp$gene == top$gene[[i]], ]
+  r <- r[match(sections, r$sample), ]
+  data.frame(influence = paste(top$gene[[i]], "with", top$source[[i]], "neighbors"), section = factor(sections, levels = sections),
+    patient = unname(patient[sections]), rate = r$contact_rate, se = r$contact_se)
+}))
+pts$influence <- factor(pts$influence, levels = unique(pts$influence))
+ggplot(pts, aes(section, rate, color = patient)) +
+  geom_hline(yintercept = 0, color = "#cccccc", linewidth = 0.3) +
+  geom_pointrange(aes(ymin = rate - 2 * se, ymax = rate + 2 * se), size = 0.3) +
+  facet_wrap(~ influence, nrow = 2, scales = "free_y") +
+  scale_color_brewer(palette = "Dark2") +
+  labs(x = NULL, y = "molecules per neighbor", title = "the influences most patients show: the rate per neighbor in every section, with twice its error") +
+  theme_classic(base_size = 9) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5))
+```
+
+## A comparison between two patients
+
+Lung5 and Lung9 are the two patients with several sections. The quantity
+compared is the rate relative to the gene's baseline, the extra
+molecules per neighbor as a fraction of the gene's molecules per
+malignant cell in the same section, which removes the difference in
+baseline expression between two tumors (a gene expressed twenty times
+lower in one tumor cannot rise by the same number of molecules), and the
+comparison is restricted to genes both patients' malignant cells express
+(at least 0.05 molecules per cell). A patient's value is the mean over
+its sections, with an error that is the larger of its between-section
+spread and its measurement error, divided by the number of sections; a
+patient with one section borrows the between-section spread pooled over
+the patients that have several. The same procedure applied to a false
+split of Lung5, one section against the other two, gives the floor.
+
+```{r compare}
+resp$per_cell <- resp$observed / resp$n_cells
+resp$relative_rate <- resp$contact_rate / pmax(resp$per_cell, 1e-9)
+resp$relative_se <- resp$contact_se / pmax(resp$per_cell, 1e-9)
+patient_table <- function(resp, mapping) {
+  # per gene, neighboring type and patient: the mean over the sections, the spread between them, their number and the mean squared error within them
+  d <- resp[is.na(resp$reason), ]
+  d$patient <- mapping[d$sample]
+  d$err2 <- ifelse(is.finite(d$relative_se), d$relative_se^2, NA)
+  row <- paste(d$source, d$gene); groups <- sort(unique(d$patient))
+  stat <- function(v, f) sapply(groups, function(p) {
+    t <- tapply(v[d$patient == p], row[d$patient == p], f)
+    as.numeric(t[unique(row)])
+  })
+  rows <- unique(row)
+  list(rows = rows, source = d$source[match(rows, row)], gene = d$gene[match(rows, row)],
+    mean = stat(d$relative_rate, mean), sd = stat(d$relative_rate, function(x) if (length(x) > 1) sd(x) else NA),
+    n = stat(d$relative_rate, length), within = stat(d$err2, function(x) mean(x, na.rm = TRUE)))
+}
+compare <- function(resp, mapping, a, b, pooled_between, genes) {
+  t <- patient_table(resp, mapping)
+  var_of <- function(p) {
+    n <- t$n[, p]
+    between <- if (max(n, na.rm = TRUE) > 1) t$sd[, p]^2 else pooled_between[t$rows]
+    between[is.na(between)] <- 0; within <- t$within[, p]; within[is.na(within)] <- 0
+    pmax(between, within) / n
+  }
+  z <- (t$mean[, a] - t$mean[, b]) / sqrt(var_of(a) + var_of(b))
+  out <- data.frame(source = t$source, gene = t$gene, a = t$mean[, a], b = t$mean[, b], z = z)
+  names(out)[3:4] <- c(a, b)
+  out[out$gene %in% genes, ]
+}
+t <- patient_table(resp, patient)
+multi <- colnames(t$n)[apply(t$n, 2, max, na.rm = TRUE) > 1]
+pooled_between <- setNames(rowMeans(t$sd[, multi, drop = FALSE]^2, na.rm = TRUE), t$rows)
+base <- resp[!duplicated(paste(resp$sample, resp$gene)), ]
+base$patient <- patient[base$sample]
+baseline <- tapply(base$per_cell, list(base$gene, base$patient), mean)
+genes <- rownames(baseline)[baseline[, "Lung5"] >= 0.05 & baseline[, "Lung9"] >= 0.05]
+between <- compare(resp, patient, "Lung5", "Lung9", pooled_between, genes)
+split <- ifelse(sections == "Lung5_Rep1", "Lung5 Rep1", ifelse(patient == "Lung5", "Lung5 others", patient))
+names(split) <- sections
+false_split <- compare(resp, split, "Lung5 Rep1", "Lung5 others", pooled_between, genes)
+cat(sprintf("genes both patients express: %d; rows: %d\n", length(genes), nrow(between)))
+cat(sprintf("Lung5 against Lung9: %d rows with |z| > 3 (%.4f)\n", sum(abs(between$z) > 3, na.rm = TRUE), mean(abs(between$z) > 3, na.rm = TRUE)))
+cat(sprintf("false split of Lung5: %d rows with |z| > 3 (%.4f)\n", sum(abs(false_split$z) > 3, na.rm = TRUE), mean(abs(false_split$z) > 3, na.rm = TRUE)))
+dose <- tapply(resp$mean_neighbors, list(resp$source, patient[resp$sample]), mean, na.rm = TRUE)
+top <- head(between[order(-abs(between$z)), ], 12)
+top$neighbors_per_cell_Lung5 <- dose[top$source, "Lung5"]
+top$neighbors_per_cell_Lung9 <- dose[top$source, "Lung9"]
+top$caveats <- by_row[paste(top$source, top$gene), "caveats"]
+top$top_type <- unname(top_type[top$gene])
+rownames(top) <- NULL
+show(top, digits = 4)
+```
+
+A difference between the patients carries the caveats of its row: a
+gene that rises with several neighboring types in one tumor differs
+between tumors in the region it marks rather than in a response to that
+neighbor, and a gene the neighbor carries differs with the admixture the
+fit left.
+
+## One influence inspected
+
+The most widely shared influence without caveats, checked against the raw counts: the gene's molecules per thousand in malignant cells, by the
+number of cells of the neighboring type among the cell's fifteen nearest
+neighbors, before and after the correction, in every section. An
+association that the correction leaves in place is not admixture from
+that neighbor; a gene the tumor cells own is never removed, so its two
+curves coincide. The map shows one section's densest region of such
+contacts, with the malignant cells colored by the gene's count and the
+neighboring type marked.
+
+```{r followup, fig.width=14, fig.height=6}
+corrected <- SummarizedExperiment::assay(sce, "corrected")
+neighbors <- SingleCellExperiment::reducedDim(sce, "celladmix_neighbors")
+clean <- shared[!nzchar(shared$caveats), ]
+src <- clean$source[[1]]; gene <- clean$gene[[1]]
+rows <- list()
+for (name in sections) {
+  cols <- which(cd$sample == name)
+  mal <- !is.na(cd$cell_type[cols]) & cd$cell_type[cols] == "malignant"
+  tot <- Matrix::colSums(counts[, cols])
+  b <- as.numeric(counts[gene, cols]); a <- as.numeric(corrected[gene, cols])
+  k <- neighbors[cols, src]
+  for (bin in list(c(0, 0, "0"), c(1, 1, "1"), c(2, 2, "2"), c(3, 99, "3 or more"))) {
+    sel <- mal & k >= as.numeric(bin[[1]]) & k <= as.numeric(bin[[2]])
+    if (sum(sel) >= 50) {
+      rows[[length(rows) + 1]] <- data.frame(section = name, neighbors = bin[[3]], cells = sum(sel),
+        before = 1000 * sum(b[sel]) / sum(tot[sel]), after = 1000 * sum(a[sel]) / sum(tot[sel]))
+    }
+  }
+}
+curve <- do.call(rbind, rows)
+curve$section <- factor(curve$section, levels = sections)
+curve$neighbors <- factor(curve$neighbors, levels = c("0", "1", "2", "3 or more"))
+long <- rbind(data.frame(curve[, c("section", "neighbors")], counts = "original counts", value = curve$before),
+  data.frame(curve[, c("section", "neighbors")], counts = "corrected counts", value = curve$after))
+ggplot(long, aes(neighbors, value, color = counts, group = counts)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ section, nrow = 2) +
+  scale_color_manual(values = c("original counts" = "#1f5f99", "corrected counts" = "#d95f02"), name = NULL) +
+  labs(x = paste(src, "cells among the 15 nearest"), y = paste(gene, "molecules per 1000 in malignant cells")) +
+  theme_classic(base_size = 9)
+```
+
+```{r map, fig.width=7, fig.height=6.5}
+name <- "Lung5_Rep1"
+cols <- which(cd$sample == name)
+xy <- SingleCellExperiment::reducedDim(sce, "spatial")[cols, ]
+labels <- cd$cell_type[cols]
+mal <- !is.na(labels) & labels == "malignant"
+k <- neighbors[cols, src]
+b <- as.numeric(counts[gene, cols])
+near <- mal & k >= 1
+xb <- seq(min(xy[, 1]), max(xy[, 1]), length.out = 6); yb <- seq(min(xy[, 2]), max(xy[, 2]), length.out = 6)
+h <- table(cut(xy[near, 1], xb, include.lowest = TRUE), cut(xy[near, 2], yb, include.lowest = TRUE))
+ij <- which(h == max(h), arr.ind = TRUE)[1, ]   # the fifth of the section with the most such contacts
+win <- xy[, 1] >= xb[ij[[1]]] & xy[, 1] <= xb[ij[[1]] + 1] & xy[, 2] >= yb[ij[[2]]] & xy[, 2] <= yb[ij[[2]] + 1]
+is_src <- !is.na(labels) & labels == src
+df <- data.frame(x = xy[, 1], y = xy[, 2], kind = ifelse(mal, "malignant", ifelse(is_src, src, "other")), value = log1p(b))[win, ]
+ggplot() +
+  geom_point(data = df[df$kind == "other", ], aes(x, y), size = 0.3, color = "#dddddd") +
+  geom_point(data = df[df$kind == src, ], aes(x, y), size = 0.6, color = "#e6862c") +
+  geom_point(data = df[df$kind == "malignant", ], aes(x, y, color = value), size = 0.7) +
+  scale_color_viridis_c(name = paste(gene, "molecules per\nmalignant cell, log(1 + n)")) +
+  coord_fixed() +
+  labs(title = paste0(sub("_", " ", name), ": ", gene, " in malignant cells, ", src, " cells in orange"), x = NULL, y = NULL) +
+  theme_classic(base_size = 9)
+```
+
+## What the notebook delivers
+
+The result of the analysis is one `SingleCellExperiment`
+(`correction$to_sce(resp_all)`, built above, in the layout of
+[docs/outputs.md](../../docs/outputs.md)): the corrected and the
+original counts of all eight sections, each cell's section, type,
+removal, contamination fraction by source and neighbors of every type,
+and in `metadata(sce)$celladmix` the model's pairs and induced genes,
+the association test's table for every target type, with its caveats,
+and its summary. The overview and the shared influences describe the
+cohort; the caveats and the audit's marks say which of its rows and
+pairs to read with care. The comparison between patients
+is the procedure with its floor: without outcome labels, a difference
+between two tumors says that their malignant cells respond differently
+to the same neighbor, not why. A patient with one section has no spread
+of its own, so its differences rest on a borrowed error and should be
+read with that in mind.
+
+```{r save}
+dir.create("out_r/cohort", showWarnings = FALSE, recursive = TRUE)
+saveRDS(sce, "out_r/cohort/cohort_corrected.rds")
+sce
+```

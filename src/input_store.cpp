@@ -205,7 +205,7 @@ std::string crop_signature(const std::vector<CropBox>& crops) {
 }
 
 std::string xenium_filter_signature(const XeniumLoadOptions& options) {
-  return nlohmann::json{
+  nlohmann::json out{
       {"crops", nlohmann::json::parse(crop_signature(options.crops))},
       {"cell_filter", options.cell_filter},
       {"gene_filter", options.gene_filter},
@@ -213,7 +213,11 @@ std::string xenium_filter_signature(const XeniumLoadOptions& options) {
       {"keep_unassigned", options.keep_unassigned},
       {"keep_non_gene", options.keep_non_gene},
       {"read_cells", options.read_cells},
-      {"prefer_parquet", options.prefer_parquet}}.dump();
+      {"prefer_parquet", options.prefer_parquet}};
+  // recorded only when given, so stores built without them stay compatible
+  if (!options.feature_classes.empty()) out["feature_classes"] = options.feature_classes;
+  if (!options.panel_feature_classes.empty()) out["panel_feature_classes"] = options.panel_feature_classes;
+  return out.dump();
 }
 
 std::string tabular_filter_signature(
@@ -457,8 +461,20 @@ std::vector<std::string> read_string_column(const std::shared_ptr<arrow::Table>&
     } else if (chunk->type_id() == arrow::Type::LARGE_STRING) {
       const auto arr = std::static_pointer_cast<arrow::LargeStringArray>(chunk);
       for (int64_t i = 0; i < arr->length(); ++i) out.push_back(arr->IsNull(i) ? "" : arr->GetString(i));
+    } else if (chunk->type_id() == arrow::Type::INT32) {
+      // Integer identifiers (e.g. the cell ids of 2022 Xenium bundles) are
+      // read as their decimal strings, as the transcript loader does.
+      const auto arr = std::static_pointer_cast<arrow::Int32Array>(chunk);
+      for (int64_t i = 0; i < arr->length(); ++i) {
+        out.push_back(arr->IsNull(i) ? "" : std::to_string(arr->Value(i)));
+      }
+    } else if (chunk->type_id() == arrow::Type::INT64) {
+      const auto arr = std::static_pointer_cast<arrow::Int64Array>(chunk);
+      for (int64_t i = 0; i < arr->length(); ++i) {
+        out.push_back(arr->IsNull(i) ? "" : std::to_string(arr->Value(i)));
+      }
     } else {
-      throw std::runtime_error("Column '" + name + "' must be string");
+      throw std::runtime_error("Column '" + name + "' must be string or integer");
     }
   }
   return out;
@@ -596,6 +612,7 @@ bool passes_union_bounds(double x, double y, double z, const UnionBounds& bounds
 bool is_unassigned_cell_id(const std::string& cell_id) {
   return cell_id.empty() ||
       cell_id == "0" ||
+      cell_id == "-1" ||
       cell_id == "NA" ||
       cell_id == "NaN" ||
       cell_id == "null" ||
@@ -1563,7 +1580,8 @@ XeniumParquetCountsResult build_xenium_counts_from_parquet(
         continue;
       }
       if (!options.keep_non_gene &&
-          !xenium_is_biological_feature(
+          !xenium_keeps_feature(
+              options,
               gene,
               codeword_category_view.has_value() ? codeword_category_view->value(row) : std::string(),
               is_gene_view.has_value() ? is_gene_view->value(row) : std::string())) {
@@ -1729,7 +1747,8 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
         continue;
       }
       if (!options.keep_non_gene &&
-          !xenium_is_biological_feature(
+          !xenium_keeps_feature(
+              options,
               gene,
               codeword_category_view.has_value() ? codeword_category_view->value(row) : std::string(),
               is_gene_view.has_value() ? is_gene_view->value(row) : std::string())) {
@@ -1781,6 +1800,11 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
 }
 
 struct TabularStreamSource {
+  // Arrow requires FileReaders to outlive the record-batch readers they
+  // produce, and the stream is consumed only after this source is returned,
+  // so the source owns the parquet FileReader alongside its reader. Declared
+  // before `reader` so it is destroyed after it.
+  std::shared_ptr<parquet::arrow::FileReader> parquet_reader;
   std::shared_ptr<arrow::RecordBatchReader> reader;
   bool used_parquet = false;
   bool has_z = false;
@@ -1857,11 +1881,12 @@ TabularStreamSource make_tabular_stream_source(
     parquet::arrow::FileReaderBuilder builder;
     arrow_check(builder.Open(input), "Open tabular parquet reader");
     auto reader = arrow_unwrap(builder.Build(), "Build tabular parquet reader");
-    reader->set_use_threads(true);
-    reader->set_batch_size(65536);
+    out.parquet_reader = std::move(reader);
+    out.parquet_reader->set_use_threads(true);
+    out.parquet_reader->set_batch_size(65536);
 
     std::shared_ptr<arrow::Schema> schema;
-    arrow_check(reader->GetSchema(&schema), "Read tabular parquet schema");
+    arrow_check(out.parquet_reader->GetSchema(&schema), "Read tabular parquet schema");
     const int x_col = required_named_field(schema, source.x_col, "x");
     const int y_col = required_named_field(schema, source.y_col, "y");
     const int gene_col = required_named_field(schema, source.gene_col, "gene");
@@ -1902,7 +1927,7 @@ TabularStreamSource make_tabular_stream_source(
       return out;
     }
     out.reader = arrow_unwrap(
-        reader->GetRecordBatchReader(row_groups, projected),
+        out.parquet_reader->GetRecordBatchReader(row_groups, projected),
         "Create tabular parquet batch reader");
     return out;
   }
@@ -2712,11 +2737,12 @@ InputStoreManifest read_input_store_manifest(const std::string& store_dir) {
 
 InputStoreManifest build_xenium_input_store(
     const std::string& manifest_path_or_dir,
-    const XeniumLoadOptions& load_options,
+    const XeniumLoadOptions& input_options,
     const InputStoreBuildOptions& store_options) {
   const std::string manifest_path = normalize_path_for_store(resolve_xenium_manifest_path(manifest_path_or_dir));
   const auto manifest = read_xenium_manifest(manifest_path);
   const std::string dataset_dir = dirname_of(manifest_path);
+  const XeniumLoadOptions load_options = with_xenium_panel_controls(input_options, dataset_dir);
   const std::string transcripts_parquet = join_path(dataset_dir, manifest.transcripts_parquet_path);
   const std::string transcripts_csv = join_path(dataset_dir, manifest.transcripts_csv_path);
   const bool use_parquet = load_options.prefer_parquet && file_exists(transcripts_parquet);
@@ -3209,6 +3235,142 @@ InputStoreData load_input_store_data(const std::string& store_dir) {
     for (const int cell : cell_idx) out.transcripts.fov_ids.push_back(out.cells.fov_ids[static_cast<std::size_t>(cell)]);
   }
   (void) obs_id;
+  return out;
+}
+
+CellControlCounts load_xenium_cell_controls(
+    const std::string& manifest_path_or_dir,
+    const XeniumLoadOptions& input_options) {
+  const std::string manifest_path = resolve_xenium_manifest_path(manifest_path_or_dir);
+  const auto manifest = read_xenium_manifest(manifest_path);
+  const std::string dataset_dir = dirname_of(manifest_path);
+  const XeniumLoadOptions options = with_xenium_panel_controls(input_options, dataset_dir);
+  const std::string path = join_path(dataset_dir, manifest.transcripts_parquet_path);
+  if (!file_exists(path)) {
+    throw std::runtime_error("Control counts need the bundle's transcripts parquet: " + path);
+  }
+  auto input = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open Xenium transcript parquet");
+  parquet::arrow::FileReaderBuilder builder;
+  arrow_check(builder.Open(input), "Open Xenium transcript parquet reader");
+  auto reader = arrow_unwrap(builder.Build(), "Build Xenium transcript parquet reader");
+  reader->set_use_threads(true);
+  reader->set_batch_size(65536);
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Read Xenium transcript parquet schema");
+  const auto gene_col = find_first_field(schema, {"feature_name", "gene", "gene_name", "gene_id"}, "gene");
+  const auto cell_col = find_first_field(schema, {"cell_id", "cell"}, "cell id");
+  const auto x_col = find_first_field(schema, {"x_location", "x"}, "x");
+  const auto y_col = find_first_field(schema, {"y_location", "y"}, "y");
+  const auto z_col = find_optional_field(schema, {"z_location", "z"});
+  const auto qv_col = find_optional_field(schema, {"qv"});
+  const auto category_col = find_optional_field(schema, {"codeword_category"});
+  // is_gene is read only for bundles without a codeword category
+  const auto is_gene_col = category_col.has_value() ? std::nullopt : find_optional_field(schema, {"is_gene"});
+  const UnionBounds bounds = union_bounds(options.crops);
+
+  std::vector<int> projected = {static_cast<int>(x_col), static_cast<int>(y_col)};
+  if (z_col.has_value()) projected.push_back(static_cast<int>(*z_col));
+  if (qv_col.has_value()) projected.push_back(static_cast<int>(*qv_col));
+  projected.push_back(static_cast<int>(gene_col));
+  projected.push_back(static_cast<int>(cell_col));
+  if (category_col.has_value()) projected.push_back(static_cast<int>(*category_col));
+  if (is_gene_col.has_value()) projected.push_back(static_cast<int>(*is_gene_col));
+  const auto row_groups = select_row_groups_for_numeric_filters(
+      path, x_col, y_col, z_col, qv_col, bounds, options.min_qv);
+
+  const auto cell_filter = make_string_filter_set(options.cell_filter);
+  std::unordered_map<std::string, std::size_t> cell_index;
+  std::unordered_map<std::string, std::size_t> class_index;
+  std::unordered_map<std::string, std::size_t> feature_index;
+  CellControlCounts out;
+  if (!row_groups.empty()) {
+    auto batch_reader = arrow_unwrap(
+        reader->GetRecordBatchReader(row_groups, projected), "Create Xenium transcript batch reader");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      arrow_check(batch_reader->ReadNext(&batch), "Read Xenium transcript batch");
+      if (!batch) break;
+      int col = 0;
+      NumericArrayView x_view(batch->column(col++));
+      NumericArrayView y_view(batch->column(col++));
+      std::optional<NumericArrayView> z_view;
+      if (z_col.has_value()) z_view.emplace(batch->column(col++));
+      std::optional<NumericArrayView> qv_view;
+      if (qv_col.has_value()) qv_view.emplace(batch->column(col++));
+      StringArrayView gene_view(batch->column(col++));
+      StringArrayView cell_view(batch->column(col++));
+      std::optional<StringArrayView> category_view;
+      if (category_col.has_value()) category_view.emplace(batch->column(col++));
+      std::optional<StringArrayView> is_gene_view;
+      if (is_gene_col.has_value()) is_gene_view.emplace(batch->column(col++));
+      for (int64_t row = 0; row < batch->num_rows(); ++row) {
+        const std::string feature = gene_view.value(row);
+        const std::string cls = xenium_feature_class(
+            options,
+            feature,
+            category_view.has_value() ? category_view->value(row) : std::string(),
+            is_gene_view.has_value() ? is_gene_view->value(row) : std::string());
+        if (cls.empty()) continue;
+        const double x = x_view.value(row);
+        const double y = y_view.value(row);
+        const double z = z_view.has_value() ? z_view->value(row) : 0.0;
+        if (!passes_union_bounds(x, y, z, bounds)) continue;
+        const double qv = qv_view.has_value() ? qv_view->value(row) : 0.0;
+        if (options.min_qv >= 0.0 && qv_view.has_value() && (!std::isfinite(qv) || qv < options.min_qv)) continue;
+        if (!options.crops.empty() && assign_crop_id(x, y, z, options.crops).empty()) continue;
+        const std::string cell_id = cell_view.value(row);
+        if (is_unassigned_cell_id(cell_id) || !passes_string_filter(cell_id, cell_filter)) continue;
+        auto [cit, new_cell] = cell_index.emplace(cell_id, out.cell_ids.size());
+        if (new_cell) {
+          out.cell_ids.push_back(cell_id);
+          for (auto& v : out.counts) v.push_back(0);
+        }
+        auto [kit, new_class] = class_index.emplace(cls, out.classes.size());
+        if (new_class) {
+          out.classes.push_back(cls);
+          out.counts.emplace_back(out.cell_ids.size(), 0);
+        }
+        ++out.counts[kit->second][cit->second];
+        auto [fit, new_feature] = feature_index.emplace(feature, out.features.size());
+        if (new_feature) {
+          out.features.push_back(feature);
+          out.feature_classes.push_back(cls);
+          out.feature_molecules.push_back(0);
+        }
+        ++out.feature_molecules[fit->second];
+      }
+    }
+  }
+  // the cells' areas, for every cell of cells.parquet (cells without a
+  // control molecule get zero counts)
+  out.cell_area.assign(out.cell_ids.size(), std::numeric_limits<double>::quiet_NaN());
+  out.nucleus_area = out.cell_area;
+  const std::string cells_parquet = (std::filesystem::path(dataset_dir) / "cells.parquet").string();
+  if (file_exists(cells_parquet)) {
+    const auto table = read_parquet_table(cells_parquet);
+    const auto cells_schema = table->schema();
+    const auto id_idx = find_first_field(cells_schema, {"cell_id", "cell"}, "cell id");
+    const auto ids = read_string_column(table, cells_schema->field(static_cast<int>(id_idx))->name());
+    const auto area_of = [&](const char* name) {
+      return cells_schema->GetFieldIndex(name) >= 0 ? read_double_column(table, name)
+                                                    : std::vector<double>(ids.size(), std::numeric_limits<double>::quiet_NaN());
+    };
+    const auto cell_area = area_of("cell_area");
+    const auto nucleus_area = area_of("nucleus_area");
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (!passes_string_filter(ids[i], cell_filter)) continue;
+      auto [cit, new_cell] = cell_index.emplace(ids[i], out.cell_ids.size());
+      if (new_cell) {
+        out.cell_ids.push_back(ids[i]);
+        for (auto& v : out.counts) v.push_back(0);
+        out.cell_area.push_back(cell_area[i]);
+        out.nucleus_area.push_back(nucleus_area[i]);
+      } else {
+        out.cell_area[cit->second] = cell_area[i];
+        out.nucleus_area[cit->second] = nucleus_area[i];
+      }
+    }
+  }
   return out;
 }
 

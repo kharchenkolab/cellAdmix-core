@@ -1,14 +1,29 @@
 #include "celladmix/generative.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <iomanip>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <random>
 #include <thread>
 #include <unordered_map>
+
+// Largest number of contamination sources, and of own-expression programs,
+// a target type may carry: the per-entry weight buffers of the inner loop
+// are stack arrays of this size.
+constexpr int kMaxComponents = 32;
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -92,25 +107,182 @@ std::vector<std::string> extract_string_column(const arrow::Table& table, const 
   return out;
 }
 
-// Split [0, n) into contiguous chunks and run fn(begin, end, thread_index)
-// on each from its own thread.
-void parallel_rows(int n, int num_threads, const std::function<void(int, int, int)>& fn) {
-  const int workers = std::max(1, std::min(num_threads, n));
-  if (workers == 1) {
-    fn(0, n, 0);
-    return;
+// A fixed set of worker threads that run the tasks of one loop at a time.
+// The calling thread takes tasks too, and each task goes to whichever
+// thread is free, so a thread the system holds back delays at most the task
+// it is on. With one thread, or one task, the tasks run on the caller.
+class WorkPool {
+ public:
+  explicit WorkPool(int num_threads) {
+    for (int w = 1; w < num_threads; ++w) threads_.emplace_back([this]() { work(); });
   }
-  std::vector<std::thread> threads;
-  threads.reserve(static_cast<std::size_t>(workers));
-  const int chunk = (n + workers - 1) / workers;
-  for (int w = 0; w < workers; ++w) {
-    const int begin = w * chunk;
-    const int end = std::min(n, begin + chunk);
-    if (begin >= end) break;
-    threads.emplace_back([&fn, begin, end, w]() { fn(begin, end, w); });
+  ~WorkPool() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    wake_.notify_all();
+    for (auto& t : threads_) t.join();
   }
-  for (auto& t : threads) t.join();
+  WorkPool(const WorkPool&) = delete;
+  WorkPool& operator=(const WorkPool&) = delete;
+
+  void run(int n_tasks, const std::function<void(int)>& fn) {
+    if (n_tasks <= 0) return;
+    if (threads_.empty() || n_tasks == 1) {
+      for (int t = 0; t < n_tasks; ++t) fn(t);
+      return;
+    }
+    auto job = std::make_shared<Job>();
+    job->fn = &fn;
+    job->n = n_tasks;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      job_ = job;
+      ++generation_;
+    }
+    wake_.notify_all();
+    take_tasks(*job);
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      done_.wait(lock, [&]() { return job->done.load() == n_tasks; });
+      job_.reset();
+    }
+    if (job->error) std::rethrow_exception(job->error);
+  }
+
+ private:
+  // One loop's tasks; a worker that wakes after the loop has finished finds
+  // no task left in it and never calls its function.
+  struct Job {
+    const std::function<void(int)>* fn = nullptr;
+    int n = 0;
+    std::atomic<int> next{0};
+    std::atomic<int> done{0};
+    std::exception_ptr error;
+  };
+
+  void take_tasks(Job& job) {
+    for (int t = job.next.fetch_add(1); t < job.n; t = job.next.fetch_add(1)) {
+      try {
+        (*job.fn)(t);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!job.error) job.error = std::current_exception();
+      }
+      if (job.done.fetch_add(1) + 1 == job.n) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        done_.notify_all();
+      }
+    }
+  }
+  void work() {
+    long seen = 0;
+    for (;;) {
+      std::shared_ptr<Job> job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        wake_.wait(lock, [&]() { return stop_ || generation_ != seen; });
+        if (stop_) return;
+        seen = generation_;
+        job = job_;
+      }
+      if (job) take_tasks(*job);
+    }
+  }
+
+  std::vector<std::thread> threads_;
+  std::mutex mutex_;
+  std::condition_variable wake_, done_;
+  std::shared_ptr<Job> job_;
+  long generation_ = 0;
+  bool stop_ = false;
+};
+
+// Contiguous row ranges of about kChunkNonzeros nonzero counts each, at most
+// kMaxChunks of them, as boundaries (first row of each range, then n). The
+// ranges depend on the data alone, so sums reduced range by range in order
+// are the same for any number of threads; a small block is one range and
+// runs on the calling thread.
+constexpr std::size_t kChunkNonzeros = 65536;
+constexpr int kMaxChunks = 64;
+
+std::vector<int> row_chunks(const std::vector<int>& rowptr, int n) {
+  const std::size_t nnz = n > 0 ? static_cast<std::size_t>(rowptr[static_cast<std::size_t>(n)]) : 0;
+  const int n_chunks = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(
+      static_cast<std::size_t>(kMaxChunks), (nnz + kChunkNonzeros - 1) / kChunkNonzeros)));
+  std::vector<int> bounds{0};
+  for (int c = 1; c < n_chunks; ++c) {
+    const auto target = static_cast<int>(nnz * static_cast<std::size_t>(c) / static_cast<std::size_t>(n_chunks));
+    const int row = static_cast<int>(std::upper_bound(rowptr.begin(), rowptr.begin() + n + 1, target) - rowptr.begin()) - 1;
+    if (row > bounds.back() && row < n) bounds.push_back(row);
+  }
+  bounds.push_back(n);
+  return bounds;
 }
+
+// Run fn(begin, end, chunk) on each row range of bounds.
+void run_chunks(WorkPool& pool, const std::vector<int>& bounds,
+                const std::function<void(int, int, int)>& fn) {
+  pool.run(static_cast<int>(bounds.size()) - 1, [&](int c) {
+    fn(bounds[static_cast<std::size_t>(c)], bounds[static_cast<std::size_t>(c + 1)], c);
+  });
+}
+
+// ---- progress reporting -----------------------------------------------------
+
+// Concatenate values into one message; floating-point values are written
+// with four significant digits.
+template <typename... Args>
+std::string msg(const Args&... args) {
+  std::ostringstream out;
+  out << std::setprecision(4);
+  (out << ... << args);
+  return out.str();
+}
+
+// Molecule counts and log-likelihoods are reported rounded to integers.
+long long whole(double v) { return std::llround(v); }
+
+// "1 source", "3 sources".
+std::string count_of(std::size_t n, const std::string& noun) {
+  return msg(n, " ", noun, n == 1 ? "" : "s");
+}
+std::string count_of(int n, const std::string& noun) {
+  return count_of(static_cast<std::size_t>(std::max(n, 0)), noun);
+}
+
+// Forwards messages to GenerativeOptions::progress together with the
+// seconds elapsed since the previous message. Stage boundaries call emit()
+// directly; long loops test due() first, so that they report at most once
+// per progress_interval_sec. Messages are emitted from the calling thread
+// only, never from worker threads.
+class FitProgress {
+ public:
+  explicit FitProgress(const GenerativeOptions& opt)
+      : fn_(opt.progress),
+        interval_(opt.progress_interval_sec),
+        last_(std::chrono::steady_clock::now()) {}
+
+  bool on() const { return static_cast<bool>(fn_); }
+
+  bool due() const {
+    return on() && std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - last_).count() >= interval_;
+  }
+
+  void emit(const std::string& message) {
+    if (!fn_) return;
+    const auto now = std::chrono::steady_clock::now();
+    fn_(message, std::chrono::duration<double>(now - last_).count());
+    last_ = now;
+  }
+
+ private:
+  const std::function<void(const std::string&, double)>& fn_;
+  double interval_;
+  std::chrono::steady_clock::time_point last_;
+};
 
 // ---- per-target-type working state ------------------------------------------
 
@@ -134,7 +306,9 @@ struct PairState {
   std::vector<double> psi;      // G, decontaminated, zeroed on target genes
   std::vector<int> guide;
   double share_guide = 0.0;
+  std::vector<double> stratum;  // ordered dose covariate per row
   std::vector<double> lam_cell; // dose prior per row of the block
+  double cross_attributed = 0.0; // guide molecules explained by other sources
 };
 
 }  // namespace
@@ -171,6 +345,93 @@ std::vector<double> pava_increasing(
   return out;
 }
 
+AdditiveIsotonicFit additive_isotonic_fit(
+    const std::vector<double>& y,
+    const std::vector<double>& w,
+    const std::vector<std::vector<int>>& strata,
+    const std::vector<int>& n_levels,
+    const std::vector<int>& reference,
+    int max_cycles,
+    double tol,
+    const std::vector<int>& cap_upto) {
+  const std::size_t n = y.size();
+  const int C = static_cast<int>(strata.size());
+  if (w.size() != n || static_cast<int>(n_levels.size()) != C ||
+      static_cast<int>(reference.size()) != C) {
+    throw std::runtime_error("additive_isotonic_fit: inconsistent inputs");
+  }
+  AdditiveIsotonicFit fit;
+  fit.components.resize(static_cast<std::size_t>(C));
+  for (int c = 0; c < C; ++c) {
+    if (strata[static_cast<std::size_t>(c)].size() != n) {
+      throw std::runtime_error("additive_isotonic_fit: strata do not match rows");
+    }
+    fit.components[static_cast<std::size_t>(c)].assign(
+        static_cast<std::size_t>(std::max(n_levels[static_cast<std::size_t>(c)], 1)), 0.0);
+  }
+  double wsum = 0.0;
+  for (std::size_t i = 0; i < n; ++i) wsum += w[i];
+  if (n == 0 || wsum <= 0.0) return fit;
+  // the sum of all components at each row, kept current as each component
+  // changes, so that a component's update costs one pass over the rows
+  std::vector<double> pred(n, 0.0);
+  {
+    double acc = 0.0;
+    for (std::size_t i = 0; i < n; ++i) acc += w[i] * y[i];
+    fit.intercept = acc / wsum;
+  }
+  for (int cycle = 0; cycle < max_cycles; ++cycle) {
+    double max_change = 0.0;
+    for (int c = 0; c < C; ++c) {
+      auto& comp = fit.components[static_cast<std::size_t>(c)];
+      const std::size_t nl = comp.size();
+      std::vector<double> m(nl, 0.0);
+      std::vector<double> ww(nl, 0.0);
+      const auto& st = strata[static_cast<std::size_t>(c)];
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto s = static_cast<std::size_t>(st[i]);
+        const double r = y[i] - fit.intercept - (pred[i] - comp[s]);
+        m[s] += w[i] * r;
+        ww[s] += w[i];
+      }
+      std::vector<double> rate(nl, 0.0);
+      std::vector<double> wt(nl, 1e-12);
+      for (std::size_t l = 0; l < nl; ++l) {
+        if (ww[l] > 0.0) {
+          rate[l] = m[l] / ww[l];
+          wt[l] = ww[l];
+        }
+      }
+      const auto fitted = pava_increasing(rate, wt);
+      double base = fitted[static_cast<std::size_t>(
+          std::min(std::max(reference[static_cast<std::size_t>(c)], 0), static_cast<int>(nl) - 1))];
+      if (c < static_cast<int>(cap_upto.size()) && cap_upto[static_cast<std::size_t>(c)] >= 0) {
+        double num = 0.0, den = 0.0;
+        const int upto = std::min(cap_upto[static_cast<std::size_t>(c)], static_cast<int>(nl) - 1);
+        for (int l = 0; l <= upto; ++l) {
+          num += wt[static_cast<std::size_t>(l)] * fitted[static_cast<std::size_t>(l)];
+          den += wt[static_cast<std::size_t>(l)];
+        }
+        if (den > 0.0) base = std::min(base, num / den);
+      }
+      std::vector<double> change(nl, 0.0);
+      for (std::size_t l = 0; l < nl; ++l) {
+        const double v = std::max(fitted[l] - base, 0.0);
+        change[l] = v - comp[l];
+        max_change = std::max(max_change, std::fabs(change[l]));
+        comp[l] = v;
+      }
+      for (std::size_t i = 0; i < n; ++i) pred[i] += change[static_cast<std::size_t>(st[i])];
+    }
+    double acc = 0.0;
+    for (std::size_t i = 0; i < n; ++i) acc += w[i] * (y[i] - pred[i]);
+    fit.intercept = acc / wsum;
+    fit.cycles = cycle + 1;
+    if (max_change < tol) break;
+  }
+  return fit;
+}
+
 // ---- the fit -----------------------------------------------------------------
 
 GenerativeResult fit_generative(
@@ -192,6 +453,7 @@ GenerativeResult fit_generative(
     const GenerativeOptions& opt) {
   const int n_cells = static_cast<int>(cell_ids.size());
   const int G = n_genes;
+  WorkPool pool(std::max(1, opt.num_threads));
   if (static_cast<int>(counts_indptr.size()) != n_cells + 1) {
     throw std::runtime_error("generative: counts indptr does not match cells");
   }
@@ -199,6 +461,47 @@ GenerativeResult fit_generative(
       type_codes.size() != cell_ids.size()) {
     throw std::runtime_error("generative: cell metadata does not match cells");
   }
+  FitProgress progress(opt);
+  const auto type_label = [&](int t) {
+    return static_cast<int>(opt.type_names.size()) == n_types
+        ? opt.type_names[static_cast<std::size_t>(t)]
+        : msg("type ", t);
+  };
+  // Source groups: the codes that act as sources, and the group of each type.
+  const bool grouped = !opt.source_codes.empty();
+  if (grouped && opt.source_codes.size() != cell_ids.size()) {
+    throw std::runtime_error("generative: source_codes does not match cells");
+  }
+  const std::vector<int>& src_codes = grouped ? opt.source_codes : type_codes;
+  const int n_src = grouped ? opt.n_source_types : n_types;
+  std::vector<int> group_of_type(static_cast<std::size_t>(std::max(n_types, 0)), -1);
+  for (int c = 0; c < n_cells; ++c) {
+    const int t = type_codes[static_cast<std::size_t>(c)];
+    if (t < 0) continue;
+    const int sg = src_codes[static_cast<std::size_t>(c)];
+    if (t >= n_types || sg < 0 || sg >= n_src) {
+      throw std::runtime_error("generative: a typed cell has no source group or a code out of range");
+    }
+    int& g = group_of_type[static_cast<std::size_t>(t)];
+    if (g < 0) g = sg;
+    else if (g != sg) throw std::runtime_error(msg("generative: cells of ", type_label(t), " lie in two source groups"));
+  }
+  for (const auto& pr : pairs) {
+    if (pr.source_type < 0 || pr.source_type >= n_src || pr.target_type < 0 || pr.target_type >= n_types) {
+      throw std::runtime_error("generative: a pair's source group or target type is out of range");
+    }
+  }
+  const auto source_label = [&](int sg) {
+    if (!grouped) return type_label(sg);
+    return static_cast<int>(opt.source_names.size()) == n_src ? opt.source_names[static_cast<std::size_t>(sg)]
+                                                               : msg("group ", sg);
+  };
+  progress.emit(msg("Generative fit: ", count_of(n_cells, "cell"), ", ", count_of(G, "gene"),
+                    ", ", count_of(n_types, "type"), grouped ? msg(" in ", count_of(n_src, "source group")) : std::string(), ", ",
+                    count_of(pairs.size(), "source-target pair"), ", ",
+                    counts_values.size(), " nonzero counts; ",
+                    count_of(opt.outer_rounds, "outer round"), ", ",
+                    count_of(opt.num_threads, "thread")));
   GenerativeResult result;
   result.removed.assign(counts_values.size(), 0.0);
   result.removed_without_retention.assign(counts_values.size(), 0.0);
@@ -209,6 +512,11 @@ GenerativeResult fit_generative(
   result.pair_alpha.resize(pairs.size());
   result.pair_rho.resize(pairs.size());
   result.pair_induced.resize(pairs.size());
+  result.type_programs.resize(static_cast<std::size_t>(n_types));
+  result.cell_weights.resize(static_cast<std::size_t>(n_cells));
+  result.pair_profile.resize(pairs.size());
+  result.pair_induced_profile.resize(pairs.size());
+  result.type_ambient_profile.resize(static_cast<std::size_t>(n_types));
 
   // Per-cell totals and per-type pseudobulk profiles (counts per million).
   std::vector<double> totals(static_cast<std::size_t>(n_cells), 0.0);
@@ -234,27 +542,221 @@ GenerativeResult fit_generative(
       for (int g = 0; g < G; ++g) profiles_cpm(g, t) *= 1e6 / denom;
     }
   }
+  // The ownership groups' profiles (counts per million) and the group that
+  // owns each gene (the highest level): the source groups unless
+  // owner_codes names another level. A source or a target owns a gene when
+  // its cells lie in the gene's ownership group.
+  const bool own_level = !opt.owner_codes.empty();
+  if (own_level && (opt.owner_codes.size() != cell_ids.size() || opt.n_owner_types <= 0)) {
+    throw std::runtime_error("generative: owner_codes does not match cells");
+  }
+  const std::vector<int>& own_codes = own_level ? opt.owner_codes : src_codes;
+  const int n_own = own_level ? opt.n_owner_types : n_src;
+  std::vector<char> owns_src(static_cast<std::size_t>(n_src) * n_own, 0);
+  std::vector<char> owns_type(static_cast<std::size_t>(std::max(n_types, 0)) * n_own, 0);
+  DenseMatrix own_cpm(G, n_own, 0.0);
+  {
+    std::vector<double> own_totals(static_cast<std::size_t>(n_own), 0.0);
+    for (int c = 0; c < n_cells; ++c) {
+      const int og = own_codes[static_cast<std::size_t>(c)];
+      const int sg = src_codes[static_cast<std::size_t>(c)];
+      const int t = type_codes[static_cast<std::size_t>(c)];
+      if (og < 0) continue;
+      if (og >= n_own) throw std::runtime_error("generative: an owner code is out of range");
+      if (sg >= 0) owns_src[static_cast<std::size_t>(sg) * n_own + og] = 1;
+      if (t >= 0) owns_type[static_cast<std::size_t>(t) * n_own + og] = 1;
+      own_totals[static_cast<std::size_t>(og)] += totals[static_cast<std::size_t>(c)];
+      for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
+        own_cpm(counts_indices[static_cast<std::size_t>(p)], og) += counts_values[static_cast<std::size_t>(p)];
+      }
+    }
+    for (int og = 0; og < n_own; ++og) {
+      const double denom = std::max(own_totals[static_cast<std::size_t>(og)], 1.0);
+      for (int g = 0; g < G; ++g) own_cpm(g, og) *= 1e6 / denom;
+    }
+  }
   std::vector<int> top_type(static_cast<std::size_t>(G), -1);
+  std::vector<int> second_type(static_cast<std::size_t>(G), -1);
+  if (!opt.gene_owner.empty() && opt.gene_owner.size() != static_cast<std::size_t>(G)) {
+    throw std::runtime_error("generative: gene_owner must hold one code per gene");
+  }
+  if (!opt.gene_owner2.empty() && opt.gene_owner2.size() != static_cast<std::size_t>(G)) {
+    throw std::runtime_error("generative: gene_owner2 must hold one code per gene");
+  }
+  if (!(opt.owner_margin >= 1.0)) throw std::runtime_error("generative: owner_margin must be at least 1");
   for (int g = 0; g < G; ++g) {
-    double best = -1.0;
-    for (int t = 0; t < n_types; ++t) {
-      if (profiles_cpm(g, t) > best) {
-        best = profiles_cpm(g, t);
-        top_type[static_cast<std::size_t>(g)] = t;
+    const int given = opt.gene_owner.empty() ? -1 : opt.gene_owner[static_cast<std::size_t>(g)];
+    const int given2 = opt.gene_owner2.empty() ? -1 : opt.gene_owner2[static_cast<std::size_t>(g)];
+    if (given >= n_own || given2 >= n_own) throw std::runtime_error("generative: a gene_owner code is out of range");
+    if (given >= 0) {
+      top_type[static_cast<std::size_t>(g)] = given;
+      if (given2 >= 0 && given2 != given) second_type[static_cast<std::size_t>(g)] = given2;
+      continue;
+    }
+    double best = -1.0, second = -1.0;
+    int best_og = -1, second_og = -1;
+    for (int og = 0; og < n_own; ++og) {
+      const double v = own_cpm(g, og);
+      if (v > best) {
+        second = best; second_og = best_og;
+        best = v; best_og = og;
+      } else if (v > second) {
+        second = v; second_og = og;
+      }
+    }
+    top_type[static_cast<std::size_t>(g)] = best_og;
+    // a contested gene: the second level within the margin of the first
+    if (opt.owner_margin > 1.0 && second_og >= 0 && second > 0.0 && second * opt.owner_margin >= best) {
+      second_type[static_cast<std::size_t>(g)] = second_og;
+    }
+  }
+  result.gene_owner = top_type;
+  result.gene_owner2 = second_type;
+  // Source types whose pooled profiles are nearly the same: reported, since
+  // the fit treats each one's material in the other as contamination.
+  if (opt.close_types_tv > 0.0 && n_src > 1) {
+    DenseMatrix src_prof(G, n_src, 0.0);
+    std::vector<double> src_tot(static_cast<std::size_t>(n_src), 0.0);
+    for (int c = 0; c < n_cells; ++c) {
+      const int sg = src_codes[static_cast<std::size_t>(c)];
+      if (sg < 0) continue;
+      src_tot[static_cast<std::size_t>(sg)] += totals[static_cast<std::size_t>(c)];
+      for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
+        src_prof(counts_indices[static_cast<std::size_t>(p)], sg) += counts_values[static_cast<std::size_t>(p)];
+      }
+    }
+    for (int a = 0; a < n_src; ++a) {
+      if (!(src_tot[static_cast<std::size_t>(a)] > 0.0)) continue;
+      for (int b = a + 1; b < n_src; ++b) {
+        if (!(src_tot[static_cast<std::size_t>(b)] > 0.0)) continue;
+        double tv = 0.0;
+        for (int g = 0; g < G; ++g) {
+          tv += std::abs(src_prof(g, a) / src_tot[static_cast<std::size_t>(a)] -
+                         src_prof(g, b) / src_tot[static_cast<std::size_t>(b)]);
+        }
+        tv *= 0.5;
+        if (tv < opt.close_types_tv) result.close_types.push_back({a, b, tv});
+      }
+    }
+    std::sort(result.close_types.begin(), result.close_types.end(),
+              [](const GenerativeCloseTypes& u, const GenerativeCloseTypes& v) { return u.tv_distance < v.tv_distance; });
+    for (const auto& ct : result.close_types) {
+      progress.emit(msg("Close source types: ", source_label(ct.type_a), " and ", source_label(ct.type_b),
+                        " have nearly the same expression profile (total variation ", ct.tv_distance,
+                        "): two labels of one type, or one type made largely of the other's material; ",
+                        "each one's material in the other is treated as contamination"));
+    }
+  }
+  const auto source_owns = [&](int S, int g) {
+    const int og = top_type[static_cast<std::size_t>(g)];
+    const int og2 = second_type[static_cast<std::size_t>(g)];
+    return (og >= 0 && owns_src[static_cast<std::size_t>(S) * n_own + og] != 0) ||
+        (og2 >= 0 && owns_src[static_cast<std::size_t>(S) * n_own + og2] != 0);
+  };
+  const auto target_owns = [&](int T, int g) {
+    const int og = top_type[static_cast<std::size_t>(g)];
+    const int og2 = second_type[static_cast<std::size_t>(g)];
+    return (og >= 0 && owns_type[static_cast<std::size_t>(T) * n_own + og] != 0) ||
+        (og2 >= 0 && owns_type[static_cast<std::size_t>(T) * n_own + og2] != 0);
+  };
+
+  // Spatial covariates: exposure counts, nearest-type distances, and (with
+  // a dose ladder) the rank of the nearest cell of each type.
+  if (opt.dose_mode != "marginal" && opt.dose_mode != "joint") {
+    throw std::runtime_error("generative: dose_mode must be \"marginal\" or \"joint\"");
+  }
+  const int ladder_n = static_cast<int>(opt.dose_ladder.size());
+  for (int l = 0; l < ladder_n; ++l) {
+    const int k = opt.dose_ladder[static_cast<std::size_t>(l)];
+    const int prev = l == 0 ? opt.neighbor_k : opt.dose_ladder[static_cast<std::size_t>(l - 1)];
+    if (k <= prev) {
+      throw std::runtime_error("generative: dose_ladder must ascend and exceed neighbor_k");
+    }
+  }
+  const bool joint_dose = opt.dose_mode == "joint";
+  if (opt.induced_share != "cluster" && opt.induced_share != "group") {
+    throw std::runtime_error("generative: induced_share must be \"cluster\" or \"group\"");
+  }
+  const bool share_induced = opt.induced_share == "group";
+  if (opt.owned_gene_profile != "zero" && opt.owned_gene_profile != "measured" &&
+      opt.owned_gene_profile != "unexposed") {
+    throw std::runtime_error("generative: owned_gene_profile must be \"zero\", \"measured\" or \"unexposed\"");
+  }
+  if (opt.profile_compartment != "outside" && opt.profile_compartment != "whole" &&
+      opt.profile_compartment != "fitted") {
+    throw std::runtime_error(
+        "generative: profile_compartment must be \"outside\", \"whole\" or \"fitted\"");
+  }
+  if (opt.profile_update != "own_share" && opt.profile_update != "kept_counts") {
+    throw std::runtime_error("generative: profile_update must be \"own_share\" or \"kept_counts\"");
+  }
+  const bool kept_count_profiles = opt.profile_update == "kept_counts";
+  // Position of a gene within a column of the count matrix (-1 when absent),
+  // for weighting a tallied molecule count by what a round kept of it.
+  bool indices_sorted = true;
+  for (int c = 0; c < n_cells && indices_sorted; ++c) {
+    for (int p = counts_indptr[c] + 1; p < counts_indptr[c + 1]; ++p) {
+      if (counts_indices[static_cast<std::size_t>(p)] <= counts_indices[static_cast<std::size_t>(p - 1)]) {
+        indices_sorted = false;
+        break;
       }
     }
   }
-
-  // Spatial covariates: exposure counts and nearest-type distances.
+  std::vector<int> col_order;
+  if (!indices_sorted) {
+    col_order.resize(counts_indices.size());
+    std::iota(col_order.begin(), col_order.end(), 0);
+    for (int c = 0; c < n_cells; ++c) {
+      std::sort(col_order.begin() + counts_indptr[c], col_order.begin() + counts_indptr[c + 1],
+                [&](int a, int b) { return counts_indices[static_cast<std::size_t>(a)] < counts_indices[static_cast<std::size_t>(b)]; });
+    }
+  }
+  const auto count_position = [&](int c, int g) -> int {
+    const int lo = counts_indptr[c];
+    const int hi = counts_indptr[c + 1];
+    if (indices_sorted) {
+      const auto it = std::lower_bound(counts_indices.begin() + lo, counts_indices.begin() + hi, g);
+      return (it != counts_indices.begin() + hi && *it == g) ? static_cast<int>(it - counts_indices.begin()) : -1;
+    }
+    const auto it = std::lower_bound(col_order.begin() + lo, col_order.begin() + hi, g,
+                                     [&](int pos, int gene) { return counts_indices[static_cast<std::size_t>(pos)] < gene; });
+    return (it != col_order.begin() + hi && counts_indices[static_cast<std::size_t>(*it)] == g) ? *it : -1;
+  };
+  progress.emit("Computed per-cell totals and per-type expression profiles");
   const DenseMatrix exposure_counts =
-      cell_neighbor_type_counts(x, y, type_codes, n_types, opt.neighbor_k);
-  const DenseMatrix nearest_dist = cell_nearest_type_distance(x, y, type_codes, n_types);
+      cell_neighbor_type_counts(x, y, src_codes, n_src, opt.neighbor_k);
+  progress.emit(msg("Counted the cell types among each cell's ", opt.neighbor_k,
+                    " nearest neighbors (exposure)"));
+  if (opt.alpha_prior_strength < 0.0 || !(opt.alpha_strength_start > 0.0) ||
+      !(opt.alpha_strength_min > 0.0) || opt.alpha_strength_max < opt.alpha_strength_min) {
+    throw std::runtime_error("generative: alpha_prior_strength must be non-negative (0 to estimate it), "
+                             "alpha_strength_start and alpha_strength_min positive, "
+                             "alpha_strength_max at least alpha_strength_min");
+  }
+  const DenseMatrix nearest_dist = cell_nearest_type_distance(x, y, src_codes, n_src);
+  // the distance to the nearest cell of every target type, for the bordering source cells
+  const DenseMatrix nearest_dist_target = grouped ? cell_nearest_type_distance(x, y, type_codes, n_types)
+                                                  : DenseMatrix(1, 1, 0.0);
+  const auto nearest_target = [&](int c, int T) { return grouped ? nearest_dist_target(c, T) : nearest_dist(c, T); };
+  progress.emit("Computed each cell's distance to the nearest cell of every type");
+  const DenseMatrix nearest_rank = ladder_n > 0
+      ? cell_nearest_type_rank(x, y, src_codes, n_src,
+                               opt.dose_ladder[static_cast<std::size_t>(ladder_n - 1)])
+      : DenseMatrix(1, 1, 0.0);
+  if (ladder_n > 0) {
+    progress.emit(msg("Ranked the nearest cell of every type among each cell's ",
+                      opt.dose_ladder[static_cast<std::size_t>(ladder_n - 1)],
+                      " nearest neighbors (dose ladder)"));
+  }
 
-  // Cells of each type in column order.
+  // Cells of each type, and of each source group, in column order.
   std::vector<std::vector<int>> type_cols(static_cast<std::size_t>(n_types));
+  std::vector<std::vector<int>> src_cols(static_cast<std::size_t>(n_src));
   for (int c = 0; c < n_cells; ++c) {
     const int t = type_codes[static_cast<std::size_t>(c)];
     if (t >= 0) type_cols[static_cast<std::size_t>(t)].push_back(c);
+    const int sg = src_codes[static_cast<std::size_t>(c)];
+    if (sg >= 0) src_cols[static_cast<std::size_t>(sg)].push_back(c);
   }
 
   // ---- molecule-derived preparation ----------------------------------------
@@ -264,6 +766,10 @@ GenerativeResult fit_generative(
   // Cytoplasmic counts are only ever summed over column subsets, so they are
   // stored per column as sparse (gene, count) pairs.
   std::vector<std::vector<std::pair<int, float>>> cyto(static_cast<std::size_t>(n_cells));
+  // The molecules inside nuclei, tallied apart only when the profile mixes
+  // the two compartments (profile_compartment "fitted" with a flagged run).
+  std::vector<std::vector<std::pair<int, float>>> nucl(static_cast<std::size_t>(n_cells));
+  bool split_compartments = false;
   const bool have_molecules = !molecules_parquet.empty();
   const bool explicit_programs = !programs_flat.empty();
   if (explicit_programs) {
@@ -297,10 +803,16 @@ GenerativeResult fit_generative(
     int max_run_idx = 0;
     for (const int i : run_cell_idx) max_run_idx = std::max(max_run_idx, i);
     std::vector<int> col_of_run(static_cast<std::size_t>(max_run_idx + 1), -1);
+    std::size_t n_matched = 0;
     for (std::size_t i = 0; i < run_cell_ids.size(); ++i) {
       const auto it = col_of_id.find(run_cell_ids[i]);
-      if (it != col_of_id.end()) col_of_run[static_cast<std::size_t>(run_cell_idx[i])] = it->second;
+      if (it != col_of_id.end()) {
+        col_of_run[static_cast<std::size_t>(run_cell_idx[i])] = it->second;
+        ++n_matched;
+      }
     }
+    progress.emit(msg("Read the run's cell table: ", run_cell_ids.size(), " cells, ",
+                      n_matched, " matched to count-matrix columns"));
 
     const auto mol = read_parquet(molecules_parquet);
     const auto gene_idx = extract_int_column(*mol, "gene_idx");
@@ -309,10 +821,15 @@ GenerativeResult fit_generative(
     const bool has_nucleus = table_has_column(*mol, "overlaps_nucleus");
     std::vector<int> nucleus;
     if (has_nucleus) nucleus = extract_int_column(*mol, "overlaps_nucleus");
-    result.whole_cell_profiles = !has_nucleus;
+    const bool count_all = !has_nucleus || opt.profile_compartment == "whole";
+    split_compartments = has_nucleus && opt.profile_compartment == "fitted";
+    result.whole_cell_profiles = count_all;
 
     int n_factors = 0;
     for (const int k : labels) n_factors = std::max(n_factors, k + 1);
+    progress.emit(msg("Read the molecule table: ", gene_idx.size(), " molecules, ",
+                      count_of(n_factors, "factor"),
+                      has_nucleus ? "" : ", no nucleus-overlap flag"));
 
     // One pass accumulates everything needed: cytoplasmic per-column counts,
     // per-factor global gene profiles (for alignment), per-(type, factor)
@@ -326,6 +843,7 @@ GenerativeResult fit_generative(
       // temporary dense per-column gene tallies would be too large; build the
       // cytoplasmic counts by sorting (column, gene) keys.
       std::vector<std::int64_t> keys;
+      std::vector<std::int64_t> keys_nuc;
       keys.reserve(gene_idx.size());
       for (std::size_t i = 0; i < gene_idx.size(); ++i) {
         const int ci = cell_idx[i];
@@ -342,19 +860,33 @@ GenerativeResult fit_generative(
             type_factor_share(t, k) += 1.0;
           }
         }
-        if (!has_nucleus || nucleus[i] == 0) {
+        if (count_all || nucleus[i] == 0) {
           keys.push_back(static_cast<std::int64_t>(col) * G + g);
+        } else if (split_compartments) {
+          keys_nuc.push_back(static_cast<std::int64_t>(col) * G + g);
         }
       }
-      std::sort(keys.begin(), keys.end());
-      for (std::size_t i = 0; i < keys.size();) {
-        std::size_t j = i;
-        while (j < keys.size() && keys[j] == keys[i]) ++j;
-        const int col = static_cast<int>(keys[i] / G);
-        const int g = static_cast<int>(keys[i] % G);
-        cyto[static_cast<std::size_t>(col)].push_back({g, static_cast<float>(j - i)});
-        i = j;
-      }
+      const auto collapse = [&](std::vector<std::int64_t>& ks, std::vector<std::vector<std::pair<int, float>>>& tally) {
+        std::sort(ks.begin(), ks.end());
+        for (std::size_t i = 0; i < ks.size();) {
+          std::size_t j = i;
+          while (j < ks.size() && ks[j] == ks[i]) ++j;
+          const int col = static_cast<int>(ks[i] / G);
+          const int g = static_cast<int>(ks[i] % G);
+          tally[static_cast<std::size_t>(col)].push_back({g, static_cast<float>(j - i)});
+          i = j;
+        }
+      };
+      collapse(keys, cyto);
+      if (split_compartments) collapse(keys_nuc, nucl);
+      std::size_t n_entries = 0;
+      for (const auto& col : cyto) n_entries += col.size();
+      progress.emit(msg("Tallied factor-labeled molecules and ",
+                        count_all ? "whole-cell counts"
+                                  : split_compartments ? "counts inside and outside nuclei"
+                                                       : "cytoplasmic counts (molecules outside nuclei)",
+                        ": ", keys.size() + keys_nuc.size(), " molecules in ", n_entries,
+                        " nonzero cell-gene entries outside nuclei"));
     }
 
     // Factor-to-type alignment: supplied, or derived by cosine similarity of
@@ -401,6 +933,13 @@ GenerativeResult fit_generative(
       }
     }
     result.factor_alignment = alignment;
+    if (factor_programs) {
+      int n_aligned = 0;
+      for (const int t : alignment) n_aligned += t >= 0 ? 1 : 0;
+      progress.emit(msg(factor_to_type.empty() ? "Derived" : "Using the supplied",
+                        " factor-to-type alignment: ", n_aligned, " of ", alignment.size(),
+                        " factors aligned to a type"));
+    }
 
     // Program initializations: the type's aligned factors plus unaligned
     // factors carrying at least program_share_min of the type's molecules;
@@ -483,44 +1022,324 @@ GenerativeResult fit_generative(
     for (int g = 0; g < G; ++g) F(0, g) = profiles_cpm(g, t) / std::max(sum, 1.0);
     program_init[static_cast<std::size_t>(t)] = std::move(F);
   }
-
-  // Interface-local raw transfer profile of source S toward target type T:
-  // cytoplasmic profile of S cells within near_um of the nearest T cell,
-  // widening to 100 um and then all S cells when too few molecules.
-  const auto near_profile = [&](int S, int T) {
-    std::vector<double> prof(static_cast<std::size_t>(G), 0.0);
-    const double radii[3] = {opt.near_um, 100.0, std::numeric_limits<double>::infinity()};
-    for (const double r : radii) {
-      std::fill(prof.begin(), prof.end(), 0.0);
-      double total = 0.0;
-      for (const int c : type_cols[static_cast<std::size_t>(S)]) {
-        const double d = nearest_dist(c, T);
-        if (!(d <= r)) continue;
-        for (const auto& [g, v] : cyto[static_cast<std::size_t>(c)]) {
-          prof[static_cast<std::size_t>(g)] += v;
-          total += v;
-        }
-      }
-      if (total >= opt.near_min_molecules || std::isinf(r)) {
-        for (auto& v : prof) v /= std::max(total, 1.0);
-        return prof;
-      }
-    }
-    return prof;
-  };
-  // Cache raw profiles per pair (decontamination is applied per round).
-  std::vector<std::vector<double>> psi_raw(pairs.size());
-  for (std::size_t j = 0; j < pairs.size(); ++j) {
-    psi_raw[j] = near_profile(pairs[j].source_type, pairs[j].target_type);
+  {
+    int n_init = 0;
+    for (const auto& F : program_init) n_init += F.rows();
+    progress.emit(msg("Initialized ", count_of(n_init, "expression program"), " over ",
+                      count_of(n_types, "type"), " (",
+                      explicit_programs ? "explicit programs"
+                          : factor_programs ? "factor-labeled molecules"
+                          : cluster_programs
+                          ? "pooled profiles; clustered programs are derived per type"
+                          : "pooled profiles",
+                      ")"));
   }
 
-  // Per-gene own-expression fraction of each type, from the previous outer
-  // round, used to decontaminate the source profiles.
-  std::vector<std::vector<double>> own_frac(static_cast<std::size_t>(n_types));
+  // Interface-local raw profile of source S toward target type T: the
+  // tallied molecules of the S cells within near_um of the nearest T cell,
+  // widening to 100 um and then all S cells while the cells hold fewer than
+  // near_min_molecules. Both tallies (outside nuclei; inside, when kept
+  // apart) are summed over the same cells. A weight per count position,
+  // when given, multiplies each cell-gene count (the share a round kept).
+  const auto near_sums = [&](int S, int T, const std::vector<double>* weight,
+                             std::vector<double>& sum_out, std::vector<double>& sum_in,
+                             double& tot_out, double& tot_in) {
+    const double radii[3] = {opt.near_um, 100.0, std::numeric_limits<double>::infinity()};
+    for (const double r : radii) {
+      sum_out.assign(static_cast<std::size_t>(G), 0.0);
+      sum_in.assign(static_cast<std::size_t>(G), 0.0);
+      tot_out = 0.0;
+      tot_in = 0.0;
+      for (const int c : src_cols[static_cast<std::size_t>(S)]) {
+        const double d = nearest_target(c, T);
+        if (!(d <= r)) continue;
+        for (const auto& [g, v] : cyto[static_cast<std::size_t>(c)]) {
+          double w = 1.0;
+          if (weight) {
+            const int pos = count_position(c, g);
+            if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
+          }
+          sum_out[static_cast<std::size_t>(g)] += v * w;
+          tot_out += v * w;
+        }
+        for (const auto& [g, v] : nucl[static_cast<std::size_t>(c)]) {
+          double w = 1.0;
+          if (weight) {
+            const int pos = count_position(c, g);
+            if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
+          }
+          sum_in[static_cast<std::size_t>(g)] += v * w;
+          tot_in += v * w;
+        }
+      }
+      if (tot_out + tot_in >= opt.near_min_molecules || std::isinf(r)) return;
+    }
+  };
+  // The pair profiles: the outside-nuclei (or whole-cell) profile, mixed with
+  // the inside-nuclei profile at the source type's nuclear share when the
+  // compartments are kept apart.
+  std::vector<std::vector<double>> psi_raw(pairs.size());
+  std::vector<double> type_nuclear_share(static_cast<std::size_t>(n_src), 0.0);
+  std::vector<double> pair_nuclear_share(pairs.size(), 0.0);
+  std::vector<std::vector<double>> raw_out(pairs.size()), raw_in(pairs.size());
+  std::vector<double> raw_tot_out(pairs.size(), 0.0), raw_tot_in(pairs.size(), 0.0);
+  const auto build_profiles = [&](const std::vector<double>* weight) {
+    for (std::size_t j = 0; j < pairs.size(); ++j) {
+      near_sums(pairs[j].source_type, pairs[j].target_type, weight, raw_out[j], raw_in[j],
+                raw_tot_out[j], raw_tot_in[j]);
+      if (progress.due()) {
+        progress.emit(msg("Interface-local source profiles: pair ", j + 1, "/", pairs.size()));
+      }
+      auto& prof = psi_raw[j];
+      prof.assign(static_cast<std::size_t>(G), 0.0);
+      const double pi = split_compartments ? type_nuclear_share[static_cast<std::size_t>(pairs[j].source_type)] : 0.0;
+      pair_nuclear_share[j] = pi;
+      for (int g = 0; g < G; ++g) {
+        prof[static_cast<std::size_t>(g)] = pi * raw_in[j][static_cast<std::size_t>(g)] / std::max(raw_tot_in[j], 1.0) +
+            (1.0 - pi) * raw_out[j][static_cast<std::size_t>(g)] / std::max(raw_tot_out[j], 1.0);
+      }
+      if (opt.owned_gene_profile == "unexposed") {
+        // the genes the target's group owns take the level of the source's
+        // cells with no cell of that group among their nearest neighbors
+        // (all the source's cells when those hold too few molecules), scaled
+        // so that the two profiles agree in total over the other genes
+        const int tg = group_of_type[static_cast<std::size_t>(pairs[j].target_type)];
+        const int tT = pairs[j].target_type;
+        std::vector<double> far_out(static_cast<std::size_t>(G), 0.0), far_in(static_cast<std::size_t>(G), 0.0);
+        double ftot_out = 0.0, ftot_in = 0.0;
+        for (const bool only_unexposed : {true, false}) {
+          std::fill(far_out.begin(), far_out.end(), 0.0);
+          std::fill(far_in.begin(), far_in.end(), 0.0);
+          ftot_out = ftot_in = 0.0;
+          for (const int c : src_cols[static_cast<std::size_t>(pairs[j].source_type)]) {
+            if (only_unexposed && exposure_counts(c, tg) > 0.0) continue;
+            for (const auto& [g, v] : cyto[static_cast<std::size_t>(c)]) {
+              double w = 1.0;
+              if (weight) {
+                const int pos = count_position(c, g);
+                if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
+              }
+              far_out[static_cast<std::size_t>(g)] += v * w;
+              ftot_out += v * w;
+            }
+            for (const auto& [g, v] : nucl[static_cast<std::size_t>(c)]) {
+              double w = 1.0;
+              if (weight) {
+                const int pos = count_position(c, g);
+                if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
+              }
+              far_in[static_cast<std::size_t>(g)] += v * w;
+              ftot_in += v * w;
+            }
+          }
+          if (ftot_out + ftot_in >= opt.near_min_molecules) break;
+        }
+        double sum_prof = 0.0, sum_far = 0.0;
+        std::vector<double> far(static_cast<std::size_t>(G), 0.0);
+        for (int g = 0; g < G; ++g) {
+          far[static_cast<std::size_t>(g)] = pi * far_in[static_cast<std::size_t>(g)] / std::max(ftot_in, 1.0) +
+              (1.0 - pi) * far_out[static_cast<std::size_t>(g)] / std::max(ftot_out, 1.0);
+          if (target_owns(tT, g)) continue;
+          sum_prof += prof[static_cast<std::size_t>(g)];
+          sum_far += far[static_cast<std::size_t>(g)];
+        }
+        const double scale = sum_far > 0.0 ? sum_prof / sum_far : 0.0;
+        for (int g = 0; g < G; ++g) {
+          if (target_owns(tT, g)) {
+            prof[static_cast<std::size_t>(g)] = scale * far[static_cast<std::size_t>(g)];
+          }
+        }
+      }
+    }
+  };
+  build_profiles(nullptr);
+  progress.emit(msg("Computed interface-local source profiles for ",
+                    count_of(pairs.size(), "pair")));
+
+  // One nuclear share per source type: the mix of the inside and outside
+  // profiles that best predicts, over the type's pairs, the excess of the
+  // source-owned genes in the target cells, with the weights of the
+  // induced-expression screen and the same allowance for genes that are
+  // disproportionate under either single profile (candidate responses of
+  // the target, left out). The amount of each pair is free; the share is
+  // searched on a grid of 0.05. pair_data fills, for one pair, the excess
+  // of each gene over the unexposed cells' rate, the part of its variance
+  // that does not depend on the fitted amount, and the source-owned gene
+  // set; it returns false for a pair without enough cells.
+  const auto estimate_shares = [&](const std::function<bool(std::size_t, std::vector<double>&, std::vector<double>&,
+                                                            std::vector<int>&)>& pair_data,
+                                   const std::string& what) {
+    constexpr int kGrid = 20;
+    std::vector<std::vector<double>> objective(static_cast<std::size_t>(n_src),
+                                               std::vector<double>(kGrid + 1, 0.0));
+    std::vector<int> contributing(static_cast<std::size_t>(n_src), 0);
+    std::vector<double> excess(static_cast<std::size_t>(G)), base_var(static_cast<std::size_t>(G));
+    std::vector<int> gset;
+    for (std::size_t j = 0; j < pairs.size(); ++j) {
+      const int S = pairs[j].source_type;
+      std::fill(excess.begin(), excess.end(), 0.0);
+      std::fill(base_var.begin(), base_var.end(), 0.0);
+      gset.clear();
+      if (!pair_data(j, excess, base_var, gset)) continue;
+      if (gset.size() < 2) continue;
+      std::vector<double> p_out(static_cast<std::size_t>(G)), p_in(static_cast<std::size_t>(G)), p_whole(static_cast<std::size_t>(G));
+      for (int g = 0; g < G; ++g) {
+        p_out[static_cast<std::size_t>(g)] = raw_out[j][static_cast<std::size_t>(g)] / std::max(raw_tot_out[j], 1.0);
+        p_in[static_cast<std::size_t>(g)] = raw_in[j][static_cast<std::size_t>(g)] / std::max(raw_tot_in[j], 1.0);
+        p_whole[static_cast<std::size_t>(g)] = (raw_out[j][static_cast<std::size_t>(g)] + raw_in[j][static_cast<std::size_t>(g)]) /
+            std::max(raw_tot_out[j] + raw_tot_in[j], 1.0);
+      }
+      // the screen's proportional fit of one profile; flags the genes it finds disproportionate
+      const auto single_fit = [&](const std::vector<double>& prof, std::vector<char>& flag) {
+        double sum_excess = 0.0, sum_p = 0.0;
+        for (const int g : gset) {
+          sum_excess += excess[static_cast<std::size_t>(g)];
+          sum_p += prof[static_cast<std::size_t>(g)];
+        }
+        double slope = std::max(sum_excess / std::max(sum_p, 1e-12), 0.0);
+        for (int iter = 0; iter < 10; ++iter) {
+          double num = 0.0, den = 0.0;
+          for (const int g : gset) {
+            const double pr = prof[static_cast<std::size_t>(g)];
+            const double vr = base_var[static_cast<std::size_t>(g)] + slope * pr + 1.0;
+            num += excess[static_cast<std::size_t>(g)] * pr / vr;
+            den += pr * pr / vr;
+          }
+          slope = std::max(num / std::max(den, 1e-12), 0.0);
+        }
+        for (const int g : gset) {
+          const double expected = slope * prof[static_cast<std::size_t>(g)];
+          const double var = excess[static_cast<std::size_t>(g)] + base_var[static_cast<std::size_t>(g)] + 1.0;
+          const double z = (excess[static_cast<std::size_t>(g)] - expected) /
+              std::sqrt(var + (opt.profile_cv * expected) * (opt.profile_cv * expected));
+          if (z > opt.induced_z && excess[static_cast<std::size_t>(g)] > opt.induced_min_excess) flag[static_cast<std::size_t>(g)] = 1;
+        }
+        return slope;
+      };
+      std::vector<char> flag_out(static_cast<std::size_t>(G), 0), flag_whole(static_cast<std::size_t>(G), 0);
+      single_fit(p_out, flag_out);
+      const double slope_whole = single_fit(p_whole, flag_whole);
+      std::vector<double> weight(static_cast<std::size_t>(G), 0.0);
+      int n_used = 0;
+      for (const int g : gset) {
+        if (flag_out[static_cast<std::size_t>(g)] && flag_whole[static_cast<std::size_t>(g)]) continue;
+        weight[static_cast<std::size_t>(g)] = 1.0 / (base_var[static_cast<std::size_t>(g)] +
+                                                  slope_whole * p_whole[static_cast<std::size_t>(g)] + 1.0);
+        ++n_used;
+      }
+      if (n_used < 2) continue;
+      for (int k = 0; k <= kGrid; ++k) {
+        const double pi = static_cast<double>(k) / kGrid;
+        double num = 0.0, den = 0.0;
+        for (const int g : gset) {
+          const double w = weight[static_cast<std::size_t>(g)];
+          if (w == 0.0) continue;
+          const double xg = pi * p_in[static_cast<std::size_t>(g)] + (1.0 - pi) * p_out[static_cast<std::size_t>(g)];
+          num += w * xg * excess[static_cast<std::size_t>(g)];
+          den += w * xg * xg;
+        }
+        const double amount = std::max(num / std::max(den, 1e-300), 0.0);
+        double obj = 0.0;
+        for (const int g : gset) {
+          const double w = weight[static_cast<std::size_t>(g)];
+          if (w == 0.0) continue;
+          const double xg = pi * p_in[static_cast<std::size_t>(g)] + (1.0 - pi) * p_out[static_cast<std::size_t>(g)];
+          const double r = excess[static_cast<std::size_t>(g)] - amount * xg;
+          obj += w * r * r;
+        }
+        objective[static_cast<std::size_t>(S)][static_cast<std::size_t>(k)] += obj;
+      }
+      ++contributing[static_cast<std::size_t>(S)];
+    }
+    std::ostringstream shares;
+    for (int S = 0; S < n_src; ++S) {
+      if (contributing[static_cast<std::size_t>(S)] == 0) continue;
+      const auto& o = objective[static_cast<std::size_t>(S)];
+      const int best = static_cast<int>(std::min_element(o.begin(), o.end()) - o.begin());
+      type_nuclear_share[static_cast<std::size_t>(S)] = static_cast<double>(best) / kGrid;
+      shares << (shares.tellp() > 0 ? ", " : "") << source_label(S) << " "
+             << type_nuclear_share[static_cast<std::size_t>(S)] << " (" << contributing[static_cast<std::size_t>(S)] << " pairs)";
+    }
+    progress.emit(msg(what, shares.str()));
+  };
+  // Whether a pair has enough exposed and unexposed target cells for the
+  // share estimate, and the source-owned genes.
+  const auto share_pair_cells = [&](std::size_t j, int& n_exp, int& n_un) {
+    n_exp = 0;
+    n_un = 0;
+    for (const int c : type_cols[static_cast<std::size_t>(pairs[j].target_type)]) {
+      (exposure_counts(c, pairs[j].source_type) > 0.0 ? n_exp : n_un) += 1;
+    }
+    return n_exp >= 50 && n_un >= 50;
+  };
+  const auto source_owned = [&](int S, std::vector<int>& gset) {
+    for (int g = 0; g < G; ++g) {
+      if (source_owns(S, g)) gset.push_back(g);
+    }
+  };
+  if (split_compartments) {
+    estimate_shares(
+        [&](std::size_t j, std::vector<double>& excess, std::vector<double>& base_var, std::vector<int>& gset) {
+          int n_exp = 0, n_un = 0;
+          if (!share_pair_cells(j, n_exp, n_un)) return false;
+          const int S = pairs[j].source_type;
+          const int T = pairs[j].target_type;
+          std::vector<double> c_exp(static_cast<std::size_t>(G), 0.0), c_un(static_cast<std::size_t>(G), 0.0);
+          double t_exp = 0.0, t_un = 0.0;
+          for (const int c : type_cols[static_cast<std::size_t>(T)]) {
+            const bool exposed = exposure_counts(c, S) > 0.0;
+            auto& acc = exposed ? c_exp : c_un;
+            double tc = 0.0;
+            for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
+              acc[static_cast<std::size_t>(counts_indices[static_cast<std::size_t>(p)])] += counts_values[static_cast<std::size_t>(p)];
+              tc += counts_values[static_cast<std::size_t>(p)];
+            }
+            (exposed ? t_exp : t_un) += tc;
+          }
+          const double ratio = t_exp / std::max(t_un, 1.0);
+          source_owned(S, gset);
+          gset.erase(std::remove_if(gset.begin(), gset.end(), [&](int g) { return target_owns(T, g); }), gset.end());
+          for (const int g : gset) {
+            excess[static_cast<std::size_t>(g)] = c_exp[static_cast<std::size_t>(g)] - c_un[static_cast<std::size_t>(g)] * ratio;
+            base_var[static_cast<std::size_t>(g)] = ratio * c_un[static_cast<std::size_t>(g)] + ratio * ratio * c_un[static_cast<std::size_t>(g)];
+          }
+          return true;
+        },
+        "Nuclear share of the source profiles, fitted per source type: ");
+    build_profiles(nullptr);
+  }
+
+  // Target types fitted in each outer round (those with pairs and cells),
+  // for reporting progress through the rounds.
+  int n_blocks = 0;
+  for (int T = 0; T < n_types; ++T) {
+    if (type_cols[static_cast<std::size_t>(T)].empty()) continue;
+    if (std::any_of(pairs.begin(), pairs.end(),
+                    [T](const GenerativePairSpec& p) { return p.target_type == T; })) {
+      ++n_blocks;
+    }
+  }
+  int block = 0;
+
+  // Per-gene own-expression fraction of each source group (its types'
+  // molecules pooled), from the previous outer round, used to decontaminate
+  // the source profiles.
+  std::vector<std::vector<double>> own_frac(static_cast<std::size_t>(n_src));
+  // Per count position, the share the previous round kept (own, induced and
+  // floor), for source profiles rebuilt from kept counts.
+  std::vector<double> kept_frac;
+  if (kept_count_profiles) kept_frac.assign(counts_values.size(), 1.0);
+  // Per (source group, target group): the genes the screen selected in any
+  // target of the group so far, shared with its other targets.
+  std::unordered_map<long long, std::vector<char>> group_selected;
+  const auto group_key = [&](int S, int T) {
+    return static_cast<long long>(S) * static_cast<long long>(std::max(n_types, 1)) +
+        static_cast<long long>(group_of_type[static_cast<std::size_t>(T)]);
+  };
 
   for (int round = 0; round < opt.outer_rounds; ++round) {
     const bool last_round = round == opt.outer_rounds - 1;
-    std::vector<std::vector<double>> own_frac_new(static_cast<std::size_t>(n_types));
+    std::vector<std::vector<double>> own_num_new(static_cast<std::size_t>(n_types)), own_den_new(static_cast<std::size_t>(n_types));
 
     for (int T = 0; T < n_types; ++T) {
       // Pairs into this target type.
@@ -562,17 +1381,39 @@ GenerativeResult fit_generative(
       }
       std::vector<int> row_of_col(static_cast<std::size_t>(n_cells), -1);
       for (int i = 0; i < n; ++i) row_of_col[static_cast<std::size_t>(blk.cols[static_cast<std::size_t>(i)])] = i;
+      const std::vector<int> chunks = row_chunks(blk.rowptr, n);
 
       const int S_n = static_cast<int>(plist.size());
-      if (S_n > 16 || program_init[static_cast<std::size_t>(T)].rows() > 16) {
-        throw std::runtime_error("generative: more than 16 sources or programs per type");
+      ++block;
+      const std::string block_label =
+          msg("round ", round + 1, "/", opt.outer_rounds, ", target ", type_label(T), " (",
+              block, "/", n_blocks * opt.outer_rounds, ")");
+      progress.emit(msg("Fitting ", block_label, ": ", count_of(n, "cell"), ", ",
+                        count_of(S_n, "source"), ", ", nnz, " nonzero counts"));
+      if (S_n > kMaxComponents || program_init[static_cast<std::size_t>(T)].rows() > kMaxComponents) {
+        throw std::runtime_error("generative: more than " + std::to_string(kMaxComponents) +
+                                 " sources or programs per type");
       }
 
-      // Decontaminated transfer profiles, zeroed on target-owned genes.
+      // Decontaminated transfer profiles, zeroed on target-owned genes; a
+      // profile given with the pair replaces the measured one and its
+      // between-round correction.
       for (auto& ps : plist) {
-        ps.psi = psi_raw[static_cast<std::size_t>(ps.pair_index)];
+        const bool given = !ps.spec->profile.empty();
+        if (given && ps.spec->profile.size() != static_cast<std::size_t>(G)) {
+          throw std::runtime_error("generative: a pair's profile must hold one share per gene");
+        }
+        ps.psi = given ? ps.spec->profile : psi_raw[static_cast<std::size_t>(ps.pair_index)];
+        if (given) {
+          double s = 0.0;
+          for (auto& v : ps.psi) {
+            v = std::max(v, 0.0);
+            s += v;
+          }
+          for (auto& v : ps.psi) v /= std::max(s, 1e-12);
+        }
         const auto& of = own_frac[static_cast<std::size_t>(ps.spec->source_type)];
-        if (!of.empty()) {
+        if (!given && !kept_count_profiles && !of.empty()) {
           double s = 0.0;
           for (int g = 0; g < G; ++g) {
             ps.psi[static_cast<std::size_t>(g)] *= of[static_cast<std::size_t>(g)];
@@ -580,8 +1421,12 @@ GenerativeResult fit_generative(
           }
           for (auto& v : ps.psi) v /= std::max(s, 1e-12);
         }
-        for (int g = 0; g < G; ++g) {
-          if (top_type[static_cast<std::size_t>(g)] == T) ps.psi[static_cast<std::size_t>(g)] = 0.0;
+        if (opt.owned_gene_profile == "zero") {
+          for (int g = 0; g < G; ++g) {
+            if (target_owns(T, g)) {
+              ps.psi[static_cast<std::size_t>(g)] = 0.0;
+            }
+          }
         }
       }
 
@@ -600,16 +1445,55 @@ GenerativeResult fit_generative(
         for (const int g : ps.guide) ps.share_guide += ps.psi[static_cast<std::size_t>(g)];
       }
 
-      // Isotonic dose-response of guide-gene content on exposure, converted
-      // to a whole-profile contamination fraction per exposure stratum.
-      // values: current per-entry kept counts (raw counts on the first call).
-      const auto dose_response = [&](const PairState& ps, const std::vector<double>& kept,
-                                     const std::vector<int>& guide) {
+      // Ordered dose covariate per pair: the exposure count for exposed
+      // cells; with a ladder, unexposed cells are placed by how many nearest
+      // neighbors must be inspected before a source cell appears, deepest
+      // stratum first, so contamination is monotone along the axis.
+      for (auto& ps : plist) {
+        ps.stratum.resize(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+          const double e = ps.exposure[static_cast<std::size_t>(i)];
+          if (ladder_n == 0) {
+            ps.stratum[static_cast<std::size_t>(i)] = e;
+            continue;
+          }
+          if (e > 0.0) {
+            ps.stratum[static_cast<std::size_t>(i)] = ladder_n + e;
+            continue;
+          }
+          const double r = nearest_rank(blk.cols[static_cast<std::size_t>(i)], ps.spec->source_type);
+          int d = ladder_n;
+          for (int l = 0; l < ladder_n; ++l) {
+            if (r <= opt.dose_ladder[static_cast<std::size_t>(l)]) {
+              d = l;
+              break;
+            }
+          }
+          ps.stratum[static_cast<std::size_t>(i)] = d == ladder_n ? 0.0 : static_cast<double>(ladder_n - d);
+        }
+      }
+      if (opt.permute_covariates_seed != 0) {
+        std::vector<int> perm(static_cast<std::size_t>(n));
+        std::iota(perm.begin(), perm.end(), 0);
+        std::mt19937 rng(opt.permute_covariates_seed + static_cast<unsigned int>(T));
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (auto& ps : plist) {
+          const auto e = ps.exposure;
+          const auto s = ps.stratum;
+          for (int i = 0; i < n; ++i) {
+            ps.exposure[static_cast<std::size_t>(i)] = e[static_cast<std::size_t>(perm[static_cast<std::size_t>(i)])];
+            ps.stratum[static_cast<std::size_t>(i)] = s[static_cast<std::size_t>(perm[static_cast<std::size_t>(i)])];
+          }
+        }
+      }
+
+      // Guide-gene content per row from the current kept counts.
+      const auto row_guide_content = [&](const std::vector<double>& kept,
+                                         const std::vector<int>& guide) {
         std::vector<char> in_guide(static_cast<std::size_t>(G), 0);
         for (const int g : guide) in_guide[static_cast<std::size_t>(g)] = 1;
-        std::unordered_map<double, std::pair<double, double>> strata;  // e -> (m, t)
         std::vector<double> row_guide(static_cast<std::size_t>(n), 0.0);
-        parallel_rows(n, opt.num_threads, [&](int begin, int end, int) {
+        run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             double s = 0.0;
             for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
@@ -620,17 +1504,88 @@ GenerativeResult fit_generative(
             row_guide[static_cast<std::size_t>(i)] = s;
           }
         });
+        return row_guide;
+      };
+
+      // Reference stratum of a sorted level list with per-level molecule
+      // weights: without a ladder, the unexposed stratum (which must be
+      // present); with one, the deepest stratum at which the accumulated
+      // molecules reach the reference minimum - the audit's rule - and, when
+      // the unexposed strata together fall short of it, the last unexposed
+      // stratum (all of them pooled, as without a ladder).
+      const auto reference_index = [&](const std::vector<double>& levels,
+                                       const std::vector<double>& weight) -> int {
+        if (levels.empty()) return -1;
+        if (ladder_n == 0) return levels.front() == 0.0 ? 0 : -1;
+        if (levels.front() > ladder_n) return -1;  // no unexposed cells at all
+        double cum = 0.0;
+        int last_unexposed = 0;
+        for (std::size_t s = 0; s < levels.size(); ++s) {
+          if (levels[s] > ladder_n) break;
+          last_unexposed = static_cast<int>(s);
+          cum += weight[s];
+          if (cum >= opt.dose_reference_min_molecules) return static_cast<int>(s);
+        }
+        return last_unexposed;
+      };
+
+      // Trend test for a dose covariate: the weighted mean rate of the rows
+      // above the split level against that of the rows at or below it, in
+      // standard errors from the between-row variation. The split is the
+      // last unexposed level (exposed against all unexposed cells, as the
+      // audit detects pairs), so a deep stratum whose cells differ
+      // biologically neither dilutes nor carries the test.
+      const auto trend_z = [&](const std::vector<double>& rate_rows,
+                               const std::vector<int>& level_rows, int s0) {
+        double w1 = 0.0, w0 = 0.0, m1 = 0.0, m0 = 0.0;
+        int n1 = 0, n0 = 0;
         for (int i = 0; i < n; ++i) {
-          auto& slot = strata[ps.exposure[static_cast<std::size_t>(i)]];
+          const double w = blk.totals[static_cast<std::size_t>(i)];
+          const double r = rate_rows[static_cast<std::size_t>(i)];
+          if (level_rows[static_cast<std::size_t>(i)] > s0) {
+            w1 += w; m1 += w * r; ++n1;
+          } else {
+            w0 += w; m0 += w * r; ++n0;
+          }
+        }
+        if (n1 < 2 || n0 < 2 || w1 <= 0.0 || w0 <= 0.0) return -std::numeric_limits<double>::infinity();
+        m1 /= w1;
+        m0 /= w0;
+        // variance of a weighted mean: sum of w^2 (r - m)^2 over the
+        // squared total weight (cells with large totals carry the mean
+        // and its uncertainty alike; a per-cell variance over n would
+        // overstate the effective sample size)
+        double v1 = 0.0, v0 = 0.0;
+        for (int i = 0; i < n; ++i) {
+          const double w = blk.totals[static_cast<std::size_t>(i)];
+          const double r = rate_rows[static_cast<std::size_t>(i)];
+          if (level_rows[static_cast<std::size_t>(i)] > s0) {
+            v1 += w * w * (r - m1) * (r - m1);
+          } else {
+            v0 += w * w * (r - m0) * (r - m0);
+          }
+        }
+        const double se2 = v1 / (w1 * w1) + v0 / (w0 * w0);
+        if (se2 <= 0.0) return m1 > m0 ? std::numeric_limits<double>::infinity() : 0.0;
+        return (m1 - m0) / std::sqrt(se2);
+      };
+
+      // Marginal dose-response: isotonic fit of a pair's guide-gene content
+      // on its own stratum axis, converted to a whole-profile contamination
+      // fraction per stratum. kept: current per-entry kept counts (raw
+      // counts on the first call).
+      const auto dose_response = [&](const PairState& ps, const std::vector<double>& kept,
+                                     const std::vector<int>& guide) {
+        const auto row_guide = row_guide_content(kept, guide);
+        std::unordered_map<double, std::pair<double, double>> strata;  // level -> (m, t)
+        for (int i = 0; i < n; ++i) {
+          auto& slot = strata[ps.stratum[static_cast<std::size_t>(i)]];
           slot.first += row_guide[static_cast<std::size_t>(i)];
           slot.second += blk.totals[static_cast<std::size_t>(i)];
         }
         std::vector<double> levels;
         for (const auto& [e, mt] : strata) levels.push_back(e);
         std::sort(levels.begin(), levels.end());
-        if (levels.empty() || levels.front() != 0.0) {
-          return std::unordered_map<double, double>{};
-        }
         std::vector<double> rate;
         std::vector<double> weight;
         for (const double e : levels) {
@@ -638,21 +1593,194 @@ GenerativeResult fit_generative(
           rate.push_back(mt.first / std::max(mt.second, 1.0));
           weight.push_back(mt.second);
         }
+        const int s0 = reference_index(levels, weight);
+        if (s0 < 0) {
+          return std::unordered_map<double, double>{};
+        }
+        if (opt.dose_min_z > 0.0) {
+          std::vector<double> rate_rows(static_cast<std::size_t>(n));
+          std::vector<int> level_rows(static_cast<std::size_t>(n));
+          for (int i = 0; i < n; ++i) {
+            rate_rows[static_cast<std::size_t>(i)] = row_guide[static_cast<std::size_t>(i)] /
+                std::max(blk.totals[static_cast<std::size_t>(i)], 1.0);
+            level_rows[static_cast<std::size_t>(i)] = static_cast<int>(
+                std::lower_bound(levels.begin(), levels.end(), ps.stratum[static_cast<std::size_t>(i)]) -
+                levels.begin());
+          }
+          int split = s0;
+          if (ladder_n > 0) {
+            for (std::size_t s = 0; s < levels.size(); ++s) {
+              if (levels[s] <= ladder_n) split = static_cast<int>(s);
+            }
+          }
+          if (trend_z(rate_rows, level_rows, split) < opt.dose_min_z) {
+            return std::unordered_map<double, double>{};
+          }
+        }
         const auto fitted = pava_increasing(rate, weight);
+        double base = fitted[static_cast<std::size_t>(s0)];
+        if (ladder_n > 0) {
+          // never above the pooled unexposed rate (the audit's cap on its
+          // reference): a deep stratum whose cells differ biologically
+          // cannot raise the reference level
+          double m = 0.0, w = 0.0;
+          for (std::size_t s = 0; s < levels.size() && levels[s] <= ladder_n; ++s) {
+            m += rate[s] * weight[s];
+            w += weight[s];
+          }
+          if (w > 0.0) base = std::min(base, m / w);
+        }
         std::unordered_map<double, double> lam;
         const double share = std::max(ps.share_guide, 1e-6);
         for (std::size_t s = 0; s < levels.size(); ++s) {
-          lam[levels[s]] = std::min(std::max(fitted[s] - fitted[0], 0.0) / share, opt.lambda_max);
+          lam[levels[s]] = std::min(std::max(fitted[s] - base, 0.0) / share, opt.lambda_max);
         }
         return lam;
       };
 
-      for (auto& ps : plist) {
-        const auto lam = dose_response(ps, blk.value, ps.guide);
-        ps.lam_cell.assign(static_cast<std::size_t>(n), 0.0);
-        for (int i = 0; i < n; ++i) {
-          const auto it = lam.find(ps.exposure[static_cast<std::size_t>(i)]);
-          if (it != lam.end()) ps.lam_cell[static_cast<std::size_t>(i)] = it->second;
+      // Joint dose: every pair's guide-gene rate is fitted additively on all
+      // sources' stratum axes; a pair's prior is its own-source component,
+      // and the content its other components explain is reported as
+      // cross-attributed.
+      const auto dose_joint = [&](const std::vector<double>& kept,
+                                  const std::vector<std::vector<int>>& guides,
+                                  const std::vector<double>& shares,
+                                  std::vector<std::vector<double>>& lam_rows,
+                                  std::vector<double>& cross) {
+        std::vector<std::vector<int>> strata(static_cast<std::size_t>(S_n),
+                                             std::vector<int>(static_cast<std::size_t>(n), 0));
+        std::vector<int> n_levels(static_cast<std::size_t>(S_n), 1);
+        std::vector<int> ref(static_cast<std::size_t>(S_n), -1);
+        std::vector<int> ref_clipped(static_cast<std::size_t>(S_n), 0);
+        std::vector<int> cap_upto(static_cast<std::size_t>(S_n), -1);
+        for (int j = 0; j < S_n; ++j) {
+          const auto& ps = plist[static_cast<std::size_t>(j)];
+          std::vector<double> levels = ps.stratum;
+          std::sort(levels.begin(), levels.end());
+          levels.erase(std::unique(levels.begin(), levels.end()), levels.end());
+          if (ladder_n > 0) {
+            for (std::size_t s = 0; s < levels.size(); ++s) {
+              if (levels[s] <= ladder_n) cap_upto[static_cast<std::size_t>(j)] = static_cast<int>(s);
+            }
+          }
+          std::vector<double> wl(levels.size(), 0.0);
+          for (int i = 0; i < n; ++i) {
+            const auto idx = static_cast<int>(
+                std::lower_bound(levels.begin(), levels.end(), ps.stratum[static_cast<std::size_t>(i)]) -
+                levels.begin());
+            strata[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)] = idx;
+            wl[static_cast<std::size_t>(idx)] += blk.totals[static_cast<std::size_t>(i)];
+          }
+          n_levels[static_cast<std::size_t>(j)] = static_cast<int>(levels.size());
+          ref[static_cast<std::size_t>(j)] = reference_index(levels, wl);
+          ref_clipped[static_cast<std::size_t>(j)] = std::max(ref[static_cast<std::size_t>(j)], 0);
+        }
+        std::vector<double> wrow(blk.totals.begin(), blk.totals.end());
+        // each source's fit is separate: its guide-gene content first, then
+        // the fits side by side
+        std::vector<std::vector<double>> guide_rows(static_cast<std::size_t>(S_n));
+        for (int j = 0; j < S_n; ++j) {
+          if (ref[static_cast<std::size_t>(j)] >= 0) {
+            guide_rows[static_cast<std::size_t>(j)] = row_guide_content(kept, guides[static_cast<std::size_t>(j)]);
+          }
+        }
+        pool.run(S_n, [&](int j) {
+          if (ref[static_cast<std::size_t>(j)] < 0) return;
+          const auto& row_guide = guide_rows[static_cast<std::size_t>(j)];
+          std::vector<double> yrate(static_cast<std::size_t>(n), 0.0);
+          for (int i = 0; i < n; ++i) {
+            yrate[static_cast<std::size_t>(i)] = row_guide[static_cast<std::size_t>(i)] /
+                std::max(blk.totals[static_cast<std::size_t>(i)], 1.0);
+          }
+          const auto fit = additive_isotonic_fit(yrate, wrow, strata, n_levels, ref_clipped,
+                                                 100, 1e-10, cap_upto);
+          const double share = std::max(shares[static_cast<std::size_t>(j)], 1e-6);
+          const auto& own = fit.components[static_cast<std::size_t>(j)];
+          bool accept = true;
+          if (opt.dose_min_z > 0.0) {
+            // partial residual: the rate net of the other sources' components
+            std::vector<double> partial(static_cast<std::size_t>(n));
+            for (int i = 0; i < n; ++i) {
+              double others = 0.0;
+              for (int s = 0; s < S_n; ++s) {
+                if (s == j) continue;
+                others += fit.components[static_cast<std::size_t>(s)][static_cast<std::size_t>(
+                    strata[static_cast<std::size_t>(s)][static_cast<std::size_t>(i)])];
+              }
+              partial[static_cast<std::size_t>(i)] = yrate[static_cast<std::size_t>(i)] - others;
+            }
+            const int split = cap_upto[static_cast<std::size_t>(j)] >= 0
+                ? cap_upto[static_cast<std::size_t>(j)] : ref[static_cast<std::size_t>(j)];
+            accept = trend_z(partial, strata[static_cast<std::size_t>(j)], split) >= opt.dose_min_z;
+          }
+          double other = 0.0;
+          for (int i = 0; i < n; ++i) {
+            lam_rows[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)] = !accept ? 0.0 : std::min(
+                own[static_cast<std::size_t>(strata[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)])] / share,
+                opt.lambda_max);
+            for (int s = 0; s < S_n; ++s) {
+              if (s == j) continue;
+              other += blk.totals[static_cast<std::size_t>(i)] *
+                  fit.components[static_cast<std::size_t>(s)][static_cast<std::size_t>(
+                      strata[static_cast<std::size_t>(s)][static_cast<std::size_t>(i)])];
+            }
+          }
+          cross[static_cast<std::size_t>(j)] = other;
+        });
+      };
+
+      // Dose prior per pair from the current kept counts and guide sets.
+      const auto dose_all = [&](const std::vector<double>& kept,
+                                const std::vector<std::vector<int>>& guides,
+                                const std::vector<double>& shares,
+                                std::vector<std::vector<double>>& lam_rows,
+                                std::vector<double>& cross) {
+        lam_rows.assign(static_cast<std::size_t>(S_n), std::vector<double>(static_cast<std::size_t>(n), 0.0));
+        cross.assign(static_cast<std::size_t>(S_n), 0.0);
+        if (joint_dose) {
+          dose_joint(kept, guides, shares, lam_rows, cross);
+          return;
+        }
+        for (int j = 0; j < S_n; ++j) {
+          PairState tmp = plist[static_cast<std::size_t>(j)];
+          tmp.share_guide = shares[static_cast<std::size_t>(j)];
+          const auto lam = dose_response(tmp, kept, guides[static_cast<std::size_t>(j)]);
+          for (int i = 0; i < n; ++i) {
+            const auto it = lam.find(tmp.stratum[static_cast<std::size_t>(i)]);
+            if (it != lam.end()) lam_rows[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)] = it->second;
+          }
+        }
+      };
+
+      {
+        std::vector<std::vector<int>> guides(static_cast<std::size_t>(S_n));
+        std::vector<double> shares(static_cast<std::size_t>(S_n));
+        for (int j = 0; j < S_n; ++j) {
+          guides[static_cast<std::size_t>(j)] = plist[static_cast<std::size_t>(j)].guide;
+          shares[static_cast<std::size_t>(j)] = plist[static_cast<std::size_t>(j)].share_guide;
+        }
+        std::vector<std::vector<double>> lam_rows;
+        std::vector<double> cross;
+        dose_all(blk.value, guides, shares, lam_rows, cross);
+        for (int j = 0; j < S_n; ++j) {
+          plist[static_cast<std::size_t>(j)].lam_cell = lam_rows[static_cast<std::size_t>(j)];
+          plist[static_cast<std::size_t>(j)].cross_attributed = cross[static_cast<std::size_t>(j)];
+        }
+        if (progress.on()) {
+          int n_dosed = 0;
+          double prior_mol = 0.0;
+          for (int j = 0; j < S_n; ++j) {
+            double s = 0.0;
+            for (int i = 0; i < n; ++i) {
+              s += lam_rows[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)] *
+                  blk.totals[static_cast<std::size_t>(i)];
+            }
+            n_dosed += s > 0.0 ? 1 : 0;
+            prior_mol += s;
+          }
+          progress.emit(msg("  dose prior (", joint_dose ? "joint" : "marginal", "): ", n_dosed,
+                            " of ", S_n, " sources with an accepted dose-response, ",
+                            whole(prior_mol), " molecules of prior contamination"));
         }
       }
 
@@ -787,11 +1915,14 @@ GenerativeResult fit_generative(
         // Lloyd iterations with weights
         std::vector<int> assign(static_cast<std::size_t>(n), 0);
         for (int it = 0; it < 10; ++it) {
+          if (progress.due()) {
+            progress.emit(msg("  program clustering: iteration ", it + 1, "/10"));
+          }
           std::vector<double> cn(cent.size(), 0.0);
           for (std::size_t k = 0; k < cent.size(); ++k) {
             for (const double v : cent[k]) cn[k] += v * v;
           }
-          parallel_rows(n, opt.num_threads, [&](int begin, int end, int) {
+          run_chunks(pool, chunks, [&](int begin, int end, int) {
             for (int i = begin; i < end; ++i) {
               const double ti = std::max(blk.totals[static_cast<std::size_t>(i)], 1.0);
               double best = std::numeric_limits<double>::max();
@@ -900,14 +2031,16 @@ GenerativeResult fit_generative(
             dose_tot += blk.totals[static_cast<std::size_t>(i)] * ps.lam_cell[static_cast<std::size_t>(i)];
           }
           dose_tot = std::max(dose_tot, 1.0);
-          // weighted proportional fit over source-owned genes
-          double num = 0.0;
-          double den = 0.0;
+          // proportional fit over source-owned genes, each gene weighted by the
+          // variance of its count expected under the fit, so that a gene's
+          // weight does not rise because its count fell below the proportion
           std::vector<int> gset;
           std::vector<double> excess(static_cast<std::size_t>(G), 0.0);
           std::vector<double> var(static_cast<std::size_t>(G), 0.0);
           for (int g = 0; g < G; ++g) {
-            if (top_type[static_cast<std::size_t>(g)] != ps.spec->source_type) continue;
+            // source-owned genes the target does not own (a contested gene
+            // owned by both is untouchable and has no transfer expectation)
+            if (!source_owns(ps.spec->source_type, g) || target_owns(T, g)) continue;
             gset.push_back(g);
             const double ex = c_exp[static_cast<std::size_t>(g)] -
                 c_un[static_cast<std::size_t>(g)] / std::max(t_un, 1.0) * t_exp;
@@ -916,23 +2049,68 @@ GenerativeResult fit_generative(
                     c_un[static_cast<std::size_t>(g)] + 1.0;
             excess[static_cast<std::size_t>(g)] = ex;
             var[static_cast<std::size_t>(g)] = vr;
-            const double p = ps.psi[static_cast<std::size_t>(g)];
-            num += ex * p / vr;
-            den += p * p / vr;
           }
-          const double slope = std::max(num / std::max(den, 1e-12), 0.0);
+          const double ratio = t_exp / std::max(t_un, 1.0);
+          double sum_excess = 0.0;
+          double sum_psi = 0.0;
+          for (const int g : gset) {
+            sum_excess += excess[static_cast<std::size_t>(g)];
+            sum_psi += ps.psi[static_cast<std::size_t>(g)];
+          }
+          double slope = std::max(sum_excess / std::max(sum_psi, 1e-12), 0.0);
+          for (int iter = 0; iter < 10; ++iter) {
+            double num = 0.0;
+            double den = 0.0;
+            for (const int g : gset) {
+              const double p = ps.psi[static_cast<std::size_t>(g)];
+              const double reference = c_un[static_cast<std::size_t>(g)];
+              const double vr = ratio * reference + ratio * ratio * reference + slope * p + 1.0;
+              num += excess[static_cast<std::size_t>(g)] * p / vr;
+              den += p * p / vr;
+            }
+            slope = std::max(num / std::max(den, 1e-12), 0.0);
+          }
+          std::vector<char>* shared = nullptr;
+          if (share_induced) {
+            auto& v = group_selected[group_key(ps.spec->source_type, T)];
+            if (v.empty()) v.assign(static_cast<std::size_t>(G), 0);
+            shared = &v;
+          }
           for (const int g : gset) {
             const double expected = slope * ps.psi[static_cast<std::size_t>(g)];
             const double z = (excess[static_cast<std::size_t>(g)] - expected) /
                 std::sqrt(var[static_cast<std::size_t>(g)] +
                           (opt.profile_cv * expected) * (opt.profile_cv * expected));
-            if (z > opt.induced_z && excess[static_cast<std::size_t>(g)] > opt.induced_min_excess) {
+            const bool selected = z > opt.induced_z && excess[static_cast<std::size_t>(g)] > opt.induced_min_excess;
+            // a gene selected in another target of the group, or granted to
+            // the pair from outside, keeps the part of its excess here that
+            // the transfer profile does not explain
+            const bool granted = !selected && excess[static_cast<std::size_t>(g)] > expected &&
+                ((shared && (*shared)[static_cast<std::size_t>(g)]) ||
+                 (!ps.spec->induced_grant.empty() &&
+                  std::find(ps.spec->induced_grant.begin(), ps.spec->induced_grant.end(), g) != ps.spec->induced_grant.end()));
+            if (selected || granted) {
               M(j, g) = std::max(excess[static_cast<std::size_t>(g)] - expected, 0.0) / dose_tot;
               induced_rows.push_back({plist[static_cast<std::size_t>(j)].pair_index, g,
                                       excess[static_cast<std::size_t>(g)], expected, z});
+              if (selected && shared) (*shared)[static_cast<std::size_t>(g)] = 1;
             }
           }
         }
+      }
+
+      {
+        int n_induced_genes = 0;
+        for (int j = 0; j < S_n; ++j) {
+          for (int g = 0; g < G; ++g) n_induced_genes += M(j, g) > 0.0 ? 1 : 0;
+        }
+        progress.emit(msg("  ", count_of(K, cluster_programs ? "clustered expression program"
+                                                             : "expression program"),
+                          "; ",
+                          use_ambient ? msg("ambient background fraction ", lam_a)
+                                      : std::string("no ambient term"),
+                          "; induced-expression screen: ",
+                          count_of(n_induced_genes, "source-gene pair"), " retained"));
       }
 
       // ---- expectation-maximization on the nonzero pattern ------------------
@@ -942,6 +2120,12 @@ GenerativeResult fit_generative(
       std::vector<double> Lam(static_cast<std::size_t>(n) * S_n, 0.0);
       std::vector<double> U(static_cast<std::size_t>(n) * S_n, 0.0);
       std::vector<double> Rho(static_cast<std::size_t>(n) * S_n, 1.0);
+      // per-pair prior strength of the per-cell fraction, and each cell's
+      // fraction as its counts attribute it at the last update
+      const bool estimate_strength = !(opt.alpha_prior_strength > 0.0);
+      std::vector<double> strength(static_cast<std::size_t>(S_n),
+          estimate_strength ? opt.alpha_strength_start : opt.alpha_prior_strength);
+      std::vector<double> Ev(static_cast<std::size_t>(n) * S_n, 0.0);
       std::vector<double> beta(static_cast<std::size_t>(n), lam_a);
       for (int j = 0; j < S_n; ++j) {
         const auto& ps = plist[static_cast<std::size_t>(j)];
@@ -1003,11 +2187,9 @@ GenerativeResult fit_generative(
       const bool any_induced = opt.use_induced &&
           std::any_of(M_rowsum.begin(), M_rowsum.end(), [](double v) { return v > 0.0; });
 
-      const int workers = std::max(1, std::min(opt.num_threads, n));
       std::vector<double> rate_nz(bn);
-      std::vector<double> W(bn);
       const auto compute_rates = [&]() {
-        parallel_rows(n, opt.num_threads, [&](int begin, int end, int) {
+        run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             const double* th = &Theta[static_cast<std::size_t>(i) * K];
             const double* al = &Alpha[static_cast<std::size_t>(i) * S_n];
@@ -1062,62 +2244,107 @@ GenerativeResult fit_generative(
         return tot + t_sum * G * eps_g;
       };
 
+      // The gene-side factors packed gene by gene for the passes over the
+      // nonzero counts: per gene its programs, the transfer profiles, the
+      // ambient profile (with an ambient term) and the induced profiles
+      // (with induced genes), in that order. A cell's rate at a gene is the
+      // floor plus the products of this row with the cell's coefficients in
+      // the same order, added term by term.
+      const bool with_ambient = lam_a > 0.0;
+      const int d_amb = K + S_n;
+      const int d_ind = d_amb + (with_ambient ? 1 : 0);
+      const int D = d_ind + (any_induced ? S_n : 0);
+      std::vector<double> gene_tab(static_cast<std::size_t>(G) * static_cast<std::size_t>(D));
+      const auto pack_genes = [&]() {
+        for (int g = 0; g < G; ++g) {
+          double* row = &gene_tab[static_cast<std::size_t>(g) * static_cast<std::size_t>(D)];
+          for (int k = 0; k < K; ++k) row[k] = F(k, g);
+          for (int j = 0; j < S_n; ++j) row[K + j] = plist[static_cast<std::size_t>(j)].psi[static_cast<std::size_t>(g)];
+          if (with_ambient) row[d_amb] = a_prof[static_cast<std::size_t>(g)];
+          if (any_induced) {
+            for (int j = 0; j < S_n; ++j) row[d_ind + j] = M(j, g);
+          }
+        }
+      };
+      int max_row = 0;
+      for (int i = 0; i < n; ++i) {
+        max_row = std::max(max_row, blk.rowptr[static_cast<std::size_t>(i + 1)] - blk.rowptr[static_cast<std::size_t>(i)]);
+      }
+      const int n_chunks = static_cast<int>(chunks.size()) - 1;
+
       double ll_prev = -std::numeric_limits<double>::infinity();
-      const auto em_pass = [&](int n_iter, bool update_F) {
+      // Each pass reports its iteration count and final log-likelihood; the
+      // relative change is that between the last two log-likelihood
+      // evaluations (every ten iterations), the quantity the convergence
+      // test compares with 1e-7. An iteration is one pass over each cell's
+      // nonzero counts: the rates, the ratio of count to rate, its products
+      // with the gene-side factors, the cell's updates, and then the cell's
+      // share of the gene-side numerators, summed per chunk of cells and
+      // over the chunks in order.
+      const auto em_pass = [&](int n_iter, bool update_F, const std::string& label) {
+        int iters_done = 0;
+        bool converged = false;
+        double rel_change = std::numeric_limits<double>::quiet_NaN();
+        const bool need_M = any_induced;
+        // per gene: the programs' numerators, then the induced profiles'
+        const int e_ind = update_F ? K : 0;
+        const int E = e_ind + (need_M ? S_n : 0);
+        std::vector<double> chunk_sums(static_cast<std::size_t>(n_chunks) * static_cast<std::size_t>(G) *
+                                       static_cast<std::size_t>(E));
+        std::vector<double> chunk_ll(static_cast<std::size_t>(n_chunks), 0.0);
+        std::vector<double> sums(static_cast<std::size_t>(G) * static_cast<std::size_t>(E));
         for (int it = 0; it < n_iter; ++it) {
-          compute_rates();
+          iters_done = it + 1;
+          if (progress.due()) {
+            progress.emit(msg("  ", label, ": iteration ", it + 1, "/", n_iter,
+                              std::isfinite(ll_prev) ? msg(", log-likelihood ", whole(ll_prev))
+                                                     : std::string(),
+                              std::isfinite(rel_change) ? msg(", relative change ", rel_change)
+                                                        : std::string()));
+          }
           const bool check_ll = (it + 1) % 10 == 0 || it == n_iter - 1;
           const double exp_tot = check_ll ? expected_total() : 0.0;
-          parallel_rows(n, opt.num_threads, [&](int begin, int end, int) {
-            for (int i = begin; i < end; ++i) {
-              const double ti = blk.totals[static_cast<std::size_t>(i)];
-              for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-                W[static_cast<std::size_t>(p)] = blk.value[static_cast<std::size_t>(p)] /
-                    std::max(ti * rate_nz[static_cast<std::size_t>(p)], 1e-300);
-              }
-            }
-          });
+          pack_genes();
 
-          // Gene-side accumulations (per-thread buffers, reduced afterwards):
-          // wsum_M[j][g] = sum_i t_i U_ij Rho_ij W_ig and
-          // f_num[k][g] = sum_i Theta_ik t_i w_dose_i W_ig.
-          const bool need_M = any_induced;
-          std::vector<std::vector<double>> f_num_t;
-          std::vector<std::vector<double>> wsum_t;
-          if (update_F) f_num_t.assign(static_cast<std::size_t>(workers), std::vector<double>(static_cast<std::size_t>(K) * G, 0.0));
-          if (need_M) wsum_t.assign(static_cast<std::size_t>(workers), std::vector<double>(static_cast<std::size_t>(S_n) * G, 0.0));
-
-          parallel_rows(n, opt.num_threads, [&](int begin, int end, int tid) {
-            std::vector<double>* f_acc = update_F ? &f_num_t[static_cast<std::size_t>(tid)] : nullptr;
-            std::vector<double>* m_acc = need_M ? &wsum_t[static_cast<std::size_t>(tid)] : nullptr;
+          run_chunks(pool, chunks, [&](int begin, int end, int c) {
+            double* csum = E > 0 ? &chunk_sums[static_cast<std::size_t>(c) * static_cast<std::size_t>(G) *
+                                               static_cast<std::size_t>(E)] : nullptr;
+            if (E > 0) std::fill(csum, csum + static_cast<std::size_t>(G) * static_cast<std::size_t>(E), 0.0);
+            std::vector<double> wrow(static_cast<std::size_t>(max_row));
+            double coef[3 * kMaxComponents + 1];
+            double acc[3 * kMaxComponents + 1];
+            double cf[2 * kMaxComponents];
+            double ll_local = 0.0;
             for (int i = begin; i < end; ++i) {
               const double ti = blk.totals[static_cast<std::size_t>(i)];
               double* th = &Theta[static_cast<std::size_t>(i) * K];
               double* al = &Alpha[static_cast<std::size_t>(i) * S_n];
               double* uu = &U[static_cast<std::size_t>(i) * S_n];
               double* rr = &Rho[static_cast<std::size_t>(i) * S_n];
-              // row-level dot products with the gene-side factors
-              double wf[16];
-              double wp[16];
-              double wm[16];
-              double wa = 0.0;
-              for (int k = 0; k < K; ++k) wf[k] = 0.0;
-              for (int j = 0; j < S_n; ++j) {
-                wp[j] = 0.0;
-                wm[j] = 0.0;
+              for (int k = 0; k < K; ++k) coef[k] = th[k];
+              for (int j = 0; j < S_n; ++j) coef[K + j] = al[j];
+              if (with_ambient) coef[d_amb] = beta[static_cast<std::size_t>(i)];
+              if (any_induced) {
+                for (int j = 0; j < S_n; ++j) coef[d_ind + j] = uu[j] * rr[j];
               }
-              for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-                const int g = blk.gene[static_cast<std::size_t>(p)];
-                const double wv = W[static_cast<std::size_t>(p)];
-                for (int k = 0; k < K; ++k) wf[k] += wv * F(k, g);
-                for (int j = 0; j < S_n; ++j) {
-                  wp[j] += wv * plist[static_cast<std::size_t>(j)].psi[static_cast<std::size_t>(g)];
-                }
-                if (need_M) {
-                  for (int j = 0; j < S_n; ++j) wm[j] += wv * M(j, g);
-                }
-                if (lam_a > 0.0) wa += wv * a_prof[static_cast<std::size_t>(g)];
+              for (int d = 0; d < D; ++d) acc[d] = 0.0;
+              const int p0 = blk.rowptr[static_cast<std::size_t>(i)];
+              const int p1 = blk.rowptr[static_cast<std::size_t>(i + 1)];
+              for (int p = p0; p < p1; ++p) {
+                const double* row = &gene_tab[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)]) *
+                                              static_cast<std::size_t>(D)];
+                double r = eps_g;
+                for (int d = 0; d < D; ++d) r += coef[d] * row[d];
+                const double tr = std::max(ti * r, 1e-300);
+                const double wv = blk.value[static_cast<std::size_t>(p)] / tr;
+                wrow[static_cast<std::size_t>(p - p0)] = wv;
+                if (check_ll) ll_local += blk.value[static_cast<std::size_t>(p)] * std::log(tr);
+                for (int d = 0; d < D; ++d) acc[d] += wv * row[d];
               }
+              const double* wf = acc;
+              const double* wp = acc + K;
+              const double* wm = acc + d_ind;
+              const double wa = with_ambient ? acc[d_amb] : 0.0;
               // own-program weights (no prior); the F numerator below uses
               // the updated weights, matching the reference update order.
               const double tw = ti * w_dose[static_cast<std::size_t>(i)];
@@ -1126,12 +2353,13 @@ GenerativeResult fit_generative(
               for (int j = 0; j < S_n; ++j) {
                 const double lam_ij = Lam[static_cast<std::size_t>(i) * S_n + j];
                 const double ev = al[j] * wp[j] * ti / share_psi[static_cast<std::size_t>(j)];
-                double a_new = (ev + opt.alpha_prior_strength * lam_ij) /
-                    (ti + opt.alpha_prior_strength);
+                Ev[static_cast<std::size_t>(i) * S_n + static_cast<std::size_t>(j)] = ev;
+                const double sj = strength[static_cast<std::size_t>(j)];
+                double a_new = (ev + sj * lam_ij) / (ti + sj);
                 al[j] = std::min(a_new, opt.alpha_cap * lam_ij);
               }
               // ambient scale
-              if (lam_a > 0.0) {
+              if (with_ambient) {
                 const double evb = beta[static_cast<std::size_t>(i)] * wa * ti;
                 beta[static_cast<std::size_t>(i)] = std::min(
                     (evb + opt.ambient_prior_strength * lam_a) / (ti + opt.ambient_prior_strength),
@@ -1145,28 +2373,41 @@ GenerativeResult fit_generative(
                   rr[j] = std::min((opt.rho_shape + zind) / (opt.rho_shape + denom), opt.rho_cap);
                 }
               }
-              // gene-side accumulations use the UPDATED Theta/Rho, matching
+              // gene-side numerators use the UPDATED Theta/Rho, matching
               // the reference implementation's update order.
-              if (update_F || need_M) {
-                for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-                  const int g = blk.gene[static_cast<std::size_t>(p)];
-                  const double wv = W[static_cast<std::size_t>(p)];
-                  if (update_F) {
-                    double* acc = &(*f_acc)[static_cast<std::size_t>(g)];
-                    for (int k = 0; k < K; ++k) {
-                      acc[static_cast<std::size_t>(k) * G] += th[k] * tw * wv;
-                    }
-                  }
-                  if (need_M) {
-                    double* acc = &(*m_acc)[static_cast<std::size_t>(g)];
-                    for (int j = 0; j < S_n; ++j) {
-                      acc[static_cast<std::size_t>(j) * G] += ti * uu[j] * rr[j] * wv;
-                    }
-                  }
+              if (E > 0) {
+                if (update_F) {
+                  for (int k = 0; k < K; ++k) cf[k] = th[k] * tw;
+                }
+                if (need_M) {
+                  for (int j = 0; j < S_n; ++j) cf[e_ind + j] = ti * uu[j] * rr[j];
+                }
+                for (int p = p0; p < p1; ++p) {
+                  const double wv = wrow[static_cast<std::size_t>(p - p0)];
+                  double* s = &csum[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)]) *
+                                    static_cast<std::size_t>(E)];
+                  for (int e = 0; e < E; ++e) s[e] += cf[e] * wv;
                 }
               }
             }
+            chunk_ll[static_cast<std::size_t>(c)] = ll_local;
           });
+          if (E > 0) {
+            // the chunks' sums, gene by gene, added in chunk order
+            const int gene_tasks = std::min(G, 16);
+            pool.run(gene_tasks, [&](int t) {
+              const std::size_t lo = static_cast<std::size_t>(G) * static_cast<std::size_t>(t) /
+                  static_cast<std::size_t>(gene_tasks) * static_cast<std::size_t>(E);
+              const std::size_t hi = static_cast<std::size_t>(G) * static_cast<std::size_t>(t + 1) /
+                  static_cast<std::size_t>(gene_tasks) * static_cast<std::size_t>(E);
+              for (std::size_t x = lo; x < hi; ++x) sums[x] = 0.0;
+              for (int c = 0; c < n_chunks; ++c) {
+                const double* cs = &chunk_sums[static_cast<std::size_t>(c) * static_cast<std::size_t>(G) *
+                                               static_cast<std::size_t>(E)];
+                for (std::size_t x = lo; x < hi; ++x) sums[x] += cs[x];
+              }
+            });
+          }
 
           if (need_M) {
             std::vector<double> dsum(static_cast<std::size_t>(S_n), 0.0);
@@ -1178,10 +2419,8 @@ GenerativeResult fit_generative(
             }
             for (int j = 0; j < S_n; ++j) {
               for (int g = 0; g < G; ++g) {
-                double ws = 0.0;
-                for (int w = 0; w < workers; ++w) {
-                  ws += wsum_t[static_cast<std::size_t>(w)][static_cast<std::size_t>(j) * G + g];
-                }
+                const double ws = sums[static_cast<std::size_t>(g) * static_cast<std::size_t>(E) +
+                                       static_cast<std::size_t>(e_ind + j)];
                 M(j, g) *= ws / std::max(dsum[static_cast<std::size_t>(j)], 1e-9);
               }
             }
@@ -1191,11 +2430,9 @@ GenerativeResult fit_generative(
             for (int k = 0; k < K; ++k) {
               double s = 0.0;
               for (int g = 0; g < G; ++g) {
-                double acc = 0.0;
-                for (int w = 0; w < workers; ++w) {
-                  acc += f_num_t[static_cast<std::size_t>(w)][static_cast<std::size_t>(k) * G + g];
-                }
-                double v = F(k, g) * acc;
+                const double acc_g = sums[static_cast<std::size_t>(g) * static_cast<std::size_t>(E) +
+                                          static_cast<std::size_t>(k)];
+                double v = F(k, g) * acc_g;
                 if (opt.use_ambient && any_strict && strictU[static_cast<std::size_t>(g)]) v = 0.0;
                 v += 1e-8;
                 F(k, g) = v;
@@ -1207,37 +2444,68 @@ GenerativeResult fit_generative(
 
           if (check_ll) {
             // log-likelihood at the pre-update rates, as in the reference.
-            std::vector<double> partial(static_cast<std::size_t>(workers), 0.0);
-            parallel_rows(n, opt.num_threads, [&](int begin, int end, int tid) {
-              double local = 0.0;
-              for (int i = begin; i < end; ++i) {
-                const double ti = blk.totals[static_cast<std::size_t>(i)];
-                for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-                  local += blk.value[static_cast<std::size_t>(p)] *
-                      std::log(std::max(ti * rate_nz[static_cast<std::size_t>(p)], 1e-300));
-                }
-              }
-              partial[static_cast<std::size_t>(tid)] = local;
-            });
             double lsum = 0.0;
-            for (const double v : partial) lsum += v;
+            for (const double v : chunk_ll) lsum += v;
             const double ll = lsum - exp_tot;
             const double gain = ll - ll_prev;
             ll_prev = ll;
-            if (it > 10 && std::abs(gain) < 1e-7 * std::abs(ll)) break;
+            rel_change = std::isfinite(gain) ? std::abs(gain) / std::max(std::abs(ll), 1e-300)
+                                             : std::numeric_limits<double>::quiet_NaN();
+            if (it > 10 && std::abs(gain) < 1e-7 * std::abs(ll)) {
+              converged = true;
+              break;
+            }
           }
         }
+        progress.emit(msg("  ", label, ": ", iters_done, " iterations, log-likelihood ",
+                          whole(ll_prev),
+                          std::isfinite(rel_change) ? msg(", relative change ", rel_change)
+                                                    : std::string(),
+                          converged ? " (converged)" : " (iteration limit)"));
       };
 
-      em_pass(opt.em_iterations, true);
+      em_pass(opt.em_iterations, opt.update_programs, "expectation-maximization");
+      if (estimate_strength) {
+        // the between-cell variance of the attributed fraction around the
+        // prior, net of binomial counting variance, molecule-weighted over
+        // the cells with a prior; the beta prior's pseudo-count follows
+        for (int j = 0; j < S_n; ++j) {
+          double w = 0.0, dev = 0.0, noise = 0.0, spread = 0.0;
+          for (int i = 0; i < n; ++i) {
+            const double ti = blk.totals[static_cast<std::size_t>(i)];
+            const double l = Lam[static_cast<std::size_t>(i) * S_n + j];
+            if (!(l > 0.0) || !(ti > 0.0)) continue;
+            const double e = Ev[static_cast<std::size_t>(i) * S_n + j] / ti;
+            w += ti;
+            dev += ti * (e - l) * (e - l);
+            noise += l * (1.0 - l);  // ti * l (1 - l) / ti
+            spread += ti * l * (1.0 - l);
+          }
+          double sj = opt.alpha_strength_max;
+          if (w > 0.0) {
+            const double tau2 = (dev - noise) / w;
+            const double m = spread / w;
+            if (tau2 > 0.0) sj = m / tau2 - 1.0;
+          }
+          strength[static_cast<std::size_t>(j)] =
+              std::min(std::max(sj, opt.alpha_strength_min), opt.alpha_strength_max);
+        }
+        if (progress.on()) {
+          std::ostringstream os;
+          for (int j = 0; j < S_n; ++j) {
+            os << (j ? ", " : "") << source_label(plist[static_cast<std::size_t>(j)].spec->source_type)
+               << " " << whole(strength[static_cast<std::size_t>(j)]);
+          }
+          progress.emit(msg("  prior strength of the per-cell fraction estimated per source: ", os.str()));
+        }
+        em_pass(opt.em_iterations, opt.update_programs, "expectation-maximization with the estimated prior strength");
+      }
 
-      // Top-up passes: re-measure the residual exposure gradient of the guide
-      // genes on the kept counts (excluding induced-support genes, whose
-      // gradient is retained by design), add it to the dose prior, continue.
+      // The kept count of each molecule position: the own share of its rate.
       std::vector<double> kept(bn);
       const auto compute_kept = [&]() {
         compute_rates();
-        parallel_rows(n, opt.num_threads, [&](int begin, int end, int) {
+        run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             const double* th = &Theta[static_cast<std::size_t>(i) * K];
             const double* uu = &U[static_cast<std::size_t>(i) * S_n];
@@ -1258,34 +2526,6 @@ GenerativeResult fit_generative(
 
       double t_all = 0.0;
       for (int i = 0; i < n; ++i) t_all += blk.totals[static_cast<std::size_t>(i)];
-      for (int topup = 0; topup < opt.topup_passes; ++topup) {
-        compute_kept();
-        double added = 0.0;
-        for (int j = 0; j < S_n; ++j) {
-          auto& ps = plist[static_cast<std::size_t>(j)];
-          std::vector<int> guide2;
-          for (const int g : ps.guide) {
-            if (M(j, g) <= 0.0) guide2.push_back(g);
-          }
-          if (static_cast<int>(guide2.size()) < 3) continue;
-          double share2 = 0.0;
-          for (const int g : guide2) share2 += ps.psi[static_cast<std::size_t>(g)];
-          if (share2 <= 1e-6) continue;
-          PairState tmp = ps;
-          tmp.share_guide = share2;
-          const auto lam = dose_response(tmp, kept, guide2);
-          for (int i = 0; i < n; ++i) {
-            const auto it = lam.find(ps.exposure[static_cast<std::size_t>(i)]);
-            const double extra = it == lam.end() ? 0.0 : it->second;
-            double& l = Lam[static_cast<std::size_t>(i) * S_n + j];
-            l = std::min(l + extra, opt.lambda_max);
-            added += extra * blk.totals[static_cast<std::size_t>(i)];
-          }
-        }
-        if (added < 1e-4 * t_all) break;
-        for (std::size_t q = 0; q < Alpha.size(); ++q) Alpha[q] = std::max(Alpha[q], Lam[q]);
-        em_pass(opt.topup_em_iterations, false);
-      }
 
       // Final split, own fractions, removed mass, and per-pair outputs.
       compute_kept();
@@ -1302,18 +2542,26 @@ GenerativeResult fit_generative(
           own_den[static_cast<std::size_t>(g)] += blk.value[static_cast<std::size_t>(p)];
         }
       }
-      auto& of_new = own_frac_new[static_cast<std::size_t>(T)];
-      of_new.assign(static_cast<std::size_t>(G), 0.0);
-      for (int g = 0; g < G; ++g) {
-        of_new[static_cast<std::size_t>(g)] = own_num[static_cast<std::size_t>(g)] /
-            std::max(own_den[static_cast<std::size_t>(g)], 1.0);
+      if (progress.on()) {
+        double removed_mol = 0.0;
+        for (std::size_t p = 0; p < bn; ++p) removed_mol += blk.value[p] - kept[p];
+        progress.emit(msg("Finished ", block_label, ": ", whole(removed_mol), " of ", whole(t_all),
+                          " molecules (", 100.0 * removed_mol / std::max(t_all, 1.0),
+                          "%) attributed to contamination and ambient background"));
+      }
+      own_num_new[static_cast<std::size_t>(T)] = own_num;
+      own_den_new[static_cast<std::size_t>(T)] = own_den;
+      if (kept_count_profiles) {
+        for (std::size_t p = 0; p < bn; ++p) {
+          kept_frac[static_cast<std::size_t>(blk.gpos[p])] = kept[p] / std::max(blk.value[p], 1e-300);
+        }
       }
 
       if (last_round) {
         // Both removal policies from the same fit: with retention (the
         // induced share stays) and without (it is removed too).
         compute_rates();
-        parallel_rows(n, opt.num_threads, [&](int begin, int end, int) {
+        run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             const double* th = &Theta[static_cast<std::size_t>(i) * K];
             for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
@@ -1365,17 +2613,96 @@ GenerativeResult fit_generative(
             if (ps.exposure[static_cast<std::size_t>(i)] > 0.0) {
               dose_sum += Lam[static_cast<std::size_t>(i) * S_n + j];
               ++n_exposed;
+            } else {
+              summary.prior_unexposed_molecules += Lam[static_cast<std::size_t>(i) * S_n + j] * ti;
             }
           }
           summary.mean_dose_exposed = n_exposed > 0 ? dose_sum / n_exposed : 0.0;
+          summary.cross_attributed_molecules = ps.cross_attributed;
+          summary.prior_strength = strength[static_cast<std::size_t>(j)];
+          summary.nuclear_share = pair_nuclear_share[static_cast<std::size_t>(pj)];
           result.pairs.push_back(summary);
+          // the pair's transfer profile and induced profile
+          result.pair_profile[static_cast<std::size_t>(pj)] = ps.psi;
+          auto& ind_prof = result.pair_induced_profile[static_cast<std::size_t>(pj)];
+          ind_prof.assign(static_cast<std::size_t>(G), 0.0);
+          if (M_rowsum[static_cast<std::size_t>(j)] > 0.0) {
+            for (int g = 0; g < G; ++g) {
+              ind_prof[static_cast<std::size_t>(g)] = M(j, g) / M_rowsum[static_cast<std::size_t>(j)];
+            }
+          }
         }
         for (const auto& row : induced_rows) result.induced.push_back(row);
+        // the type's programs, each cell's weights and the ambient profile
+        {
+          auto& progs = result.type_programs[static_cast<std::size_t>(T)];
+          progs.assign(static_cast<std::size_t>(K) * G, 0.0);
+          for (int k = 0; k < K; ++k) {
+            for (int g = 0; g < G; ++g) progs[static_cast<std::size_t>(k) * G + static_cast<std::size_t>(g)] = F(k, g);
+          }
+          for (int i = 0; i < n; ++i) {
+            auto& w = result.cell_weights[static_cast<std::size_t>(blk.cols[static_cast<std::size_t>(i)])];
+            w.assign(static_cast<std::size_t>(K), 0.0);
+            for (int k = 0; k < K; ++k) w[static_cast<std::size_t>(k)] = Theta[static_cast<std::size_t>(i) * K + k];
+          }
+          auto& amb = result.type_ambient_profile[static_cast<std::size_t>(T)];
+          amb.assign(static_cast<std::size_t>(G), 0.0);
+          if (lam_a > 0.0) {
+            for (int g = 0; g < G; ++g) amb[static_cast<std::size_t>(g)] = a_prof[static_cast<std::size_t>(g)];
+          }
+        }
       }
     }
-    own_frac = std::move(own_frac_new);
+    for (int sg = 0; sg < n_src; ++sg) {
+      std::vector<double> num(static_cast<std::size_t>(G), 0.0), den(static_cast<std::size_t>(G), 0.0);
+      bool any = false;
+      for (int t = 0; t < n_types; ++t) {
+        if (group_of_type[static_cast<std::size_t>(t)] != sg || own_num_new[static_cast<std::size_t>(t)].empty()) continue;
+        any = true;
+        for (int g = 0; g < G; ++g) {
+          num[static_cast<std::size_t>(g)] += own_num_new[static_cast<std::size_t>(t)][static_cast<std::size_t>(g)];
+          den[static_cast<std::size_t>(g)] += own_den_new[static_cast<std::size_t>(t)][static_cast<std::size_t>(g)];
+        }
+      }
+      auto& of = own_frac[static_cast<std::size_t>(sg)];
+      if (!any) {
+        of.clear();
+        continue;
+      }
+      of.assign(static_cast<std::size_t>(G), 0.0);
+      for (int g = 0; g < G; ++g) of[static_cast<std::size_t>(g)] = num[static_cast<std::size_t>(g)] / std::max(den[static_cast<std::size_t>(g)], 1.0);
+    }
+    if (kept_count_profiles && !last_round) {
+      // The source profiles of the next round: the bordering cells' counted
+      // molecules weighted by what this round kept of them.
+      const auto previous = psi_raw;
+      build_profiles(&kept_frac);
+      double change = 0.0;
+      for (std::size_t j = 0; j < pairs.size(); ++j) {
+        double tv = 0.0;
+        for (int g = 0; g < G; ++g) {
+          tv += std::abs(psi_raw[j][static_cast<std::size_t>(g)] - previous[j][static_cast<std::size_t>(g)]);
+        }
+        change += 0.5 * tv;
+      }
+      progress.emit(msg("Rebuilt the source profiles from the kept counts of the bordering cells; mean change ",
+                        change / std::max<double>(static_cast<double>(pairs.size()), 1.0),
+                        " (total variation per pair)"));
+    }
   }
 
+  if (progress.on()) {
+    double removed_mol = 0.0;
+    double total_mol = 0.0;
+    for (std::size_t p = 0; p < counts_values.size(); ++p) {
+      removed_mol += result.removed[p];
+      total_mol += counts_values[p];
+    }
+    progress.emit(msg("Generative fit finished: ", whole(removed_mol), " of ", whole(total_mol),
+                      " molecules (", 100.0 * removed_mol / std::max(total_mol, 1.0),
+                      "%) removed with induced expression retained; ",
+                      count_of(result.induced.size(), "induced source-gene pair")));
+  }
   return result;
 }
 

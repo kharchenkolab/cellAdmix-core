@@ -82,26 +82,13 @@ def add_corrected_counts_to_spatialdata(
     *,
     table: Optional[str] = None,
     layer: str = "celladmix_corrected_counts",
+    responses=None,
 ):
-    """Add corrected counts to a SpatialData table as an AnnData layer."""
-    from scipy import sparse
+    """Add a correction to a SpatialData table with :func:`celladmix.add_to_anndata`:
+    the corrected counts as the layer ``layer``, the per-cell and per-gene
+    columns of the output layout with the prefix ``celladmix_``, and its
+    tables in ``uns["celladmix"]``."""
+    from .outputs import add_to_anndata
 
-    adata = _default_table(sdata, table)
-    matrix, genes, cells = correction.counts()
-    row_order = pd.Index(adata.obs_names.astype(str))
-    col_order = pd.Index(adata.var_names.astype(str))
-    cell_pos = cells.get_indexer(row_order)
-    gene_pos = genes.get_indexer(col_order)
-    valid_cells = cell_pos >= 0
-    valid_genes = gene_pos >= 0
-    if not valid_cells.any() or not valid_genes.any():
-        raise ValueError("Corrected counts do not overlap the SpatialData table")
-    # correction.counts() returns genes x cells; AnnData layers are cells x genes.
-    sub = matrix[gene_pos[valid_genes], :][:, cell_pos[valid_cells]].T.tocoo()
-    row_index = pd.RangeIndex(len(row_order))[valid_cells].to_numpy()[sub.row]
-    col_index = pd.RangeIndex(len(col_order))[valid_genes].to_numpy()[sub.col]
-    adata.layers[layer] = sparse.csr_matrix(
-        (sub.data, (row_index, col_index)),
-        shape=adata.shape,
-    )
+    add_to_anndata(_default_table(sdata, table), correction, responses, layer=layer)
     return sdata

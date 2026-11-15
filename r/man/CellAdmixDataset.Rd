@@ -6,4 +6,14 @@
 \description{
 R6 object storing source metadata, active annotations, fitted runs, scores,
 and corrections. Construct with \code{\link[=cellAdmix]{cellAdmix()}}.
+\code{controls()} returns, per cell of a Xenium-layout bundle, the counts of
+the control features by class (\code{control_<class>}), read under the
+dataset's crops, cell filter and minimum QV and never part of the gene
+matrix, with \code{cell_area} and \code{nucleus_area} from cells.parquet.
+\code{features()} lists every feature seen in the dataset's cells with its
+class (\code{"gene"} or the control class), the rule that set it
+(\code{source}: \code{"user"} for the \code{feature_classes} argument,
+\code{"gene panel"} for a control the bundle's gene_panel.json lists under a
+gene-like name, \code{"bundle"} for the codeword category or the feature
+name) and its molecules in the dataset's cells.
 }

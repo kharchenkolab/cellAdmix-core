@@ -179,6 +179,45 @@ TEST_CASE("Xenium bundle loader applies crop filtering at load time") {
   std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("Xenium bundle loader treats the -1 cell id of 2022 bundles as unassigned") {
+  const auto dir = std::filesystem::temp_directory_path() / "celladmix_xenium_test_bundle_minus_one";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+
+  write_text(
+      dir / "experiment.xenium",
+      "{\n"
+      "  \"run_name\": \"Mock Xenium 2022\",\n"
+      "  \"pixel_size\": 0.2125,\n"
+      "  \"z_step_size\": 3.0\n"
+      "}\n");
+
+  write_gzip_text(
+      dir / "transcripts.csv.gz",
+      "transcript_id,cell_id,feature_name,x_location,y_location,z_location,qv\n"
+      "t1,1,G1,10,10,0,20\n"
+      "t2,-1,G2,12,12,0,20\n"
+      "t3,2,G3,20,20,0,35\n");
+
+  write_gzip_text(
+      dir / "cells.csv.gz",
+      "cell_id,x_centroid,y_centroid,z_centroid\n"
+      "1,10,10,0\n"
+      "2,20,20,0\n");
+
+  XeniumLoadOptions options;
+  options.keep_unassigned = false;
+  options.read_cells = true;
+
+  const auto bundle = load_xenium_bundle(dir.string(), options);
+  REQUIRE_EQ(bundle.transcripts.size(), 2U);
+  REQUIRE_EQ(bundle.transcripts.orig_cell_id[0], std::string("1"));
+  REQUIRE_EQ(bundle.transcripts.orig_cell_id[1], std::string("2"));
+  REQUIRE_EQ(bundle.cells.size(), 2U);
+
+  std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("Xenium bundle loader prefers parquet and accepts numeric identifiers") {
   const auto dir = std::filesystem::temp_directory_path() / "celladmix_xenium_test_bundle_parquet";
   std::filesystem::remove_all(dir);
@@ -246,6 +285,58 @@ TEST_CASE("Xenium parquet loader handles crops with no matching row groups") {
   REQUIRE_EQ(bundle.transcript_crop_ids.size(), 0U);
   REQUIRE_EQ(bundle.cells.size(), 0U);
   REQUIRE_EQ(bundle.cell_crop_ids.size(), 0U);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Xenium control classes come from the codeword category or the feature name") {
+  REQUIRE(xenium_control_class("CD3E").empty());
+  REQUIRE(xenium_control_class("CD3E", "predesigned_gene").empty());
+  REQUIRE(xenium_control_class("NegControlProbe_00042") == "negative_control_probe");
+  REQUIRE(xenium_control_class("NegControlCodeword_0500") == "negative_control_codeword");
+  REQUIRE(xenium_control_class("BLANK_0006") == "blank_codeword");
+  REQUIRE(xenium_control_class("UnassignedCodeword_0017") == "unassigned_codeword");
+  REQUIRE(xenium_control_class("Intergenic_Region_10000") == "genomic_control");
+  REQUIRE(xenium_control_class("NegPrb3", "Negative Control Probe") == "negative_control_probe");
+  REQUIRE(xenium_control_class("X", "negative_control_codeword") == "negative_control_codeword");
+  REQUIRE(xenium_control_class("Y", "", "false") == "other_control");
+  REQUIRE(xenium_control_class("Y", "", "true").empty());
+}
+
+TEST_CASE("Xenium gene panel controls and the user's feature classes decide before the bundle") {
+  const auto dir = std::filesystem::temp_directory_path() / "celladmix_xenium_test_panel";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  write_text(dir / "experiment.xenium", "{\"run_name\": \"panel\", \"pixel_size\": 0.2125}\n");
+  write_text(
+      dir / "gene_panel.json",
+      "{\"payload\": {\"targets\": ["
+      "{\"type\": {\"descriptor\": \"gene\", \"data\": {\"name\": \"G1\"}}},"
+      "{\"type\": {\"descriptor\": \"negative_control\", \"data\": {\"name\": \"NegControlProbe_00042\"}}},"
+      "{\"type\": {\"descriptor\": \"negative_control\", \"data\": {\"name\": \"G2\"}}}]}}\n");
+  write_transcripts_parquet(dir / "transcripts.parquet", 1);
+
+  // the panel adds only the control the names do not reveal
+  const auto panel = read_xenium_panel_controls(dir.string());
+  REQUIRE_EQ(panel.size(), 1U);
+  REQUIRE_EQ(panel.at("G2"), std::string("negative_control_probe"));
+
+  XeniumLoadOptions options;
+  options.keep_unassigned = true;  // G2 lies in cell 0
+  const auto bundle = load_xenium_bundle(dir.string(), options);
+  REQUIRE_EQ(bundle.transcripts.size(), 2U);
+  for (const auto& gene : bundle.transcripts.gene_key) REQUIRE(gene != "G2");
+
+  // the user's classes override both the panel and the bundle
+  options.feature_classes = {{"G2", "gene"}, {"G3", "my_control"}};
+  const auto overridden = load_xenium_bundle(dir.string(), options);
+  REQUIRE_EQ(overridden.transcripts.size(), 2U);
+  for (const auto& gene : overridden.transcripts.gene_key) REQUIRE(gene != "G3");
+  REQUIRE(xenium_feature_class(options, "G3") == "my_control");
+  REQUIRE(xenium_feature_class(options, "G2").empty());
+  REQUIRE(xenium_feature_class(options, "NegControlProbe_1") == "negative_control_probe");
+  REQUIRE(xenium_keeps_feature(options, "G2"));
+  REQUIRE(!xenium_keeps_feature(options, "G3"));
 
   std::filesystem::remove_all(dir);
 }

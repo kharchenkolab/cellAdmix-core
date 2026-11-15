@@ -101,6 +101,7 @@ CellAdmixCorrection <- R6::R6Class(
     },
     counts = function(...) celladmix_collect_counts_sparse(self$run, ...),
     cells = function() celladmix_collect_cells(self$run),
+    to_sce = function(responses = NULL) celladmix_as_sce(self, responses),
     molecules = function(...) celladmix_collect_transcripts(self$run, ...),
     cell_state_umap = function(annotation = NULL, cells_max = 5000L,
                                min_molecules = 10L, min_genes = 5L,

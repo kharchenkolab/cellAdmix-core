@@ -154,6 +154,83 @@ def plot_molecule_removal(summary: pd.DataFrame):
     return fig
 
 
+def plot_removed_fraction(summary: pd.DataFrame, *, by: str = "cell_type",
+                          bandwidth: float = 0.03, min_cells: int = 20,
+                          threshold: float | None = None, ax=None):
+    """The distribution of the fraction of molecules removed per cell, one
+    density per cell type drawn as a horizontal row, with the type's median
+    (solid tick) and mean (dashed tick) and its number of cells.
+
+    ``summary`` is a per-cell table with ``fraction_removed`` and the
+    column ``by`` (``"cell_type"`` for the audit's types, ``"label"`` for
+    the finer labels of a two-level fit). Rows are ordered by the median,
+    the most affected type at the top; types with fewer than ``min_cells``
+    cells are left out. ``bandwidth`` is the kernel width in units of the
+    fraction, and the density is reflected at 0 and 1 so that mass at the
+    ends is not smeared outside the range. A second mode near 1 is the
+    cells that are mostly foreign material, mislabeled or overrun; with
+    ``threshold`` set, a dotted line marks it and each row states the share
+    of the type's cells above it."""
+    import matplotlib.pyplot as plt
+    from scipy.stats import gaussian_kde
+
+    data = summary.dropna(subset=[by]).copy()
+    data[by] = data[by].astype(str)
+    sizes = data.groupby(by).size()
+    keep = sizes[sizes >= min_cells].index
+    data = data[data[by].isin(keep)]
+    if data.empty:
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(5, 2))
+        else:
+            fig = ax.figure
+        ax.text(0.5, 0.5, "No cell type with enough cells", ha="center", va="center")
+        ax.axis("off")
+        return fig
+    medians = data.groupby(by)["fraction_removed"].median()
+    order = medians.sort_values(ascending=True).index.tolist()   # drawn bottom to top
+    grid = np.linspace(0.0, 1.0, 301)
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(6.5, 0.45 * len(order) + 1.2))
+    else:
+        fig = ax.figure
+    for row, label in enumerate(order):
+        x = data.loc[data[by] == label, "fraction_removed"].to_numpy(dtype=float)
+        x = np.clip(x, 0.0, 1.0)
+        if x.std() > 1e-6:
+            kde = gaussian_kde(x, bw_method=bandwidth / x.std())
+            dens = kde(grid) + kde(-grid) + kde(2.0 - grid)
+        else:
+            dens = np.exp(-0.5 * ((grid - x.mean()) / bandwidth) ** 2)
+        height = 0.85 * dens / max(dens.max(), 1e-12)
+        ax.fill_between(grid, row, row + height, color="#4e79a7", alpha=0.55, linewidth=0)
+        ax.plot(grid, row + height, color="#2f4b6e", linewidth=0.8)
+        med, mean = float(np.median(x)), float(x.mean())
+        ax.plot([med, med], [row, row + 0.85 * np.interp(med, grid, dens) / max(dens.max(), 1e-12)],
+                color="black", linewidth=1.4, solid_capstyle="butt")
+        ax.plot([mean, mean], [row, row + 0.85 * np.interp(mean, grid, dens) / max(dens.max(), 1e-12)],
+                color="black", linewidth=1.1, linestyle=(0, (2, 2)))
+        note = f"n={len(x):,}  median {med:.2f}  mean {mean:.2f}"
+        if threshold is not None:
+            note += f"  >{threshold:.2f}: {100 * float((x > threshold).mean()):.1f}%"
+        ax.text(1.02, row + 0.05, note, transform=ax.get_yaxis_transform(),
+                fontsize=7, va="bottom", ha="left", color="#333333")
+    if threshold is not None:
+        ax.axvline(threshold, color="#7f7f7f", linewidth=0.9, linestyle=":")
+    ax.set_yticks(np.arange(len(order)))
+    ax.set_yticklabels(order, fontsize=8)
+    ax.set_ylim(-0.1, len(order) + 0.1)
+    ax.set_xlim(0.0, 1.0)
+    ax.set_xlabel("fraction of the cell's molecules removed")
+    ax.plot([], [], color="black", linewidth=1.4, label="median")
+    ax.plot([], [], color="black", linewidth=1.1, linestyle=(0, (2, 2)), label="mean")
+    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=2, fontsize=7, frameon=False)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
 def plot_score_heatmap(
     summary: pd.DataFrame,
     *,
@@ -436,5 +513,170 @@ def plot_score_pairs(
         ax.figure.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="Signed -log10(p)")
     for ax in axes.ravel()[len(factors) :]:
         ax.axis("off")
+    fig.tight_layout()
+    return fig
+
+
+#: Labels closer than this in total variation are one type to the
+#: admixture model; the value of the generative fit's ``close_types_tv``.
+CLOSE_LABELS_TV = 0.15
+
+_SET_COLORS = ["#0072B2", "#D55E00", "#009E73", "#C0399A", "#8C6D00", "#6F4CBF"]
+_STRIP_COLORS = ["#8dd3c7", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69", "#fccde5",
+                 "#bc80bd", "#ccebc5", "#ffed6f", "#a6cee3", "#b2df8a", "#fb9a99", "#fdbf6f",
+                 "#cab2d6", "#1f78b4", "#33a02c", "#e31a1c", "#ff7f00", "#6a3d9a"]
+
+
+def _label_profiles(matrix, codes, n_labels, weights=None):
+    """Pooled profile per label (genes by labels, each summing to one)."""
+    import scipy.sparse as sp
+
+    keep = np.flatnonzero(codes >= 0)
+    w = np.ones(len(keep)) if weights is None else np.asarray(weights, dtype=float)[keep]
+    W = sp.csr_matrix((w, (keep, codes[keep])), shape=(len(codes), n_labels))
+    P = matrix @ W
+    P = P.toarray() if sp.issparse(P) else np.asarray(P)
+    return P / np.maximum(P.sum(axis=0), 1.0)
+
+
+def _label_distances(matrix, codes, n_labels, seed=0):
+    """Total-variation distance between every two labels' profiles, and per
+    label the distance between two random halves of its cells."""
+    P = _label_profiles(matrix, codes, n_labels)
+    D = np.zeros((n_labels, n_labels))
+    for i in range(n_labels):
+        for j in range(i + 1, n_labels):
+            D[i, j] = D[j, i] = 0.5 * float(np.abs(P[:, i] - P[:, j]).sum())
+    half = np.random.default_rng(seed).random(len(codes)) < 0.5
+    P1 = _label_profiles(matrix, codes, n_labels, half.astype(float))
+    P2 = _label_profiles(matrix, codes, n_labels, (~half).astype(float))
+    return D, 0.5 * np.abs(P1 - P2).sum(axis=0)
+
+
+def plot_annotation_tree(counts, annotation, *, levels=None, threshold: float = CLOSE_LABELS_TV,
+                         seed: int = 0, ax=None):
+    """The labels of an annotation arranged by the distance between their
+    pooled expression profiles, with the sets of labels the admixture
+    model cannot tell apart.
+
+    ``counts`` is ``(matrix, genes, cell_ids)`` with the matrix genes by
+    cells, ``annotation`` any form :func:`read_annotation` accepts (cells
+    it leaves out are ignored), and ``levels`` an optional mapping of
+    level name to a coarser annotation of the same cells, given from the
+    coarsest to the finest, each drawn as a colored strip beside the
+    labels showing the value most of a label's cells carry there, the
+    finest nearest the labels. The distance is the total variation between two
+    profiles, half the summed absolute difference of the share of
+    molecules per gene: the fraction of a label's molecules that would
+    have to move between genes to turn its profile into the other's. The
+    tree joins labels by average linkage; every branch that lies entirely
+    under ``threshold`` is colored as a set, its labels with it, since the
+    model treats such labels as one type, either names for one population or a population
+    made largely of another's material. The gray band is the median
+    distance between two random halves of one label, the part of a
+    distance that is sampling noise; ``seed`` fixes the split."""
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch, Rectangle
+    from scipy.cluster.hierarchy import dendrogram, fcluster, linkage
+    from scipy.spatial.distance import squareform
+    from .io import read_annotation
+
+    matrix, genes, cell_ids = counts
+    matrix = matrix.tocsc() if hasattr(matrix, "tocsc") else matrix
+    cells = pd.Index([str(c) for c in cell_ids])
+    ann = read_annotation(annotation).reindex(cells)
+    labels = sorted(ann.dropna().unique())
+    k = len(labels)
+    if k < 2:
+        raise ValueError("plot_annotation_tree needs at least two labels")
+    index = {l: i for i, l in enumerate(labels)}
+    codes = np.array([index.get(a, -1) if isinstance(a, str) else -1 for a in ann.to_numpy()])
+    D, split = _label_distances(matrix, codes, k, seed)
+    Z = linkage(squareform(D, checks=False), method="average")
+    order = list(dendrogram(Z, no_plot=True)["leaves"])
+    ypos = {leaf: i for i, leaf in enumerate(order)}
+    flat = fcluster(Z, t=threshold, criterion="distance")
+    set_ids = []
+    for leaf in order:
+        if (flat == flat[leaf]).sum() >= 2 and flat[leaf] not in set_ids:
+            set_ids.append(flat[leaf])
+    set_of = {i: set_ids.index(flat[i]) for i in range(k) if flat[i] in set_ids}
+    strips = {}
+    for name, upper in (levels or {}).items():
+        up = read_annotation(upper).reindex(cells).to_numpy()
+        frame = pd.DataFrame(dict(label=[labels[c] if c >= 0 else None for c in codes],
+                                  upper=up)).dropna()
+        strips[name] = pd.crosstab(frame["label"], frame["upper"]).idxmax(axis=1).reindex(labels)
+
+    # coordinates: leaves at x = 0, joins at their distance
+    x = {i: 0.0 for i in range(k)}
+    y = {i: float(ypos[i]) for i in range(k)}
+    members = {i: {i} for i in range(k)}
+    for r, (a, b, d, _) in enumerate(Z):
+        a, b, nid = int(a), int(b), k + r
+        x[nid], y[nid] = float(d), 0.5 * (y[a] + y[b])
+        members[nid] = members[a] | members[b]
+
+    def color(nid):
+        sets = {set_of.get(i, -1) for i in members[nid]}
+        return _SET_COLORS[sets.pop() % len(_SET_COLORS)] if len(sets) == 1 and -1 not in sets else "#9a9a9a"
+
+    xmax = float(D.max()) * 1.06
+    strip_w, gap = 0.04 * xmax, 0.014 * xmax
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(7.5, 0.28 * k + 1.4))
+    else:
+        fig = ax.figure
+    ax.axvspan(0.0, float(np.median(split)), color="#000000", alpha=0.06, linewidth=0)
+    for r, (a, b, d, _) in enumerate(Z):
+        a, b, nid = int(a), int(b), k + r
+        c = color(nid)
+        for child in (a, b):
+            ax.plot([x[child], d], [y[child], y[child]], color=c, linewidth=1.3, solid_capstyle="butt")
+        ax.plot([d, d], [y[a], y[b]], color=c, linewidth=1.3)
+    ax.axvline(threshold, color="#c0392b", linewidth=1.0, linestyle="--")
+    palettes = {}
+    used = 0
+    for name, values in strips.items():
+        cats = sorted(set(values.dropna()))
+        palettes[name] = {c: _STRIP_COLORS[(used + i) % len(_STRIP_COLORS)] for i, c in enumerate(cats)}
+        used += len(cats)
+    for li, (name, values) in enumerate(reversed(list(strips.items()))):
+        x0 = -(li + 1) * (strip_w + gap)
+        for leaf in range(k):
+            v = values.iloc[leaf]
+            if isinstance(v, str):
+                ax.add_patch(Rectangle((x0, ypos[leaf] - 0.5), strip_w, 1.0,
+                                       color=palettes[name][v], linewidth=0))
+        ax.text(x0 + strip_w / 2, k - 0.3, name, fontsize=7, ha="center", va="bottom",
+                color="#333333")
+    xl = -len(strips) * (strip_w + gap) - 0.01 * xmax
+    for leaf in range(k):
+        ax.text(xl, ypos[leaf], labels[leaf], fontsize=8,
+                ha="right", va="center", color=color(leaf) if leaf in set_of else "#222222")
+    ax.set_xlim(xl, xmax)
+    ax.set_ylim(-0.7, k + 0.2 + (0.8 if strips else 0.0))
+    step = 0.1 if xmax > 0.35 else 0.05
+    ax.set_xticks(np.arange(0.0, xmax + 1e-9, step))
+    ax.tick_params(axis="x", labelsize=8)
+    ax.set_yticks([])
+    for side in ("left", "top", "right"):
+        ax.spines[side].set_visible(False)
+    ax.set_xlabel("distance between label profiles (total variation)", fontsize=9)
+    ax.set_title(f"{k} labels; {len(set_ids)} set(s) the admixture model cannot tell apart",
+                 fontsize=9, loc="left")
+    handles = [Line2D([0], [0], color="#c0392b", linewidth=1.0, linestyle="--"),
+               Patch(facecolor="#000000", alpha=0.06, linewidth=0)]
+    names = [f"threshold {threshold:g}", "sampling noise: median distance\nbetween two halves of one label"]
+    for name in strips:
+        pal = palettes[name]
+        handles.extend([Patch(alpha=0), Patch(alpha=0)])
+        names.extend(["", name])
+        for cat, col in pal.items():
+            handles.append(Patch(facecolor=col, linewidth=0))
+            names.append(cat)
+    ax.legend(handles, names, loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=7,
+              frameon=False, handlelength=1.6, labelspacing=0.4)
     fig.tight_layout()
     return fig

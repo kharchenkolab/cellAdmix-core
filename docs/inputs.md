@@ -3,11 +3,11 @@
 `cellAdmix-core` supports two file-level input families through the public
 `cellAdmix()` constructor:
 
-- Xenium bundles
+- 10x Xenium and Atera bundles
 - generic tabular molecule tables
 
-The constructor also accepts Seurat objects and prepared-project/store
-directories directly (see [r-bindings.md](r-bindings.md)).
+The constructor also accepts Seurat objects and the result of
+`celladmix_prepare_tabular()` (see [r-bindings.md](r-bindings.md)).
 
 The normal workflow is object-oriented:
 
@@ -38,6 +38,7 @@ Key constructor options:
 - `analysis_bbox`
 - `keep_unassigned`
 - `keep_non_gene`
+- `feature_classes`
 - `read_cells`
 - `prefer_parquet`
 
@@ -51,8 +52,25 @@ Notes:
   bundles, cellAdmix uses `codeword_category` or `is_gene` when available; for
   older bundles it falls back to stable Xenium feature names such as
   `NegControl*`, `UnassignedCodeword*`, `DeprecatedCodeword*`, and
-  `Intergenic_Region*`. Set `keep_non_gene = TRUE` only for control-feature
-  diagnostics.
+  `Intergenic_Region*`. The bundle's `gene_panel.json` adds the controls whose
+  names look like genes: the 2022 Xenium panels (the breast replicates among
+  them) list eight `antisense_*` negative-control probes, which are set aside
+  as `negative_control_probe`, and loading such a bundle reports them.
+  `feature_classes` (R: `c(feature = "class")`; Python: a dict) sets the class
+  of named features before all of these rules: `"gene"` counts a feature as a
+  gene, any other value sets it aside as a control of that class.
+  `features()` on the dataset lists every feature seen in the dataset's cells
+  with its class, the rule that set it (`user`, `gene panel` or `bundle`) and
+  its molecules. The control molecules are not discarded for good:
+  `controls()` on the dataset counts them per cell and class
+  (`control_negative_control_probe`, `control_negative_control_codeword`,
+  `control_unassigned_codeword`, `control_blank_codeword`,
+  `control_genomic_control`, ...), under the same crops, cell filter and
+  minimum QV as the genes, and adds each cell's `cell_area` and
+  `nucleus_area` from cells.parquet (missing values when the bundle has
+  none). It reads the bundle's transcripts parquet. `keep_non_gene = TRUE`
+  instead puts the control features into the gene matrix, where they would be
+  factorized, audited and corrected as genes.
 - When `cell_type` is absent, later clustering is expected to provide training strata.
 
 ### Xenium Membrane Images
@@ -89,6 +107,67 @@ Because Xenium bundle manifests and channel naming can change across 10x bundle
 versions, notebooks should call `fit$stain_image()` and show the resolved path
 before scoring. Use explicit `image_path` when discovery picks the wrong
 channel.
+
+## Atera
+
+10x Atera output directories are passed exactly like Xenium bundles:
+
+```r
+ds <- cellAdmix("/path/to/atera/outs", output_dir = "out", annotation = annotation)
+```
+
+```python
+ds = ca.CellAdmix("/path/to/atera/outs", output_dir="out", annotation=annotation)
+```
+
+An Atera directory is recognized by its `experiment.spatial` manifest (a
+directory that also has `experiment.xenium` is read as Xenium). Atera stores
+molecules, cells, and the cell-feature matrix as zipped Zarr stores
+(`transcripts.zarr.zip`, `cells.zarr.zip`, `cell_feature_matrix.zarr.zip`)
+rather than the Parquet tables the store builder reads. On first use these
+stores are written once as Xenium-layout tables under
+`<output_dir>/atera_xenium` (`transcripts.parquet`, `cells.parquet`,
+`cell_boundaries.parquet`, `nucleus_boundaries.parquet`, and an
+`experiment.xenium` manifest), and the rest of the workflow reads that
+directory as a Xenium bundle. The tables are reused as long as the Atera
+manifest and Zarr stores keep the sizes and modification times recorded at
+conversion. The conversion reads the transcript store one spatial grid tile
+at a time, so its memory use is bounded by the largest tile.
+
+The conversion is done by the Python module `celladmix.atera`, which needs
+the `zarr` package (version 3 or later; `pip install "celladmix[atera]"`).
+The R package runs the same conversion as
+
+```bash
+python -m celladmix.atera /path/to/atera/outs out/atera_xenium
+```
+
+with the interpreter given by `options(cellAdmix.python = ...)`, the
+`CELLADMIX_PYTHON` environment variable, or `python3` on the `PATH`. If no
+interpreter with `celladmix` is available, `cellAdmix()` stops with this
+command; running it once by hand lets later R sessions reuse the tables
+without Python.
+
+Record conversion:
+
+- Cell ids take the Xenium string form: the eight hexadecimal digits of the
+  integer id prefix written with the letters `a`-`p`, then `-` and the dataset
+  suffix (the id pair (25465, 1) becomes `aaaagdhj-1`).
+- Molecules that the Zarr store marks with the id pair (4294967295,
+  4294967295) are unassigned and get `UNASSIGNED`, so `keep_unassigned`
+  applies to them as for Xenium.
+- The feature type of each gene in the cell-feature matrix becomes the
+  molecule's `codeword_category`, and `is_gene` is true only for
+  "Gene Expression" features; negative-control probes and codewords, genomic
+  controls, and unassigned or deprecated codewords are therefore excluded
+  under the default `keep_non_gene = FALSE`.
+- The Atera per-molecule quality score becomes `qv`, so `min_qv` applies to it.
+- Cell centroids come from the cell summary table; cell and nucleus
+  boundaries come from the cell store's polygon sets.
+
+The Atera manifest lists no morphology-focus images, so membrane scoring on
+Atera input needs the stain image and its pixel size passed explicitly
+(`image_path` and `pixel_size`).
 
 ## Generic Tabular
 
@@ -178,7 +257,7 @@ For current cell-centric workflows, `keep_unassigned = FALSE` is usually the sen
 
 ## Cropping and Filtering
 
-Both Xenium and tabular input support restricting the analysis scope.
+Xenium, Atera, and tabular input all support restricting the analysis scope.
 
 Common filtering options:
 
@@ -237,7 +316,7 @@ ds <- cellAdmix(
   format = "tabular",
   molecules = "/path/to/molecules.csv",
   output_dir = "/path/to/output",
-  schema = celladmix_schema(x = "x", y = "y", gene = "gene",
+  schema = celladmix_schema(x = "x", y = "y", gene = "gene", cell = NULL,
     segmentation_mask = "/path/to/segmentation_mask.tif")
 )
 ```

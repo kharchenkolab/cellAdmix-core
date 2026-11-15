@@ -9,6 +9,7 @@ celladmix_add_to_seurat(
   fit = NULL,
   score = NULL,
   correction = NULL,
+  responses = NULL,
   corrected_assay = "cellAdmix",
   prefix = "celladmix_"
 )
@@ -20,7 +21,11 @@ celladmix_add_to_seurat(
 
 \item{score}{Optional \code{CellAdmixScore} object.}
 
-\item{correction}{Optional \code{CellAdmixCorrection} object.}
+\item{correction}{Optional correction: from a generative model's
+\verb{$correct()}, a score's or fit's \verb{$correct()}, or a collection's.}
+
+\item{responses}{Optional table from \verb{$detect_responses()} or a
+collection's \verb{$responses()}, stored with its summary.}
 
 \item{corrected_assay}{Name of corrected assay to create, or \code{FALSE} to skip.}
 
@@ -30,6 +35,12 @@ celladmix_add_to_seurat(
 Updated Seurat object.
 }
 \description{
-Adds fitted cell factors, correction metadata, and optionally a corrected
-counts assay to a Seurat object.
+Adds fitted cell factors and a correction in the package's output layout
+(see \code{docs/outputs.md}) to a Seurat object: the corrected counts as an
+assay, the per-cell columns (molecules before and after, removed, removed
+fraction; for the generative model the main source, the contamination
+fraction from each source and the ambient fraction) as metadata with
+\code{prefix}, and the tables, the per-gene columns and the per-cell matrices
+that have no metadata column (neighbors of each type, factor composition)
+in \code{Misc(object, "cellAdmix")$outputs}.
 }

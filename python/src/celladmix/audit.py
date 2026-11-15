@@ -22,6 +22,13 @@ BIN_LABELS = ["0", "1", "2", "3+"]
 # applies (module-level so tests can lower it for small fixtures).
 OWN_MARKER_WARN_MIN = 1000
 
+# A pair's estimate is reliable when at least this many of its markers are at
+# least this many times higher in the source than in the target's cells with
+# no source neighbor; with fewer, the excess may be the target's own response
+# on genes both types express, and the coverage scaling multiplies it.
+SPECIFIC_RATIO = 3.0
+MIN_SPECIFIC_MARKERS = 3
+
 
 def _pseudobulk(matrix, cell_index, cells, scale=1e6):
     cols = cell_index.get_indexer(cells)
@@ -184,8 +191,11 @@ def _screen_panel(matrix, candidates, cols_exposed, cols_unexposed,
     disproportionate to the interface-local source profile is more likely
     induced by proximity than transferred; it is excluded and the panel is
     filled from the remaining candidates in rank order. The proportional
-    expectation is a weighted regression of per-gene excess on the
-    profile, and the residual is standardized by counting noise plus a
+    expectation is a regression of per-gene excess on the profile, each
+    gene weighted by the variance of its count expected under the
+    regression (a weight from the observed count would favor the genes
+    that fall below the proportion), and the residual is standardized by
+    counting noise plus a
     multiplicative profile-uncertainty term - without the latter, a small
     relative deviation on a large transfer channel reaches an arbitrary
     significance simply because the channel is large.
@@ -203,9 +213,13 @@ def _screen_panel(matrix, candidates, cols_exposed, cols_unexposed,
     excess = m_exp - m_un / t_un * t_exp
     var_count = m_exp + (t_exp / t_un) ** 2 * m_un + 1
     psi = np.maximum(source_profile[gset], 0.0)
-    w = 1.0 / var_count
-    slope = max(float((w * excess * psi).sum())
-                / max(float((w * psi * psi).sum()), 1e-12), 0.0)
+    ratio = t_exp / t_un
+    reference = (ratio + ratio ** 2) * m_un + 1
+    slope = max(float(excess.sum()) / max(float(psi.sum()), 1e-12), 0.0)
+    for _ in range(10):
+        w = 1.0 / (reference + slope * psi)
+        slope = max(float((w * excess * psi).sum())
+                    / max(float((w * psi * psi).sum()), 1e-12), 0.0)
     expected = slope * psi
     z = (excess - expected) / np.sqrt(var_count + (profile_cv * expected) ** 2)
     sel = (z > z_min) & (excess > excess_min)
@@ -278,6 +292,7 @@ class CellAdmixAudit:
         self._ctypes = ctypes
 
         self._pairs = {}
+        self._skipped = []
         for source in types:
             s_idx = types.index(source)
             for target in types:
@@ -286,9 +301,12 @@ class CellAdmixAudit:
                 T_cells = ctypes.index[ctypes == target]
                 T_cells = T_cells[self._cells.get_indexer(T_cells) >= 0]
                 if len(T_cells) < min_target_cells:
+                    self._skip(source, target, "few target cells", len(T_cells))
                     continue
                 expo = exp_df.loc[T_cells, source].to_numpy()
                 if (expo == 0).sum() < min_reference_cells:
+                    self._skip(source, target, "few target cells without a source neighbor",
+                               len(T_cells), int((expo == 0).sum()))
                     continue
                 baseline = _pseudobulk(self._matrix, self._cells, T_cells[expo == 0])
                 bins = pd.cut(expo, BIN_EDGES, labels=BIN_LABELS).astype(str)
@@ -305,6 +323,8 @@ class CellAdmixAudit:
                     list(candidates), cols[expo > 0], cols[expo == 0],
                     psi_interface, n_pool=n_pool)
                 if len(pool) < 3:
+                    self._skip(source, target, "fewer than 3 markers", len(T_cells),
+                               int((expo == 0).sum()), len(pool))
                     continue
                 strict = pool[np.nan_to_num(baseline)[pool] <
                     0.05 * profiles[pool, s_idx]]
@@ -393,9 +413,56 @@ class CellAdmixAudit:
                 reference_trend=_reference_trend(d),
                 n_exposed=len(exposed), n_reference=int((np.asarray(d["bins"]) == "0").sum()),
                 n_markers=len(d["pool"]), n_strict=len(d["strict"]),
-                n_induced=len(d["induced"])))
+                n_induced=len(d["induced"]),
+                n_specific_markers=int((self._marker_ratio(d) >= SPECIFIC_RATIO).sum()),
+                reliable=bool((self._marker_ratio(d) >= SPECIFIC_RATIO).sum() >= MIN_SPECIFIC_MARKERS)))
         df = pd.DataFrame(rows)
         return df[df["detected"]] if detected_only else df
+
+    def detection_evidence(self):
+        """Per estimated pair, the evidence its detection rests on: the
+        marker molecules in target cells with a source neighbor, the number
+        expected there at the rate of the cells without one, and the
+        exposure-gradient excess, with the pair's marker pool and strict
+        genes (by name). The evidence of several samples adds up to one
+        pooled test (the collection's ``fit_generative``, ``detect_over``)."""
+        genes = np.asarray(self._genes).astype(str)
+        rows = []
+        for d in self._pairs.values():
+            rates = d["rates"]
+            r0 = rates.loc[rates["bin"] == "0", "rate"]
+            exposed = rates[rates["bin"] != "0"]
+            rows.append(dict(source=d["source"], target=d["target"], detected=bool(d["detected"]),
+                             markers=float(exposed["markers"].sum()),
+                             expected=float(r0.iloc[0]) * float(exposed["totals"].sum()) if len(r0) else 0.0,
+                             excess=float(d["excess_gradient"]),
+                             pool=list(genes[d["pool"]]), strict=list(genes[d["strict"]])))
+        return pd.DataFrame(rows, columns=["source", "target", "detected", "markers", "expected", "excess",
+                                           "pool", "strict"])
+
+    def _skip(self, source, target, reason, n_target, n_reference=None, n_markers=None):
+        self._skipped.append(dict(source=source, target=target, reason=reason, n_target_cells=n_target,
+                                  n_reference_cells=n_reference, n_markers=n_markers))
+
+    def skipped_pairs(self):
+        """The source-target pairs the audit could not estimate, with the
+        reason: too few target cells, too few target cells without a source
+        neighbor to measure the reference level, or fewer than three markers
+        left after screening."""
+        return pd.DataFrame(getattr(self, "_skipped", []), columns=[
+            "source", "target", "reason", "n_target_cells", "n_reference_cells", "n_markers"])
+
+    def _marker_ratio(self, d):
+        """Each marker's rate in the source over its rate in the target's
+        cells with no source neighbor (the baseline the markers were ranked
+        against)."""
+        if "marker_ratio" not in d:
+            base_cols = d["cols"][np.asarray(d["bins"]) == "0"]
+            sums = np.asarray(self._matrix[:, base_cols].sum(axis=1)).ravel()
+            baseline = sums[d["pool"]] / max(float(sums.sum()), 1.0) * 1e6
+            s_idx = self._types.index(d["source"])
+            d["marker_ratio"] = self._profiles[d["pool"], s_idx] / np.maximum(baseline, 1e-9)
+        return d["marker_ratio"]
 
     @classmethod
     def from_fit(cls, fit, **kwargs):
@@ -427,6 +494,11 @@ class CellAdmixAudit:
         derives corrections via ``model.correct()``. The ``init``
         argument selects the expression-program initialization (an NMF
         fit, ``"clusters"``, ``"pseudobulk"``, or explicit profiles).
+        With ``verbose=True`` (the default) the fit prints timestamped
+        progress lines to standard output: its stages, and per target
+        type the dose prior, the expectation-maximization passes with
+        their log-likelihood, and the molecules attributed to
+        contamination.
         """
         from .generative import fit_generative
 
@@ -469,9 +541,11 @@ class CellAdmixAudit:
         sources = sorted(df["source"].unique())
         targets = sorted(df["target"].unique())
         grid = np.full((len(sources), len(targets)), np.nan)
+        unreliable = np.zeros(grid.shape, dtype=bool)
         text = {}
         for _, r in df.iterrows():
             i, j = sources.index(r["source"]), targets.index(r["target"])
+            unreliable[i, j] = not bool(r.get("reliable", True))
             if value == "rate":
                 grid[i, j] = 100 * r["rate"]
                 text[(i, j)] = f"{100 * r['rate']:.1f}"
@@ -482,7 +556,9 @@ class CellAdmixAudit:
                     else f"{int(r['admixed_molecules'])}")
         if ax is None:
             _, ax = plt.subplots(figsize=(6.5, 5))
-        im = ax.imshow(grid, cmap="Oranges", aspect="auto")
+        im = ax.imshow(np.where(unreliable, np.nan, grid), cmap="Oranges", aspect="auto",
+                       vmin=np.nanmin(grid), vmax=np.nanmax(grid))
+        _outline_cells(ax, grid, unreliable, im)
         for (i, j), t in text.items():
             ax.text(j, i, t, ha="center", va="center", fontsize=8)
         ax.set_xticks(range(len(targets)), targets, rotation=40, ha="right")
@@ -493,6 +569,9 @@ class CellAdmixAudit:
             + ("estimated admixture rate: % of the target type's molecules"
                if value == "rate" else "cell text: estimated admixed molecules"),
             fontsize=10)
+        if unreliable.any():
+            ax.text(0, -0.02, _UNRELIABLE_NOTE, transform=ax.transAxes, ha="left", va="top",
+                    fontsize=7, color="#555555")
         for spine in ax.spines.values():
             spine.set_visible(True)
             spine.set_color("grey")
@@ -541,45 +620,59 @@ class CellAdmixAudit:
         mk = np.asarray(matrix[genes][:, d["cols"]].sum(axis=0)).ravel()
         return _bin_rates(mk, self._totals[d["cols"]], np.asarray(d["bins"]))
 
+    def plot_annotation_tree(self, annotation=None, *, levels=None, **kwargs):
+        """The audit's cell types (or the labels of ``annotation``, for
+        instance the finer labels of a two-level fit) arranged by the
+        distance between their pooled expression profiles, with the sets
+        of labels the admixture model cannot tell apart; ``levels`` names
+        coarser annotations of the same cells drawn as strips. See
+        :func:`celladmix.plotting.plot_annotation_tree`."""
+        from .plotting import plot_annotation_tree
+
+        if annotation is None:
+            annotation = self._ctypes[self._ctypes != "None"]
+        return plot_annotation_tree((self._matrix, self._genes, self._cells), annotation,
+                                    levels=levels, **kwargs)
+
+    def exposure(self, source=None, target=None, correction=None, strict=True) -> pd.DataFrame:
+        """The table drawn by ``plot_exposure()``: per exposure bin (source-type
+        cells among the nearest neighbors), the admixture-marker rate with its
+        95% interval, before and, given a correction, after it. Without a pair
+        the rates are each detected pair's excess over its own ambient
+        reference, pooled; for one pair they are the raw rates, with the pair's
+        ambient reference rate and kind in ``reference_rate`` and
+        ``reference_kind``."""
+        if (source is None) != (target is None):
+            raise ValueError("Provide both source and target, or neither for the cumulative view")
+        states = [("before", self._matrix)]
+        if correction is not None:
+            after, genes, cells = correction.counts()
+            after = _align_counts(after, pd.Index(genes),
+                pd.Index([str(c) for c in cells]), self._genes, self._cells)
+            states.append(("after cleanup", after))
+        frames = []
+        for name, mat in states:
+            rates = self._state_rates(mat, source, target, strict).copy()
+            rates["state"] = name
+            frames.append(rates)
+        df = pd.concat(frames, ignore_index=True)
+        if source is not None:
+            d = self._pair(source, target)
+            genes = d["strict"] if strict and len(d["strict"]) >= 2 else d["pool"]
+            mk0 = np.asarray(self._matrix[genes][:, d["cols"]].sum(axis=0)).ravel()
+            df["reference_rate"] = float(mk0[d["ref_mask"]].sum()) / max(
+                float(self._totals[d["cols"]][d["ref_mask"]].sum()), 1.0)
+            df["reference_kind"] = d["reference_kind"]
+        return df
+
     def plot_exposure(self, source=None, target=None, correction=None,
                       strict=True, ax=None):
         import matplotlib.pyplot as plt
 
         if ax is None:
             _, ax = plt.subplots(figsize=(4.6, 3.6))
-        states = [("before", self._matrix, "#c0392b")]
-        if correction is not None:
-            after, genes, cells = correction.counts()
-            after = _align_counts(after, pd.Index(genes),
-                pd.Index([str(c) for c in cells]), self._genes, self._cells)
-            states.append(("after cleanup", after, "#2980b9"))
-        pooled = source is None
-        for name, mat, color in states:
-            rates = self._state_rates(mat, source, target, strict)
-            x = np.arange(len(BIN_LABELS))
-            ax.errorbar(x, rates["rate"] * 1e3,
-                yerr=[(rates["rate"] - rates["rate_lo"]) * 1e3,
-                      (rates["rate_hi"] - rates["rate"]) * 1e3],
-                fmt="o-", ms=4, capsize=2, color=color, label=name)
-            if name == "before" and not pooled:
-                ax.axhline(rates["rate"].iloc[0] * 1e3, ls=":", c="grey", lw=0.8)
-                d = self._pair(source, target)
-                genes = d["strict"] if strict and len(d["strict"]) >= 2 else d["pool"]
-                mk0 = np.asarray(self._matrix[genes][:, d["cols"]].sum(axis=0)).ravel()
-                r_ref = float(mk0[d["ref_mask"]].sum()) / max(
-                    float(self._totals[d["cols"]][d["ref_mask"]].sum()), 1.0)
-                ax.axhline(r_ref * 1e3, ls="--", c="0.25", lw=0.9)
-        ax.set_xticks(range(len(BIN_LABELS)), BIN_LABELS)
-        ax.set_xlabel("source-type cells among nearest neighbors")
-        ax.set_ylabel("excess admixture-marker rate over pair ambient reference\n(per 1,000 molecules)"
-            if pooled else "admixture-marker rate (per 1,000 molecules)\n"
-            "(dotted: zero-neighbor rate; dashed: ambient reference)")
-        title = ("Admixture exposure profile (pooled over detected pairs)"
-            if source is None else f"{source} → {target}")
-        ax.set_title(title, fontsize=10)
-        if correction is not None:
-            ax.legend(frameon=False, fontsize=8)
-        return ax
+        return _draw_exposure(ax, self.exposure(source, target, correction, strict),
+                              pooled=source is None, source=source, target=target)
 
     def plot_reference(self, source, target, ax=None):
         import matplotlib.pyplot as plt
@@ -605,9 +698,10 @@ class CellAdmixAudit:
         ax.set_title(f"{source} → {target}: ambient reference", fontsize=10)
         return ax
 
-    def plot_remaining(self, corrections=None, ax=None):
-        import matplotlib.pyplot as plt
-
+    def remaining(self, corrections=None) -> pd.DataFrame:
+        """The table drawn by ``plot_remaining()``: the estimated admixture of
+        the dataset, as % of all molecules before any correction, uncorrected
+        and after each given correction, with 95% intervals."""
         corrections = corrections or {}
         states = {"uncorrected": self._matrix}
         for name, corr in corrections.items():
@@ -636,26 +730,33 @@ class CellAdmixAudit:
             ys.append(100 * tot / denom)
             los.append(100 * max(tot - 1.96 * np.sqrt(var), 0) / denom)
             his.append(100 * (tot + 1.96 * np.sqrt(var)) / denom)
+        return pd.DataFrame({"state": list(states), "estimate": ys, "lo": los, "hi": his})
+
+    def plot_remaining(self, corrections=None, ax=None):
+        import matplotlib.pyplot as plt
+
         if ax is None:
             _, ax = plt.subplots(figsize=(4.4, 3.4))
-        x = np.arange(len(states))
-        ax.bar(x, ys, width=0.6, color="#34495e", alpha=0.9)
-        ax.errorbar(x, ys, yerr=[np.array(ys) - los, np.array(his) - ys],
-            fmt="none", ecolor="black", capsize=3, lw=0.8)
-        ax.set_xticks(x, list(states))
-        ax.set_ylabel("estimated admixture (% of all molecules)")
-        ax.set_title("Remaining admixture by correction\n"
-            "estimate over detected pairs; 95% intervals", fontsize=9.5)
-        return ax
+        return _draw_remaining(ax, self.remaining(corrections))
 
     # ---- verification ----
-    def evaluate(self, correction, warn_uncovered=True):
+    def evaluate(self, correction, warn_uncovered=True, yardstick_min_molecules=200,
+                 extra_pairs=None):
+        """Verify a correction against the audit's measurements: per-pair
+        cleanup sensitivity, the own-marker false-removal rate per cell
+        type, and the excess yardstick (``yardstick_min_molecules`` is the
+        least content a gene needs in a type to enter it). ``extra_pairs``
+        (a table with source and target) adds pairs the audit estimated but
+        did not detect, such as the pairs a group's correction fitted
+        because other samples detected them; they are reported with
+        ``detected`` false and left out of the summary."""
         after, genes, cells = correction.counts()
         after = _align_counts(after, pd.Index(genes),
             pd.Index([str(c) for c in cells]), self._genes, self._cells)
+        extra = set() if extra_pairs is None else set(zip(extra_pairs["source"], extra_pairs["target"]))
         rows = []
         for d in self._pairs.values():
-            if not d["detected"]:
+            if not d["detected"] and (d["source"], d["target"]) not in extra:
                 continue
             cols = d["cols"]
             tot = self._totals[cols]
@@ -682,8 +783,12 @@ class CellAdmixAudit:
             rows.append(dict(source=d["source"], target=d["target"],
                 admixed_molecules=round(d["excess"] / d["coverage"]),
                 excess=round(d["excess"]), sensitivity=sens,
-                sensitivity_strict=sens_strict))
-        pairs = pd.DataFrame(rows)
+                sensitivity_strict=sens_strict, detected=bool(d["detected"])))
+        # An audit with no detected pairs evaluates to an empty table with
+        # the usual columns, so downstream summaries stay well defined.
+        pairs = pd.DataFrame(rows, columns=[
+            "source", "target", "admixed_molecules", "excess",
+            "sensitivity", "sensitivity_strict", "detected"]) if not rows else pd.DataFrame(rows)
         fr_rows = []
         for t, gene_idx in self._native_markers.items():
             tc = self._ctypes.index[self._ctypes == t]
@@ -694,6 +799,8 @@ class CellAdmixAudit:
             fr_rows.append(dict(cell_type=t, own_marker_molecules=before,
                 false_removal=1 - post / max(before, 1)))
         false_removal = pd.DataFrame(fr_rows)
+        yardstick_genes = self._yardstick_genes(after, yardstick_min_molecules)
+        yardstick = _yardstick_by_type(yardstick_genes)
         severe = false_removal[(false_removal["false_removal"] > 0.25)
             & (false_removal["own_marker_molecules"] >= OWN_MARKER_WARN_MIN)]
         for _, row in severe.iterrows():
@@ -705,7 +812,7 @@ class CellAdmixAudit:
             # Warn from the measured removal, not from the rule list:
             # ensemble members can remove molecules for pairs absent from
             # the primary rules, and rules can exist yet remove nothing.
-            for _, r in pairs.iterrows():
+            for _, r in pairs[pairs["detected"]].iterrows():
                 if (np.isfinite(r["sensitivity"]) and r["sensitivity"] < 0.2
                         and r["excess"] >= self.params["min_excess"] * 5):
                     warnings.warn(
@@ -713,7 +820,70 @@ class CellAdmixAudit:
                         f"of the estimated ~{r['admixed_molecules']:,} admixed "
                         f"molecules from {r['source']} into {r['target']}",
                         stacklevel=2)
-        return CellAdmixCleanupReport(self, correction, pairs, false_removal)
+        return CellAdmixCleanupReport(self, correction, pairs, false_removal,
+            yardstick, yardstick_genes)
+
+    def _yardstick_genes(self, after, min_molecules=200):
+        """Per cell type and gene: the share of the gene's content in the
+        type's cells that lies above its level in the type's reference
+        cells for the class that sheds the gene (the audited pair's
+        reference stratum, out of reach of transfer from that class), and
+        the share the correction removed. A gene's shedding class is the
+        other type expressing it most; genes whose shedding class has no
+        audited pair into the type, or with fewer than ``min_molecules``
+        molecules in it, are left out."""
+        columns = ["cell_type", "gene", "shedding_type", "molecules",
+                   "excess_share", "removed_share"]
+        rows = []
+        types = np.array(self._types)
+        for ti, t in enumerate(self._types):
+            pairs_in = {d["source"]: d for d in self._pairs.values()
+                        if d["target"] == t}
+            if not pairs_in:
+                continue
+            cols = next(iter(pairs_in.values()))["cols"]
+            tot = self._totals[cols]
+            total = float(tot.sum())
+            content = np.asarray(self._matrix[:, cols].sum(axis=1)).ravel()
+            kept = np.asarray(after[:, cols].sum(axis=1)).ravel()
+            others = np.array([i for i in range(len(types)) if i != ti])
+            shedding = types[others[np.argmax(self._profiles[:, others], axis=1)]]
+            for source, d in pairs_in.items():
+                mask = np.asarray(d["ref_mask"], dtype=bool)
+                far_total = float(tot[mask].sum())
+                genes = np.flatnonzero((shedding == source)
+                                       & (content >= min_molecules))
+                if far_total <= 0 or len(genes) == 0:
+                    continue
+                far = np.asarray(self._matrix[:, cols[mask]].sum(axis=1)).ravel()
+                for g in genes:
+                    expected_own = far[g] / far_total * total
+                    rows.append(dict(cell_type=t, gene=str(self._genes[g]),
+                        shedding_type=source, molecules=float(content[g]),
+                        excess_share=float(min(max(
+                            1.0 - expected_own / content[g], 0.0), 1.0)),
+                        removed_share=float(1.0 - kept[g] / content[g])))
+        return pd.DataFrame(rows, columns=columns)
+
+
+def _yardstick_by_type(genes):
+    """The excess yardstick per cell type: molecule-weighted excess and
+    removed shares over the type's genes, the mean absolute deviation of
+    removal from excess, and a row over all types."""
+    columns = ["cell_type", "genes", "molecules", "excess_share",
+               "removed_share", "deviation"]
+    if not len(genes):
+        return pd.DataFrame(columns=columns)
+    rows = []
+    groups = list(genes.groupby("cell_type")) + [("all", genes)]
+    for t, d in groups:
+        w = d["molecules"].to_numpy()
+        rows.append(dict(cell_type=t, genes=len(d), molecules=float(w.sum()),
+            excess_share=float(np.average(d["excess_share"], weights=w)),
+            removed_share=float(np.average(d["removed_share"], weights=w)),
+            deviation=float(np.average(
+                np.abs(d["removed_share"] - d["excess_share"]), weights=w))))
+    return pd.DataFrame(rows, columns=columns)
 
 
 def _align_counts(matrix, genes, cells, ref_genes, ref_cells):
@@ -731,14 +901,214 @@ def _align_counts(matrix, genes, cells, ref_genes, ref_cells):
     return out.tocsc()
 
 
-class CellAdmixCleanupReport:
-    """Per-pair cleanup verification produced by ``audit.evaluate()``."""
+def _draw_exposure(ax, df: pd.DataFrame, pooled: bool, source=None, target=None):
+    """The exposure profile drawn by ``plot_exposure()``: the before curve, the
+    after curve when present with the band between the two (the admixture the
+    correction removed), 95% error bars, and for one pair its zero-neighbor and
+    ambient reference lines."""
+    colors = {"before": "#c0392b", "after cleanup": "#2980b9"}
+    x = np.arange(len(BIN_LABELS))
+    states = [s for s in ("before", "after cleanup") if s in set(df["state"])]
+    curves = {s: df[df["state"] == s].set_index("bin").reindex(BIN_LABELS) for s in states}
+    if "after cleanup" in curves:
+        before, after = curves["before"]["rate"].to_numpy(), curves["after cleanup"]["rate"].to_numpy()
+        ax.fill_between(x, np.minimum(before, after) * 1e3, np.maximum(before, after) * 1e3,
+                        color="#c0392b", alpha=0.12, linewidth=0)
+    for name in states:
+        rates = curves[name]
+        ax.errorbar(x, rates["rate"] * 1e3,
+            yerr=[(rates["rate"] - rates["rate_lo"]) * 1e3, (rates["rate_hi"] - rates["rate"]) * 1e3],
+            fmt="o-", ms=4, capsize=2, color=colors[name], label=name)
+    if not pooled:
+        ax.axhline(curves["before"]["rate"].iloc[0] * 1e3, ls=":", c="grey", lw=0.8)
+        ax.axhline(float(df["reference_rate"].iloc[0]) * 1e3, ls="--", c="0.25", lw=0.9)
+    ax.set_xticks(range(len(BIN_LABELS)), BIN_LABELS)
+    ax.set_xlabel("source-type cells among nearest neighbors")
+    ax.set_ylabel("excess admixture-marker rate over pair ambient reference\n(per 1,000 molecules)"
+        if pooled else "admixture-marker rate (per 1,000 molecules)\n"
+        "(dotted: zero-neighbor rate; dashed: ambient reference)")
+    ax.set_title("Admixture exposure profile (pooled over detected pairs)"
+        if pooled else f"{source} \u2192 {target}", fontsize=10)
+    if "after cleanup" in curves:
+        ax.legend(frameon=False, fontsize=8, title="shaded: admixture removed", title_fontsize=8)
+    return ax
 
-    def __init__(self, audit, correction, pairs, false_removal):
+
+def _draw_remaining(ax, df: pd.DataFrame):
+    """Bars of the estimated admixture per state (uncorrected and after each
+    correction); with a ``sample`` column the states are grouped by sample."""
+    states = list(dict.fromkeys(df["state"]))
+    if "sample" in df.columns:
+        samples = list(dict.fromkeys(df["sample"]))
+        palette = ["#95a5a6", "#34495e", "#2980b9", "#8e44ad", "#e67e22"]
+        width = 0.7 / len(states)
+        x = np.arange(len(samples))
+        for k, state in enumerate(states):
+            rows = df[df["state"] == state].set_index("sample").reindex(samples)
+            pos = x - 0.35 + width * (k + 0.5)
+            ax.bar(pos, rows["estimate"], width=width * 0.92, color=palette[k % len(palette)],
+                   alpha=0.9, label=state)
+            ax.errorbar(pos, rows["estimate"],
+                yerr=[rows["estimate"] - rows["lo"], rows["hi"] - rows["estimate"]],
+                fmt="none", ecolor="black", capsize=2, lw=0.8)
+        ax.set_xticks(x, samples, rotation=40, ha="right")
+        ax.legend(frameon=False, fontsize=8)
+    else:
+        x = np.arange(len(states))
+        ax.bar(x, df["estimate"], width=0.6, color="#34495e", alpha=0.9)
+        ax.errorbar(x, df["estimate"], yerr=[df["estimate"] - df["lo"], df["hi"] - df["estimate"]],
+            fmt="none", ecolor="black", capsize=3, lw=0.8)
+        ax.set_xticks(x, states)
+    ax.set_ylabel("estimated admixture (% of all molecules)")
+    ax.set_title("Remaining admixture by correction\n"
+        "estimate over detected pairs; 95% intervals", fontsize=9.5)
+    return ax
+
+
+def _audit_pairs(audit, detected_only: bool = True) -> pd.DataFrame:
+    """An audit's pairs table, empty with the map's columns when the audit found no pair."""
+    pairs = audit.pairs()
+    if pairs.empty:
+        return pd.DataFrame(columns=["source", "target", "rate", "admixed_molecules", "detected"])
+    return pairs[pairs["detected"]] if detected_only else pairs
+
+
+def _pair_grid(pairs: pd.DataFrame, value: str):
+    """Sources-by-targets grid of a pairs table's rate (in percent) or molecule
+    estimate, the grid of the pairs whose estimate is not reliable, and the grid
+    of the pairs the sample did not detect itself."""
+    sources = sorted(pairs["source"].unique())
+    targets = sorted(pairs["target"].unique())
+    amount = (100 * pairs["rate"] if value == "rate" else pairs["admixed_molecules"]).to_numpy(dtype=float)
+    flag = lambda col: pairs[col].fillna(True).to_numpy(dtype=bool) if col in pairs.columns else np.ones(len(pairs), dtype=bool)
+    grid = np.full((len(sources), len(targets)), np.nan)
+    unreliable = np.zeros(grid.shape, dtype=bool)
+    undetected = np.zeros(grid.shape, dtype=bool)
+    for source, target, v, ok, det in zip(pairs["source"], pairs["target"], amount, flag("reliable"), flag("detected")):
+        i, j = sources.index(source), targets.index(target)
+        grid[i, j], unreliable[i, j], undetected[i, j] = max(v, 0.0), not ok, not det
+    return grid, unreliable, undetected, sources, targets
+
+
+_UNRELIABLE_NOTE = (f"outlined: fewer than {MIN_SPECIFIC_MARKERS} of the pair's markers are "
+                    f"{SPECIFIC_RATIO:g} times higher in the source than in the target; the estimate is unreliable")
+_UNDETECTED_NOTE = ("in parentheses: not detected in this sample, fitted because other samples of its "
+                    "group detect the pair, or their pooled evidence does")
+
+
+def _report_pairs(report) -> pd.DataFrame:
+    """The audit's pairs a cleanup report evaluated: the detected pairs and any
+    extra pairs the evaluation was given (with ``detected`` false)."""
+    after = report.pairs()
+    if "detected" not in after.columns:
+        return _audit_pairs(report.audit)
+    pairs = _audit_pairs(report.audit, detected_only=False)
+    keys = set(zip(after["source"], after["target"]))
+    return pairs[[k in keys for k in zip(pairs["source"], pairs["target"])]]
+
+
+def _outline_cells(ax, grid, unreliable, image):
+    """Draw the cells of unreliable pairs as an outline in the color of their
+    value, in place of a filled cell."""
+    from matplotlib.patches import Rectangle
+
+    for i, j in zip(*np.nonzero(unreliable & ~np.isnan(grid))):
+        ax.add_patch(Rectangle((j - 0.42, i - 0.42), 0.84, 0.84, fill=False, linewidth=2.2,
+                               edgecolor=image.cmap(image.norm(grid[i, j]))))
+
+
+def _remaining_pairs(report) -> pd.DataFrame:
+    """The audit's detected pairs with rate and molecules scaled by the share of
+    the exposure-linked excess the correction left; a pair whose sensitivity could
+    not be measured is left unchanged."""
+    before = _report_pairs(report).copy()
+    after = report.pairs()
+    sensitivity = after.set_index(["source", "target"])["sensitivity"] if len(after) else pd.Series(dtype=float)
+    keys = pd.MultiIndex.from_arrays([before["source"], before["target"]])
+    left = 1 - sensitivity.reindex(keys).clip(lower=0).fillna(0).to_numpy()
+    before["rate"] = before["rate"].to_numpy() * left
+    before["admixed_molecules"] = before["admixed_molecules"].to_numpy() * left
+    return before
+
+
+def _draw_pair_map(ax, grid, unreliable, undetected, sources, targets, value, vmax, title):
+    if grid.size == 0:
+        ax.text(0.5, 0.5, "No detected admixture pairs", ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
+        ax.set_title(title, fontsize=10)
+        return None
+    im = ax.imshow(np.where(unreliable, np.nan, grid), cmap="Oranges", aspect="auto", vmin=0, vmax=vmax)
+    _outline_cells(ax, grid, unreliable, im)
+    for i in range(grid.shape[0]):
+        for j in range(grid.shape[1]):
+            v = grid[i, j]
+            if np.isnan(v):
+                continue
+            text = f"{v:.1f}" if value == "rate" else (f"{v / 1000:.0f}k" if v >= 1000 else f"{v:.0f}")
+            if undetected[i, j]:
+                text = f"({text})"
+            ax.text(j, i, text, ha="center", va="center", fontsize=7)
+    ax.set_xticks(range(len(targets)), targets, rotation=40, ha="right")
+    ax.set_yticks(range(len(sources)), sources)
+    ax.set_xlabel("target cell type")
+    ax.set_ylabel("source cell type")
+    ax.set_title(title, fontsize=10)
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+        spine.set_color("grey")
+    return im
+
+
+def _plot_pair_maps(panels, value, axes=None):
+    """Admixture maps in the style of ``CellAdmixAudit.plot_map``: ``panels`` is
+    a list of rows, each a list of ``(title, pairs table)``; every panel shares
+    one color scale. Returns the axes array (rows x columns)."""
+    import matplotlib.pyplot as plt
+
+    grids = [[(title, *_pair_grid(pairs, value)) for title, pairs in row] for row in panels]
+    filled = [grid for row in grids for _, grid, _, _, _, _ in row if grid.size]
+    if not filled:
+        raise ValueError("No detected admixture pairs")
+    vmax = max(np.nanmax(grid) for grid in filled)
+    n_rows, n_cols = len(grids), max(len(row) for row in grids)
+    if axes is None:
+        fig, axes = plt.subplots(n_rows, n_cols, figsize=(6.5 * n_cols, 5.2 * n_rows),
+                                 squeeze=False, layout="constrained")
+    else:
+        axes = np.asarray(axes).reshape(n_rows, n_cols)
+        fig = axes[0, 0].figure
+    image = None
+    for row_axes, row in zip(axes, grids):
+        for ax, (title, grid, unreliable, undetected, sources, targets) in zip(row_axes, row):
+            image = _draw_pair_map(ax, grid, unreliable, undetected, sources, targets, value, vmax, title) or image
+    fig.colorbar(image, ax=axes.ravel().tolist(), fraction=0.02, pad=0.02,
+                 label="% of target-type molecules" if value == "rate" else "admixed molecules")
+    notes = [note for note, k in ((_UNRELIABLE_NOTE, 2), (_UNDETECTED_NOTE, 3))
+             if any(panel[k].any() for row in grids for panel in row)]
+    if notes:
+        fig.text(0.01, 0.0, "\n".join(notes), ha="left", va="bottom", fontsize=8, color="#555555")
+    return axes
+
+
+class CellAdmixCleanupReport:
+    """Per-pair cleanup verification produced by ``audit.evaluate()``.
+
+    ``plot_map()`` draws the audit's admixture map before the correction next
+    to the admixture that remains after it, on one color scale; a pair's
+    remaining admixture is its estimate times the share of its exposure-linked
+    excess the correction left.
+    """
+
+    def __init__(self, audit, correction, pairs, false_removal,
+                 yardstick=None, yardstick_genes=None):
         self.audit = audit
         self.correction = correction
         self._pairs = pairs
         self._false_removal = false_removal
+        self._yardstick_genes = (yardstick_genes if yardstick_genes is not None
+                                 else pd.DataFrame())
+        self._yardstick = (yardstick if yardstick is not None
+                           else _yardstick_by_type(self._yardstick_genes))
 
     def pairs(self):
         return self._pairs
@@ -746,17 +1116,44 @@ class CellAdmixCleanupReport:
     def false_removal(self):
         return self._false_removal
 
+    def yardstick(self):
+        """The excess yardstick per cell type and over all: for the genes
+        shed into the type by its audited sources, the molecule-weighted
+        share of their content above the level in the type's reference
+        cells (what a correction should at least remove), the share the
+        correction removed, and the mean absolute deviation between the
+        two."""
+        return self._yardstick
+
+    def yardstick_genes(self):
+        """The excess yardstick gene by gene (cell type, gene, shedding
+        type, molecules, excess share, removed share)."""
+        return self._yardstick_genes
+
     def summary(self):
         p, fr = self._pairs, self._false_removal
+        if "detected" in p.columns:
+            p = p[p["detected"].astype(bool)]
         total = p["admixed_molecules"].sum()
         removed = (p["admixed_molecules"] * p["sensitivity"].clip(lower=0)).sum()
+        y = self._yardstick
+        y_all = y[y["cell_type"] == "all"] if len(y) else y
         return dict(detected_pairs=len(p),
             estimated_admixed_molecules=int(total),
             leakage_removed_overall=removed / max(total, 1),
             median_pair_sensitivity=float(p["sensitivity"].median()),
             own_marker_false_removal=float(
                 (fr["false_removal"] * fr["own_marker_molecules"]).sum() /
-                max(fr["own_marker_molecules"].sum(), 1)))
+                max(fr["own_marker_molecules"].sum(), 1)),
+            yardstick_excess_share=float(y_all["excess_share"].iloc[0]) if len(y_all) else float("nan"),
+            yardstick_removed_share=float(y_all["removed_share"].iloc[0]) if len(y_all) else float("nan"),
+            yardstick_deviation=float(y_all["deviation"].iloc[0]) if len(y_all) else float("nan"))
+
+    def plot_map(self, value="rate", axes=None):
+        """Admixture maps before and after the correction, side by side, on
+        one color scale; returns the two axes."""
+        return _plot_pair_maps([[("before correction", _report_pairs(self)),
+                                 ("after correction", _remaining_pairs(self))]], value, axes)
 
     def plot_cleanup(self, ax=None):
         import matplotlib.pyplot as plt

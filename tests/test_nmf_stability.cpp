@@ -3,6 +3,7 @@
 #include <numeric>
 #include <vector>
 
+#include "celladmix/ncv.hpp"
 #include "celladmix/nmf_kl.hpp"
 #include "celladmix/nmf_stability.hpp"
 #include "celladmix/pipeline.hpp"
@@ -67,6 +68,51 @@ TEST_CASE("Hungarian match maximizes total similarity") {
     }
     REQUIRE_NEAR(total, brute_force_best_assignment(*m), 1e-9);
   }
+}
+
+TEST_CASE("Factor matching recovers a permutation and pads rectangular inputs") {
+  const DenseMatrix reference = from_rows({
+      {5.0, 4.0, 0.1, 0.0, 0.0, 0.2},
+      {0.1, 0.0, 6.0, 5.0, 0.0, 0.1},
+      {0.0, 0.2, 0.0, 0.1, 7.0, 6.0}});
+  const DenseMatrix permuted = from_rows({
+      {0.0, 0.3, 0.1, 0.0, 6.5, 6.5},
+      {5.5, 3.5, 0.0, 0.1, 0.0, 0.2},
+      {0.2, 0.0, 5.5, 5.5, 0.1, 0.0}});
+  const auto match = match_factor_profiles(permuted, reference);
+  REQUIRE_EQ(match.match.size(), 3U);
+  REQUIRE_EQ(match.match[0], 2);
+  REQUIRE_EQ(match.match[1], 0);
+  REQUIRE_EQ(match.match[2], 1);
+  for (const double value : match.correlation) {
+    REQUIRE(value > 0.9);
+  }
+
+  // Fewer reference factors than profiles: one profile stays unmatched.
+  const DenseMatrix two = from_rows({
+      {5.0, 4.0, 0.1, 0.0, 0.0, 0.2},
+      {0.1, 0.0, 6.0, 5.0, 0.0, 0.1}});
+  const auto partial = match_factor_profiles(permuted, two);
+  REQUIRE_EQ(partial.match[0], -1);
+  REQUIRE_EQ(partial.correlation[0], 0.0);
+  REQUIRE_EQ(partial.match[1], 0);
+  REQUIRE_EQ(partial.match[2], 1);
+}
+
+TEST_CASE("Profile alignment places genes by name, drops unknown ones, and zero-fills") {
+  const std::vector<double> profiles = {1.0, 2.0, 3.0,   // factor 0 over a, b, c
+                                        4.0, 5.0, 6.0};  // factor 1
+  int matched = 0;
+  const auto aligned = align_profiles_to_genes(
+      profiles, 2, {"a", "b", "c"}, {"c", "x", "a"}, &matched);
+  REQUIRE_EQ(matched, 2);
+  REQUIRE_EQ(aligned.size(), 6U);
+  REQUIRE_EQ(aligned[0], 3.0);
+  REQUIRE_EQ(aligned[1], 0.0);
+  REQUIRE_EQ(aligned[2], 1.0);
+  REQUIRE_EQ(aligned[3], 6.0);
+  REQUIRE_EQ(aligned[4], 0.0);
+  REQUIRE_EQ(aligned[5], 4.0);
 }
 
 TEST_CASE("Ownership profiles normalize genes across factors") {
@@ -270,4 +316,144 @@ TEST_CASE("Pipeline resolves the automatic ncv_k sentinel into options") {
   options.ncv_k = 6;
   const auto explicit_fit = run_basic_pipeline(sim.transcripts, options);
   REQUIRE_EQ(explicit_fit.resolved_options.ncv_k, 6);
+}
+
+TEST_CASE("Profile clustering groups recurring programs across factorizations") {
+  // Three factorizations of the same three programs in different orders, with
+  // small perturbations, plus one program that appears in a single
+  // factorization only (gene 6 belongs to it alone).
+  const DenseMatrix pooled = from_rows({
+      {5.0, 4.0, 0.1, 0.0, 0.0, 0.2, 0.0},
+      {0.1, 0.0, 6.0, 5.0, 0.0, 0.1, 0.0},
+      {0.0, 0.2, 0.0, 0.1, 7.0, 6.0, 0.0},
+      {0.0, 0.3, 0.1, 0.0, 6.5, 6.5, 0.0},
+      {5.5, 3.5, 0.0, 0.1, 0.0, 0.2, 0.0},
+      {0.2, 0.0, 5.5, 5.5, 0.1, 0.0, 0.0},
+      {0.0, 0.1, 6.2, 4.8, 0.2, 0.0, 0.0},
+      {0.1, 0.0, 0.0, 0.2, 7.2, 5.8, 0.0},
+      {4.8, 4.2, 0.2, 0.0, 0.1, 0.0, 0.0},
+      {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0}});
+  const std::vector<int> group = {0, 0, 0, 1, 1, 1, 2, 2, 2, 2};
+  const auto result = cluster_factor_profiles(pooled, group, 0.3);
+  REQUIRE_EQ(result.n_clusters, 4);
+  REQUIRE_EQ(result.cluster.size(), 10U);
+  // Program 1 in rows 0, 4, 8; program 2 in rows 1, 5, 6; program 3 in rows 2, 3, 7.
+  REQUIRE_EQ(result.cluster[0], result.cluster[4]);
+  REQUIRE_EQ(result.cluster[0], result.cluster[8]);
+  REQUIRE_EQ(result.cluster[1], result.cluster[5]);
+  REQUIRE_EQ(result.cluster[1], result.cluster[6]);
+  REQUIRE_EQ(result.cluster[2], result.cluster[3]);
+  REQUIRE_EQ(result.cluster[2], result.cluster[7]);
+  REQUIRE(result.cluster[0] != result.cluster[1]);
+  REQUIRE(result.cluster[0] != result.cluster[2]);
+  REQUIRE(result.cluster[1] != result.cluster[2]);
+  // Clusters are numbered by first appearance.
+  REQUIRE_EQ(result.cluster[0], 0);
+  REQUIRE_EQ(result.cluster[1], 1);
+  REQUIRE_EQ(result.cluster[2], 2);
+  REQUIRE_EQ(result.cluster[9], 3);
+  for (int i = 0; i < 9; ++i) {
+    REQUIRE(result.within_correlation[static_cast<std::size_t>(i)] > 0.8);
+  }
+  REQUIRE(std::isnan(result.within_correlation[9]));
+
+  // Ownership is normalized within each factorization, so rescaling one
+  // factorization leaves the clustering unchanged.
+  DenseMatrix scaled = pooled;
+  for (int j = 0; j < scaled.cols(); ++j) {
+    for (int i = 3; i < 6; ++i) {
+      scaled(i, j) *= 10.0;
+    }
+  }
+  const auto rescaled = cluster_factor_profiles(scaled, group, 0.3);
+  REQUIRE(rescaled.cluster == result.cluster);
+
+  // A permissive threshold still never merges two factors of the same
+  // factorization, so the floor is the largest factorization (4 factors);
+  // a strict threshold merges nothing.
+  const auto permissive = cluster_factor_profiles(pooled, group, -1.5);
+  REQUIRE_EQ(permissive.n_clusters, 4);
+  for (std::size_t i = 0; i < group.size(); ++i) {
+    for (std::size_t j = i + 1; j < group.size(); ++j) {
+      if (group[i] == group[j]) {
+        REQUIRE(permissive.cluster[i] != permissive.cluster[j]);
+      }
+    }
+  }
+  REQUIRE_EQ(cluster_factor_profiles(pooled, group, 1.5).n_clusters, 10);
+
+  // Two programs correlated above the cut but found side by side in the
+  // same factorizations stay separate: a factorization finds a program once.
+  const DenseMatrix split = from_rows({
+      {5.0, 4.0, 3.0, 0.0, 0.0, 0.0},
+      {4.0, 5.0, 0.0, 3.0, 0.0, 0.0},
+      {0.0, 0.0, 0.0, 0.0, 6.0, 6.0},
+      {5.2, 3.8, 3.1, 0.0, 0.0, 0.0},
+      {3.9, 5.1, 0.0, 2.9, 0.0, 0.0},
+      {0.0, 0.1, 0.0, 0.0, 6.2, 5.8}});
+  const std::vector<int> split_group = {0, 0, 0, 1, 1, 1};
+  const auto kept_apart = cluster_factor_profiles(split, split_group, -1.5);
+  REQUIRE_EQ(kept_apart.n_clusters, 3);
+  REQUIRE_EQ(kept_apart.cluster[0], kept_apart.cluster[3]);
+  REQUIRE_EQ(kept_apart.cluster[1], kept_apart.cluster[4]);
+  REQUIRE_EQ(kept_apart.cluster[2], kept_apart.cluster[5]);
+}
+
+TEST_CASE("KL row projection is invariant to the profile scale") {
+  // Rows drawn from two programs; projecting onto the programs and onto the
+  // same programs scaled by 4 must give the same divergence, because the
+  // usages absorb the scale.
+  std::vector<std::vector<double>> rows;
+  for (int i = 0; i < 40; ++i) {
+    const double a = static_cast<double>(i % 5), b = static_cast<double>((i * 3) % 7);
+    rows.push_back({5 * a + 0.1 * b, 4 * a, 0.2 * a + 6 * b, 5 * b, 0.1 * (a + b), 7 * b});
+  }
+  const DenseMatrix dense = from_rows(rows);
+  std::vector<int> indptr{0};
+  std::vector<int> indices;
+  std::vector<double> values;
+  for (int i = 0; i < dense.rows(); ++i) {
+    for (int j = 0; j < dense.cols(); ++j) {
+      if (dense(i, j) > 0.0) {
+        indices.push_back(j);
+        values.push_back(dense(i, j));
+      }
+    }
+    indptr.push_back(static_cast<int>(values.size()));
+  }
+  const SparseRowMatrix x(dense.rows(), dense.cols(), indptr, indices, values);
+  const DenseMatrix h = from_rows({
+      {5.0, 4.0, 0.2, 0.0, 0.1, 0.0},
+      {0.1, 0.0, 6.0, 5.0, 0.1, 7.0}});
+  DenseMatrix scaled = h;
+  for (int f = 0; f < scaled.rows(); ++f) {
+    for (int g = 0; g < scaled.cols(); ++g) {
+      scaled(f, g) *= 4.0;
+    }
+  }
+  // The projection returns usage fractions, which must not depend on the
+  // scale of the profiles.
+  const DenseMatrix w = project_rows_to_factors_kl(x, h, 1);
+  const DenseMatrix w_scaled = project_rows_to_factors_kl(x, scaled, 1);
+  for (int i = 0; i < w.rows(); ++i) {
+    for (int a = 0; a < w.cols(); ++a) {
+      REQUIRE(std::abs(w(i, a) - w_scaled(i, a)) <= 1e-9);
+    }
+  }
+  // Rescaled to the observed row totals, the usages give the same divergence
+  // under both profile sets (the convention of training_loss_under_profiles).
+  auto rescale = [&](DenseMatrix usages, const DenseMatrix& profiles) {
+    const auto sums = profiles.row_sums();
+    for (int i = 0; i < usages.rows(); ++i) {
+      double observed = 0.0;
+      for (int j = 0; j < dense.cols(); ++j) observed += dense(i, j);
+      double fitted = 0.0;
+      for (int a = 0; a < usages.cols(); ++a) fitted += usages(i, a) * sums[static_cast<std::size_t>(a)];
+      for (int a = 0; a < usages.cols(); ++a) usages(i, a) *= observed / fitted;
+    }
+    return usages;
+  };
+  const double loss = sparse_kl_divergence(x, rescale(w, h), h, 1);
+  const double loss_scaled = sparse_kl_divergence(x, rescale(w_scaled, scaled), scaled, 1);
+  REQUIRE(std::abs(loss - loss_scaled) <= 1e-6 * std::max(1.0, std::abs(loss)));
 }

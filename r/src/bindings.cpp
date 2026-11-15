@@ -29,8 +29,10 @@
 
 #include <zlib.h>
 
+#include "celladmix/association.hpp"
 #include "celladmix/clustering.hpp"
 #include "celladmix/coherence.hpp"
+#include "celladmix/count_removal.hpp"
 #include "celladmix/generative.hpp"
 #include "celladmix/domains.hpp"
 #include "celladmix/input_store.hpp"
@@ -38,7 +40,9 @@
 #include "celladmix/ncv.hpp"
 #include "celladmix/nmf_euclidean.hpp"
 #include "celladmix/nmf_kl.hpp"
+#include "celladmix/nmf_stability.hpp"
 #include "celladmix/pipeline.hpp"
+#include "celladmix/pipeline_common.hpp"
 #include "celladmix/pipeline_store.hpp"
 #include "celladmix/report_embedding.hpp"
 #include "celladmix/run_store.hpp"
@@ -1863,6 +1867,8 @@ List run_manifest_to_r(const celladmix::RunManifest& manifest) {
       _["run_type"] = manifest.run_type,
       _["package_version"] = manifest.package_version,
       _["annotation_hash"] = manifest.annotation_hash,
+      _["fixed_profiles"] = manifest.fixed_profiles,
+      _["fixed_profile_members"] = manifest.fixed_profile_members,
       _["source"] = source,
       _["paths"] = paths,
       _["pipeline_options"] = pipeline_options,
@@ -3422,6 +3428,74 @@ extern "C" SEXP _cellAdmixCore_celladmix_identify_domains_store(
   return R_NilValue;
 }
 
+// A named character vector (feature = class) as a map; NULL gives none.
+std::map<std::string, std::string> feature_classes_from_sexp(SEXP x) {
+  std::map<std::string, std::string> out;
+  if (Rf_isNull(x)) return out;
+  const CharacterVector values(x);
+  if (values.size() == 0) return out;
+  const CharacterVector names = values.attr("names");
+  for (R_xlen_t i = 0; i < values.size(); ++i) {
+    out[as<std::string>(names[i])] = as<std::string>(values[i]);
+  }
+  return out;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_xenium_panel_controls(SEXP path_sexp) {
+  try {
+    const auto panel = celladmix::read_xenium_panel_controls(as<std::string>(path_sexp));
+    CharacterVector out(panel.size());
+    CharacterVector names(panel.size());
+    R_xlen_t i = 0;
+    for (const auto& [name, cls] : panel) {
+      names[i] = name;
+      out[i++] = cls;
+    }
+    out.attr("names") = names;
+    return out;
+  } catch (const std::exception& e) {
+    ::Rf_error("celladmix_xenium_panel_controls: %s", e.what());
+  } catch (...) {
+    ::Rf_error("celladmix_xenium_panel_controls: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_load_xenium_cell_controls(
+    SEXP path_sexp,
+    SEXP crops_sexp,
+    SEXP cell_filter_sexp,
+    SEXP min_qv_sexp,
+    SEXP feature_classes_sexp) {
+  try {
+    celladmix::XeniumLoadOptions load_options;
+    load_options.crops = crop_boxes_from_df(crops_sexp);
+    load_options.cell_filter = optional_string_vector_sexp(cell_filter_sexp);
+    const double min_qv = as<double>(min_qv_sexp);
+    if (!NumericVector::is_na(min_qv)) load_options.min_qv = min_qv;
+    load_options.feature_classes = feature_classes_from_sexp(feature_classes_sexp);
+    const auto controls = celladmix::load_xenium_cell_controls(as<std::string>(path_sexp), load_options);
+    List counts(controls.classes.size());
+    for (std::size_t k = 0; k < controls.classes.size(); ++k) {
+      counts[k] = IntegerVector(controls.counts[k].begin(), controls.counts[k].end());
+    }
+    counts.attr("names") = CharacterVector(controls.classes.begin(), controls.classes.end());
+    return List::create(
+        Named("cell_id") = CharacterVector(controls.cell_ids.begin(), controls.cell_ids.end()),
+        Named("counts") = counts,
+        Named("cell_area") = NumericVector(controls.cell_area.begin(), controls.cell_area.end()),
+        Named("nucleus_area") = NumericVector(controls.nucleus_area.begin(), controls.nucleus_area.end()),
+        Named("feature") = CharacterVector(controls.features.begin(), controls.features.end()),
+        Named("feature_class") = CharacterVector(controls.feature_classes.begin(), controls.feature_classes.end()),
+        Named("feature_molecules") = NumericVector(controls.feature_molecules.begin(), controls.feature_molecules.end()));
+  } catch (const std::exception& e) {
+    ::Rf_error("celladmix_load_xenium_cell_controls: %s", e.what());
+  } catch (...) {
+    ::Rf_error("celladmix_load_xenium_cell_controls: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_build_xenium_store(
     SEXP path_sexp,
     SEXP crops_sexp,
@@ -3430,6 +3504,7 @@ extern "C" SEXP _cellAdmixCore_celladmix_build_xenium_store(
     SEXP min_qv_sexp,
     SEXP keep_unassigned_sexp,
     SEXP keep_non_gene_sexp,
+    SEXP feature_classes_sexp,
     SEXP read_cells_sexp,
     SEXP prefer_parquet_sexp,
     SEXP store_dir_sexp,
@@ -3469,6 +3544,7 @@ extern "C" SEXP _cellAdmixCore_celladmix_build_xenium_store(
     if (!NumericVector::is_na(min_qv)) load_options.min_qv = min_qv;
     load_options.keep_unassigned = as<bool>(keep_unassigned_sexp);
     load_options.keep_non_gene = as<bool>(keep_non_gene_sexp);
+    load_options.feature_classes = feature_classes_from_sexp(feature_classes_sexp);
     load_options.read_cells = as<bool>(read_cells_sexp);
     load_options.prefer_parquet = as<bool>(prefer_parquet_sexp);
     load_options.progress = log_info;
@@ -3867,6 +3943,145 @@ extern "C" SEXP _cellAdmixCore_celladmix_cluster_run_counts(
   return R_NilValue;
 }
 
+// Row-major copy of an R numeric matrix (factors x genes).
+std::vector<double> row_major_profiles(const Rcpp::NumericMatrix& matrix) {
+  std::vector<double> out(static_cast<std::size_t>(matrix.nrow()) * static_cast<std::size_t>(matrix.ncol()));
+  for (int f = 0; f < matrix.nrow(); ++f) {
+    for (int c = 0; c < matrix.ncol(); ++c) {
+      out[static_cast<std::size_t>(f) * static_cast<std::size_t>(matrix.ncol()) + static_cast<std::size_t>(c)] =
+          matrix(f, c);
+    }
+  }
+  return out;
+}
+
+celladmix::DenseMatrix dense_matrix_from_r(const Rcpp::NumericMatrix& matrix) {
+  celladmix::DenseMatrix out(matrix.nrow(), matrix.ncol(), 0.0);
+  for (int i = 0; i < matrix.nrow(); ++i) {
+    for (int j = 0; j < matrix.ncol(); ++j) {
+      out(i, j) = matrix(i, j);
+    }
+  }
+  return out;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_ensemble_h(SEXP path_sexp) {
+  try {
+    const std::string run_path = as<std::string>(path_sexp);
+    const auto pool = celladmix::load_ensemble_h(run_path);
+    const auto manifest = celladmix::read_run_manifest(run_path);
+    List out(static_cast<R_xlen_t>(pool.size()));
+    for (std::size_t m = 0; m < pool.size(); ++m) {
+      NumericMatrix matrix = matrix_to_r(pool[m]);
+      if (static_cast<std::size_t>(matrix.ncol()) == manifest.genes.size()) {
+        Rcpp::colnames(matrix) = wrap(manifest.genes);
+      }
+      out[static_cast<R_xlen_t>(m)] = matrix;
+    }
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_ensemble_h: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_match_factors(
+    SEXP profiles_sexp,
+    SEXP reference_sexp) {
+  try {
+    const auto match = celladmix::match_factor_profiles(
+        dense_matrix_from_r(Rcpp::NumericMatrix(profiles_sexp)),
+        dense_matrix_from_r(Rcpp::NumericMatrix(reference_sexp)));
+    Rcpp::IntegerVector matched(static_cast<R_xlen_t>(match.match.size()));
+    for (std::size_t i = 0; i < match.match.size(); ++i) {
+      matched[static_cast<R_xlen_t>(i)] = match.match[i] < 0 ? NA_INTEGER : match.match[i] + 1;
+    }
+    return List::create(
+        _["match"] = matched,
+        _["correlation"] = wrap(match.correlation));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_match_factors: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_profile_correlation(
+    SEXP profiles_sexp,
+    SEXP reference_sexp) {
+  try {
+    const auto corr = celladmix::row_correlation_matrix(
+        celladmix::ownership_profiles(dense_matrix_from_r(Rcpp::NumericMatrix(profiles_sexp))),
+        celladmix::ownership_profiles(dense_matrix_from_r(Rcpp::NumericMatrix(reference_sexp))));
+    Rcpp::NumericMatrix out(corr.rows(), corr.cols());
+    for (int i = 0; i < corr.rows(); ++i) {
+      for (int j = 0; j < corr.cols(); ++j) {
+        out(i, j) = corr(i, j);
+      }
+    }
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_profile_correlation: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_cluster_factors(
+    SEXP profiles_sexp,
+    SEXP group_sexp,
+    SEXP min_correlation_sexp) {
+  try {
+    const Rcpp::IntegerVector group_in(group_sexp);
+    const std::vector<int> group(group_in.begin(), group_in.end());
+    const auto result = celladmix::cluster_factor_profiles(
+        dense_matrix_from_r(Rcpp::NumericMatrix(profiles_sexp)), group,
+        as<double>(min_correlation_sexp));
+    Rcpp::IntegerVector cluster(static_cast<R_xlen_t>(result.cluster.size()));
+    for (std::size_t i = 0; i < result.cluster.size(); ++i) {
+      cluster[static_cast<R_xlen_t>(i)] = result.cluster[i] + 1;
+    }
+    return List::create(
+        _["cluster"] = cluster,
+        _["within_correlation"] = wrap(result.within_correlation),
+        _["n_clusters"] = result.n_clusters);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cluster_factors: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_training_loss(
+    SEXP run_path_sexp,
+    SEXP profiles_sexp,
+    SEXP genes_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    const std::string run_path = as<std::string>(run_path_sexp);
+    const auto manifest = celladmix::read_run_manifest(run_path);
+    const Rcpp::NumericMatrix h_in(profiles_sexp);
+    const auto genes = optional_string_vector_sexp(genes_sexp);
+    if (static_cast<int>(genes.size()) != h_in.ncol()) {
+      throw std::runtime_error("profiles must carry one gene name per column");
+    }
+    const auto aligned = celladmix::align_profiles_to_genes(
+        row_major_profiles(h_in), h_in.nrow(), genes, manifest.genes);
+    return wrap(celladmix::training_loss_under_profiles(
+        run_path, aligned, h_in.nrow(), as<int>(num_threads_sexp)));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_training_loss: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_fit_store_run(
     SEXP store_dir_sexp,
     SEXP analysis_crop_sexp,
@@ -3893,7 +4108,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_store_run(
     SEXP report_ncv_umap_sexp,
     SEXP verbose_sexp,
     SEXP nmf_fixed_h_sexp,
-    SEXP nmf_fixed_h_genes_sexp) {
+    SEXP nmf_fixed_h_genes_sexp,
+    SEXP nmf_fixed_h_members_sexp) {
   try {
     const auto fit_start = std::chrono::steady_clock::now();
     auto stage_start = fit_start;
@@ -3961,28 +4177,27 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_store_run(
       if (static_cast<int>(h_genes.size()) != h_in.ncol()) {
         throw std::runtime_error("nmf_fixed_h_genes must name every column of nmf_fixed_h");
       }
-      std::unordered_map<std::string, int> gene_index;
-      for (std::size_t g = 0; g < counts.genes.size(); ++g) {
-        gene_index[counts.genes[g]] = static_cast<int>(g);
-      }
       const int rank_in = h_in.nrow();
-      pipeline_options.nmf_fixed_h.assign(
-          static_cast<std::size_t>(rank_in) * counts.genes.size(), 0.0);
       int matched = 0;
-      for (int c = 0; c < h_in.ncol(); ++c) {
-        const auto hit = gene_index.find(h_genes[static_cast<std::size_t>(c)]);
-        if (hit == gene_index.end()) {
-          continue;
-        }
-        ++matched;
-        for (int f = 0; f < rank_in; ++f) {
-          pipeline_options.nmf_fixed_h[
-              static_cast<std::size_t>(f) * counts.genes.size() +
-              static_cast<std::size_t>(hit->second)] = h_in(f, c);
-        }
-      }
+      pipeline_options.nmf_fixed_h = celladmix::align_profiles_to_genes(
+          row_major_profiles(h_in), rank_in, h_genes, counts.genes, &matched);
       if (matched < 2) {
         throw std::runtime_error("nmf_fixed_h genes do not match the input store gene vocabulary");
+      }
+      if (nmf_fixed_h_members_sexp != R_NilValue) {
+        // Member matrices share the fixed profiles' gene columns and factor
+        // count; they follow the fixed profiles into the run's member pool.
+        const Rcpp::List members(nmf_fixed_h_members_sexp);
+        for (R_xlen_t m = 0; m < members.size(); ++m) {
+          const Rcpp::NumericMatrix member(members[m]);
+          if (member.nrow() != rank_in || member.ncol() != h_in.ncol()) {
+            throw std::runtime_error("nmf_fixed_h_members matrices must be shaped like nmf_fixed_h");
+          }
+          const auto aligned = celladmix::align_profiles_to_genes(
+              row_major_profiles(member), rank_in, h_genes, counts.genes);
+          pipeline_options.nmf_fixed_h_members.insert(
+              pipeline_options.nmf_fixed_h_members.end(), aligned.begin(), aligned.end());
+        }
       }
     }
     stage_start = std::chrono::steady_clock::now();
@@ -4930,6 +5145,64 @@ extern "C" SEXP _cellAdmixCore_celladmix_read_stain_image_crop(
   return R_NilValue;
 }
 
+
+// The association test's regression (association.hpp): terms and fixed are
+// lists of list(rank, cell_factors, gene_loadings), both flattened row-major.
+static celladmix::LowRankTerm association_term(SEXP term_sexp) {
+  List term(term_sexp);
+  celladmix::LowRankTerm out;
+  out.rank = as<int>(term[0]);
+  out.cell_factors = as<std::vector<double>>(term[1]);
+  out.gene_loadings = as<std::vector<double>>(term[2]);
+  return out;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_fit_association_terms(
+    SEXP counts_indptr_sexp,
+    SEXP counts_indices_sexp,
+    SEXP counts_values_sexp,
+    SEXP n_genes_sexp,
+    SEXP terms_sexp,
+    SEXP fixed_sexp,
+    SEXP covariates_sexp,
+    SEXP n_covariates_sexp,
+    SEXP covariate_group_sexp,
+    SEXP gene_group_sexp,
+    SEXP n_iter_sexp,
+    SEXP tol_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    List terms_list(terms_sexp);
+    std::vector<celladmix::LowRankTerm> terms;
+    for (R_xlen_t i = 0; i < terms_list.size(); ++i) terms.push_back(association_term(terms_list[i]));
+    const auto fit = celladmix::fit_association_terms(
+        as<std::vector<int>>(counts_indptr_sexp), as<std::vector<int>>(counts_indices_sexp),
+        as<std::vector<double>>(counts_values_sexp), as<int>(n_genes_sexp), terms, association_term(fixed_sexp),
+        as<std::vector<double>>(covariates_sexp), as<int>(n_covariates_sexp),
+        as<std::vector<int>>(covariate_group_sexp), as<std::vector<int>>(gene_group_sexp),
+        as<int>(n_iter_sexp), as<double>(tol_sexp), as<int>(num_threads_sexp));
+    return List::create(
+        _["n_terms"] = fit.n_terms,
+        _["n_covariates"] = fit.n_covariates,
+        _["n_genes"] = fit.n_genes,
+        _["coef"] = wrap(fit.coef),
+        _["se"] = wrap(fit.se),
+        _["term_totals"] = wrap(fit.term_totals),
+        _["covariate_totals"] = wrap(fit.covariate_totals),
+        _["observed"] = wrap(fit.observed),
+        _["joint_stat"] = wrap(fit.joint_stat),
+        _["joint_df"] = wrap(fit.joint_df),
+        _["joint_response"] = wrap(fit.joint_response),
+        _["iterations"] = fit.iterations,
+        _["final_change"] = fit.final_change);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_fit_association_terms: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_cell_neighbor_type_counts(
     SEXP x_sexp,
     SEXP y_sexp,
@@ -4947,6 +5220,28 @@ extern "C" SEXP _cellAdmixCore_celladmix_cell_neighbor_type_counts(
     forward_exception_to_r(ex);
   } catch (...) {
     ::Rf_error("celladmix_cell_neighbor_type_counts: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_cell_type_counts_within(
+    SEXP x_sexp,
+    SEXP y_sexp,
+    SEXP type_codes_sexp,
+    SEXP n_types_sexp,
+    SEXP r_in_sexp,
+    SEXP r_out_sexp) {
+  try {
+    const std::vector<double> x = as<std::vector<double>>(x_sexp);
+    const std::vector<double> y = as<std::vector<double>>(y_sexp);
+    const std::vector<int> type_codes = as<std::vector<int>>(type_codes_sexp);
+    const auto counts = celladmix::cell_type_counts_within(
+        x, y, type_codes, as<int>(n_types_sexp), as<double>(r_in_sexp), as<double>(r_out_sexp));
+    return matrix_to_r(counts);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_type_counts_within: unknown C++ exception");
   }
   return R_NilValue;
 }
@@ -4984,6 +5279,12 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
       if (d.containsElementNamed("exposure")) {
         ps.exposure = as<std::vector<double>>(d["exposure"]);
       }
+      if (d.containsElementNamed("induced_grant")) {
+        ps.induced_grant = as<std::vector<int>>(d["induced_grant"]);
+      }
+      if (d.containsElementNamed("profile")) {
+        ps.profile = as<std::vector<double>>(d["profile"]);
+      }
       pairs.push_back(std::move(ps));
     }
     celladmix::GenerativeOptions opt;
@@ -4999,6 +5300,9 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
     };
     set_double("alpha_prior_strength", opt.alpha_prior_strength);
     set_double("alpha_cap", opt.alpha_cap);
+    set_double("alpha_strength_start", opt.alpha_strength_start);
+    set_double("alpha_strength_min", opt.alpha_strength_min);
+    set_double("alpha_strength_max", opt.alpha_strength_max);
     set_double("lambda_max", opt.lambda_max);
     set_double("ambient_prior_strength", opt.ambient_prior_strength);
     set_double("ambient_cap", opt.ambient_cap);
@@ -5006,6 +5310,7 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
     set_double("induced_z", opt.induced_z);
     set_double("induced_min_excess", opt.induced_min_excess);
     set_double("profile_cv", opt.profile_cv);
+    set_double("close_types_tv", opt.close_types_tv);
     set_double("rho_shape", opt.rho_shape);
     set_double("rho_cap", opt.rho_cap);
     set_double("near_um", opt.near_um);
@@ -5014,19 +5319,90 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
     set_double("far_um", opt.far_um);
     set_double("far_min_molecules", opt.far_min_molecules);
     set_int("em_iterations", opt.em_iterations);
-    set_int("topup_em_iterations", opt.topup_em_iterations);
-    set_int("topup_passes", opt.topup_passes);
     set_int("outer_rounds", opt.outer_rounds);
     set_int("neighbor_k", opt.neighbor_k);
     set_bool("use_ambient", opt.use_ambient);
     set_bool("use_induced", opt.use_induced);
+    set_bool("update_programs", opt.update_programs);
     set_int("num_threads", opt.num_threads);
     set_int("n_programs", opt.n_programs);
     if (options.containsElementNamed("init_mode")) {
       opt.init_mode = as<std::string>(options["init_mode"]);
     }
+    if (options.containsElementNamed("profile_compartment")) {
+      opt.profile_compartment = as<std::string>(options["profile_compartment"]);
+    }
+    if (options.containsElementNamed("owned_gene_profile")) {
+      opt.owned_gene_profile = as<std::string>(options["owned_gene_profile"]);
+    }
+    if (options.containsElementNamed("induced_share")) {
+      opt.induced_share = as<std::string>(options["induced_share"]);
+    }
+    if (options.containsElementNamed("profile_update")) {
+      opt.profile_update = as<std::string>(options["profile_update"]);
+    }
+    if (options.containsElementNamed("dose_mode")) {
+      opt.dose_mode = as<std::string>(options["dose_mode"]);
+    }
+    if (options.containsElementNamed("dose_ladder")) {
+      opt.dose_ladder = as<std::vector<int>>(options["dose_ladder"]);
+    }
+    set_double("dose_reference_min_molecules", opt.dose_reference_min_molecules);
+    set_double("dose_min_z", opt.dose_min_z);
+    if (options.containsElementNamed("permute_covariates_seed")) {
+      opt.permute_covariates_seed =
+          static_cast<unsigned int>(as<int>(options["permute_covariates_seed"]));
+    }
     if (options.containsElementNamed("seed")) {
       opt.seed = static_cast<unsigned int>(as<int>(options["seed"]));
+    }
+    if (options.containsElementNamed("type_names")) {
+      opt.type_names = as<std::vector<std::string>>(options["type_names"]);
+    }
+    if (options.containsElementNamed("source_codes")) {
+      opt.source_codes = as<std::vector<int>>(options["source_codes"]);
+      opt.n_source_types = as<int>(options["n_source_types"]);
+      if (options.containsElementNamed("source_names")) {
+        opt.source_names = as<std::vector<std::string>>(options["source_names"]);
+      }
+    }
+    if (options.containsElementNamed("owner_codes")) {
+      opt.owner_codes = as<std::vector<int>>(options["owner_codes"]);
+      opt.n_owner_types = as<int>(options["n_owner_types"]);
+    }
+    if (options.containsElementNamed("gene_owner")) {
+      opt.gene_owner = as<std::vector<int>>(options["gene_owner"]);
+    }
+    if (options.containsElementNamed("gene_owner2")) {
+      opt.gene_owner2 = as<std::vector<int>>(options["gene_owner2"]);
+    }
+    set_double("owner_margin", opt.owner_margin);
+    set_double("progress_interval_sec", opt.progress_interval_sec);
+    bool verbose = false;
+    set_bool("verbose", verbose);
+    if (verbose) {
+      // The fit reports from the calling (R main) thread only; std::endl
+      // flushes the console, so a redirected log stays current.
+      const auto fit_start = std::chrono::steady_clock::now();
+      opt.progress = [fit_start](const std::string& message, double stage_sec) {
+        const auto now = std::chrono::system_clock::now();
+        const auto tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm{};
+#ifdef _WIN32
+        localtime_s(&tm, &tt);
+#else
+        localtime_r(&tt, &tm);
+#endif
+        std::ostringstream line;
+        line << "[INFO " << std::put_time(&tm, "%H:%M:%S") << " +"
+             << std::fixed << std::setprecision(3)
+             << std::chrono::duration<double>(std::chrono::steady_clock::now() - fit_start).count()
+             << "s] " << message;
+        if (stage_sec >= 0.0) {
+          line << " (" << std::fixed << std::setprecision(3) << stage_sec << "s)";
+        }
+        Rcpp::Rcout << line.str() << std::endl;
+      };
     }
 
     const auto res = celladmix::fit_generative(
@@ -5076,15 +5452,36 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
     std::vector<double> sum_post;
     std::vector<double> sum_ind;
     std::vector<double> sum_dose;
+    std::vector<double> sum_unexposed;
+    std::vector<double> sum_cross;
+    std::vector<double> sum_strength;
+    std::vector<double> sum_nuclear;
     for (const auto& row : res.pairs) {
+      sum_strength.push_back(row.prior_strength);
+      sum_nuclear.push_back(row.nuclear_share);
       sum_pair.push_back(row.pair);
       sum_prior.push_back(row.prior_molecules);
       sum_post.push_back(row.posterior_molecules);
       sum_ind.push_back(row.induced_molecules);
       sum_dose.push_back(row.mean_dose_exposed);
+      sum_unexposed.push_back(row.prior_unexposed_molecules);
+      sum_cross.push_back(row.cross_attributed_molecules);
     }
-    return List::create(
+    std::vector<int> close_a, close_b;
+    std::vector<double> close_tv;
+    for (const auto& ct : res.close_types) {
+      close_a.push_back(ct.type_a);
+      close_b.push_back(ct.type_b);
+      close_tv.push_back(ct.tv_distance);
+    }
+    List out = List::create(
         Named("removed") = wrap(res.removed),
+        Named("close_types") = List::create(
+            Named("type_a") = wrap(close_a),
+            Named("type_b") = wrap(close_b),
+            Named("tv_distance") = wrap(close_tv)),
+        Named("gene_owner") = wrap(res.gene_owner),
+        Named("gene_owner2") = wrap(res.gene_owner2),
         Named("removed_without_retention") = wrap(res.removed_without_retention),
         Named("n_programs_used") = wrap(res.n_programs_used),
         Named("pair_cells") = pair_cells,
@@ -5106,7 +5503,23 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
             Named("prior_molecules") = wrap(sum_prior),
             Named("posterior_molecules") = wrap(sum_post),
             Named("induced_molecules") = wrap(sum_ind),
-            Named("mean_dose_exposed") = wrap(sum_dose)));
+            Named("mean_dose_exposed") = wrap(sum_dose),
+            Named("prior_unexposed_molecules") = wrap(sum_unexposed),
+            Named("cross_attributed_molecules") = wrap(sum_cross),
+            Named("prior_strength") = wrap(sum_strength),
+            Named("nuclear_share") = wrap(sum_nuclear)));
+    // the fitted components (see GenerativeResult)
+    const auto nested = [](const std::vector<std::vector<double>>& v) {
+      List l(v.size());
+      for (std::size_t i = 0; i < v.size(); ++i) l[i] = wrap(v[i]);
+      return l;
+    };
+    out["type_programs"] = nested(res.type_programs);
+    out["cell_weights"] = nested(res.cell_weights);
+    out["pair_profile"] = nested(res.pair_profile);
+    out["pair_induced_profile"] = nested(res.pair_induced_profile);
+    out["type_ambient_profile"] = nested(res.type_ambient_profile);
+    return out;
   } catch (std::exception& ex) {
     forward_exception_to_r(ex);
   } catch (...) {
@@ -5185,7 +5598,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     SEXP out_dir_sexp,
     SEXP cell_types_sexp,
     SEXP rule_member_sexp,
-    SEXP min_votes_sexp) {
+    SEXP min_votes_sexp,
+    SEXP limit_sexp) {
   try {
     auto run_data = celladmix::load_run_data(as<std::string>(path_sexp));
     const DataFrame rules = as<DataFrame>(rules_sexp);
@@ -5333,6 +5747,30 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
       keep_mask[i] = votes[i] < min_votes;
     }
 
+    // Optional limit per cell and gene (a count-level removal amount, a
+    // list with cell_ids, genes, amounts, scale, seed): molecules removed
+    // beyond it are restored, fewest votes first.
+    List limit_info;
+    const bool limited = !Rf_isNull(limit_sexp);
+    if (limited) {
+      const List lim(limit_sexp);
+      const celladmix::CountRemoval amounts{
+          as<std::vector<std::string>>(lim["cell_ids"]),
+          as<std::vector<std::string>>(lim["genes"]),
+          as<std::vector<double>>(lim["amounts"])};
+      const double scale = as<double>(lim["scale"]);
+      const unsigned int seed = static_cast<unsigned int>(as<double>(lim["seed"]));
+      auto limit = celladmix::limit_removal(run_data.transcripts, votes, keep_mask,
+                                            amounts, scale, seed);
+      keep_mask = std::move(limit.keep_mask);
+      limit_info = List::create(
+          Named("amount_molecules") = limit.amount_molecules,
+          Named("cap_molecules") = static_cast<double>(limit.limit_molecules),
+          Named("restored") = static_cast<double>(limit.restored),
+          Named("seed") = static_cast<double>(seed),
+          Named("scale") = scale);
+    }
+
     const auto manifest = celladmix::write_corrected_run(
         as<std::string>(out_dir_sexp),
         as<std::string>(path_sexp),
@@ -5357,11 +5795,48 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     out["vote_histogram"] = vote_histogram;
     out["correction_summary"] =
         parquet_table_to_df(celladmix::correction_summary_parquet_path(manifest.paths.root_dir));
+    if (limited) out["cap"] = limit_info;
     return out;
   } catch (std::exception& ex) {
     forward_exception_to_r(ex);
   } catch (...) {
     ::Rf_error("celladmix_correct_run: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_realize_run(
+    SEXP path_sexp,
+    SEXP out_dir_sexp,
+    SEXP cell_ids_sexp,
+    SEXP genes_sexp,
+    SEXP amounts_sexp,
+    SEXP seed_sexp) {
+  try {
+    auto run_data = celladmix::load_run_data(as<std::string>(path_sexp));
+    const celladmix::CountRemoval removal{
+        as<std::vector<std::string>>(cell_ids_sexp),
+        as<std::vector<std::string>>(genes_sexp),
+        as<std::vector<double>>(amounts_sexp)};
+    const unsigned int seed = static_cast<unsigned int>(as<double>(seed_sexp));
+    auto drawn = celladmix::draw_removal(run_data.transcripts, removal, seed);
+    const auto manifest = celladmix::write_corrected_run(
+        as<std::string>(out_dir_sexp), as<std::string>(path_sexp), run_data, drawn.keep_mask);
+    auto out = run_manifest_to_r(manifest);
+    out["h"] = load_factor_matrix_from_run(manifest);
+    out["genes"] = manifest.genes;
+    out["n_removed"] = static_cast<double>(drawn.removed);
+    out["realization"] = List::create(
+        Named("amount_molecules") = drawn.amount_molecules,
+        Named("removed") = static_cast<double>(drawn.removed),
+        Named("seed") = static_cast<double>(seed));
+    out["correction_summary"] =
+        parquet_table_to_df(celladmix::correction_summary_parquet_path(manifest.paths.root_dir));
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_realize_run: unknown C++ exception");
   }
   return R_NilValue;
 }

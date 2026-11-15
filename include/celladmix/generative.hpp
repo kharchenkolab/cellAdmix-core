@@ -3,7 +3,7 @@
 // For each annotated target cell type, the observed molecule counts of each
 // cell are modeled as a mixture of the cell's own expression programs,
 // contamination from each detected source type (proportional to the source's
-// interface-local expression profile, with a per-cell fraction anchored to
+// interface-local expression profile, with a per-cell fraction tied to
 // the measured exposure dose), an ambient background on the strict genes,
 // a sparse induced-expression term on genes whose exposure-linked excess is
 // disproportionate to the transfer expectation, and a small uniform floor.
@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -23,7 +24,18 @@ namespace celladmix {
 struct GenerativeOptions {
   // Contamination fraction: prior strength (pseudo-molecules), cap on the
   // per-cell update relative to the dose prior, and cap on the prior itself.
-  double alpha_prior_strength = 300.0;
+  // A cell with t molecules weights its own counts by t / (t + strength)
+  // against the pair's dose prior. With alpha_prior_strength = 0 (the
+  // default) the strength is estimated per pair: a first pass at alpha_strength_start
+  // gives each cell's fraction as its counts attribute it, the between-cell
+  // variance of that fraction around the prior (net of binomial counting
+  // variance) gives the beta prior's pseudo-count, mean(l (1 - l)) /
+  // variance - 1, bounded to [alpha_strength_min, alpha_strength_max], and
+  // the fit continues with it. A positive value fixes the strength.
+  double alpha_prior_strength = 0.0;
+  double alpha_strength_start = 10.0;
+  double alpha_strength_min = 5.0;
+  double alpha_strength_max = 1000.0;
   double alpha_cap = 5.0;
   double lambda_max = 0.6;
   // Ambient tier (strict genes): prior strength and per-cell scale cap.
@@ -43,6 +55,82 @@ struct GenerativeOptions {
   // count below which the radius widens (100 um, then all source cells).
   double near_um = 30.0;
   double near_min_molecules = 30000.0;
+  // Which molecules of the bordering source cells form a pair's source
+  // profile when the molecule table flags nuclear overlap: "fitted" mixes
+  // the profile of the molecules inside nuclei with that of the molecules
+  // outside them, with one nuclear share per source type estimated before
+  // the fit from the excess of the source's genes in exposed target cells
+  // (the mix that best predicts the excess of the type's pairs; pairs with
+  // fewer than 50 exposed or 50 unexposed target cells do not contribute,
+  // and a type without a contributing pair keeps the outside profile);
+  // "outside" counts the molecules outside the nuclear mask only, "whole"
+  // all molecules. Without the flag every setting counts all molecules.
+  std::string profile_compartment = "fitted";
+  // How a pair's source profile treats the genes the target's group owns
+  // (the genes at their highest level in that group): "zero" sets them to
+  // zero, so that no molecule of such a gene is attributed to the source;
+  // "measured" keeps the bordering source cells' level; "unexposed" sets
+  // them to the level in the source's cells that have no cell of the
+  // target's group among their nearest neighbors, scaled to the bordering
+  // profile on the other genes (the source's own level of those genes, free
+  // of material received from the target).
+  std::string owned_gene_profile = "zero";
+  // Source groups: per cell the code of the group its type belongs to, with
+  // the number of groups and their names. Empty: every type is its own
+  // group. With groups, a pair's source_type is a group code and its
+  // target_type a type code; the group acts as the source (exposure,
+  // bordering cells, profile, owned genes, dose-response), the type as the
+  // target with its own programs, and the genes a group owns are left to
+  // the own expression of every type in it. Every typed cell needs a group,
+  // and all cells of a type the same one.
+  std::vector<int> source_codes;
+  int n_source_types = 0;
+  std::vector<std::string> source_names;
+  // The level at which genes are owned: per cell the code of its ownership
+  // group, with the number of groups. Empty: the source groups (the types
+  // without source groups). A gene is owned by the ownership group with
+  // its highest level; a source or target owns a gene when its cells lie
+  // in that group (the two groupings must nest, in either direction).
+  std::vector<int> owner_codes;
+  int n_owner_types = 0;
+  // Gene ownership given from outside: per gene the code of the ownership
+  // group that owns it, or -1 for the fit to decide as usual (the group
+  // with the gene's highest level). Empty: every gene decided by the fit.
+  // Several samples fitted with one ownership, pooled over their profiles,
+  // treat each gene alike everywhere; result.gene_owner reports the
+  // ownership a fit used.
+  std::vector<int> gene_owner;
+  // A second owner per gene (-1 none), given with gene_owner: a gene owned
+  // by two groups is untouchable in both. Empty: none given.
+  std::vector<int> gene_owner2;
+  // The fit's own rule may own a gene by two groups: when the group with
+  // the second-highest level reaches the highest divided by this margin,
+  // the gene is contested and both own it. 1 (the default) keeps one
+  // owner per gene; 1.5 says a gene within a factor of 1.5 of its top
+  // level in another group belongs to that group too.
+  double owner_margin = 1.0;
+  // Two source types whose pooled expression profiles lie closer than this
+  // total-variation distance are reported as close (result.close_types):
+  // two labels of one cell type, to be grouped, or one type made largely
+  // of the other's material; the fit treats each one's material in the
+  // other as contamination. 0 disables.
+  double close_types_tv = 0.15;
+  // How the induced-expression screen's selections are shared among the
+  // targets of one source group (the finer labels under one audit type):
+  // "group" grants a gene selected in one target of the group to the
+  // group's other targets for the same source, retaining in each the part
+  // of its excess the transfer profile does not explain (selections made
+  // so far, so from the previous round and the targets fitted earlier in
+  // the round); "cluster" keeps each target's own selections only.
+  std::string induced_share = "group";
+  // How the source profiles are corrected between outer rounds: "own_share"
+  // multiplies the measured profile by the source type's per-gene share of
+  // molecules attributed to its own programs in the previous round;
+  // "kept_counts" rebuilds the profile from the bordering cells' counted
+  // molecules, each cell-gene count weighted by the share the previous
+  // round kept in that cell (own, induced and floor), so that the profile
+  // is the fitted own expression of the bordering cells.
+  std::string profile_update = "own_share";
   // Own-program learning down-weights each cell by
   // 1 / (1 + dose_weight * prior contamination fraction).
   double dose_weight = 20.0;
@@ -53,8 +141,6 @@ struct GenerativeOptions {
   double far_min_molecules = 20000.0;
   // Expectation-maximization schedule.
   int em_iterations = 40;
-  int topup_em_iterations = 15;
-  int topup_passes = 3;
   int outer_rounds = 2;
   // Exposure: number of nearest cells defining each pair's dose covariate.
   int neighbor_k = 15;
@@ -82,7 +168,48 @@ struct GenerativeOptions {
   // fit_generative override the mode.
   std::string init_mode = "factors";
   int n_programs = 4;
+  // Whether the iterations re-estimate the programs' gene profiles; false
+  // keeps them at their initialization (for programs supplied from a
+  // reference, or to test the fit with known profiles).
+  bool update_programs = true;
   unsigned int seed = 1;
+  // Dose prior estimation. "marginal" fits each pair's guide-gene content
+  // on that source's exposure alone; "joint" fits all pairs of a target
+  // type additively on every source's exposure (backfitting of monotone
+  // components), so content that a co-located source explains is not
+  // credited to the pair. dose_ladder lists neighbor counts (ascending, all
+  // above neighbor_k) by which unexposed cells are stratified according to
+  // how many nearest neighbors must be inspected before a source cell
+  // appears; empty keeps the single unexposed stratum. With a ladder the
+  // prior's reference level (where the prior is zero) is the deepest
+  // stratum that accumulates dose_reference_min_molecules, as for the
+  // audit's ambient reference, and never above the pooled rate of all
+  // unexposed strata (the audit's cap);
+  // when the unexposed strata together fall short of that minimum, all of
+  // them pooled serve as the reference, as without a ladder.
+  std::string dose_mode = "joint";
+  std::vector<int> dose_ladder{30, 60, 120, 240};
+  double dose_reference_min_molecules = 20000.0;
+  // A dose-response enters the prior only when the guide-gene content of
+  // the exposed cells exceeds the unexposed cells' by this many standard
+  // errors (cell-to-cell variation, so heterogeneity beyond Poisson
+  // counting widens the error); a monotone fit of a covariate carrying no
+  // signal otherwise drifts upward. 0 disables.
+  double dose_min_z = 3.0;
+  // Control: permute each target cell's spatial covariates (all sources'
+  // exposures and ladder strata together) across the type's cells with this
+  // seed; 0 leaves them in place.
+  unsigned int permute_covariates_seed = 0;
+  // Progress reporting: when set, called with a message and the seconds
+  // elapsed since the previous message at each stage boundary (spatial
+  // covariates, molecule-table preparation, program initialization,
+  // interface profiles, and each target type's dose prior, induced-gene
+  // screen and expectation-maximization passes),
+  // and from within long loops at most every progress_interval_sec seconds.
+  // Messages name types by type_names when it holds one name per type code.
+  std::function<void(const std::string&, double)> progress;
+  double progress_interval_sec = 5.0;
+  std::vector<std::string> type_names;
 };
 
 // One source -> target pair, from the admixture audit. Gene sets are indices
@@ -98,6 +225,20 @@ struct GenerativePairSpec {
   // Optional per-target-cell exposure override, aligned with the cells of
   // the target type in column order. Empty -> computed from positions.
   std::vector<double> exposure;
+  // Genes granted to the pair's induced term from outside (the screen's
+  // selections in another sample of the same tissue): a granted gene the
+  // pair's own screen does not select keeps the part of its excess the
+  // transfer profile does not explain, as a gene selected in another
+  // target of the source group does under induced_share "group". Empty:
+  // the pair's own screen alone.
+  std::vector<int> induced_grant;
+  // The pair's source profile given from outside (one share per gene,
+  // summing to one): used in every round in place of the profile measured
+  // on the bordering source cells and its between-round correction, zeroed
+  // on the genes the target's group owns like a measured one. Empty: the
+  // measured profile. Several samples fitted with one profile per pair,
+  // pooled over their fits, remove material of one composition everywhere.
+  std::vector<double> profile;
 };
 
 struct GenerativeInducedGene {
@@ -114,6 +255,26 @@ struct GenerativePairSummary {
   double posterior_molecules = 0.0;
   double induced_molecules = 0.0;
   double mean_dose_exposed = 0.0;
+  // Prior contamination molecules in cells with no source among their
+  // neighbor_k nearest (nonzero only with a dose ladder).
+  double prior_unexposed_molecules = 0.0;
+  // Guide-gene molecules of the pair explained by other sources' exposures
+  // under the joint dose fit (zero under the marginal fit).
+  double cross_attributed_molecules = 0.0;
+  // The prior strength the per-cell fraction was fitted with (the
+  // configured value, or the per-pair estimate).
+  double prior_strength = 0.0;
+  // Share of the source profile taken from the molecules inside nuclei: the
+  // source type's estimate under profile_compartment "fitted" with a flagged
+  // run, 0 otherwise.
+  double nuclear_share = 0.0;
+};
+
+// Two source types whose pooled profiles lie within close_types_tv.
+struct GenerativeCloseTypes {
+  int type_a = -1;
+  int type_b = -1;
+  double tv_distance = 0.0;
 };
 
 struct GenerativeResult {
@@ -137,13 +298,41 @@ struct GenerativeResult {
   std::vector<std::vector<double>> pair_induced;
   // Per cell: fitted ambient scale (zero for cells of types without one).
   std::vector<double> ambient_scale;
+  // The fitted components, for instruments that read the model's
+  // expectation per cell and gene: per type its expression programs
+  // (programs x genes, row-major; empty for a type without pairs), per
+  // cell its program weights as fractions of the cell's molecules (empty
+  // for cells of a type without pairs), per pair the decontaminated
+  // transfer profile and the induced profile (each summing to one over
+  // genes; the induced profile is zero without induced genes), and per
+  // type the ambient profile (summing to one; zero without an ambient
+  // tier). The expectation of a cell at a gene is the cell's total times
+  // the sum of its weights by the programs, its pair fractions
+  // (pair_alpha) by the transfer profiles, its ambient scale by the
+  // ambient profile, its pair induced shares (pair_induced) by the
+  // induced profiles, and the uniform floor.
+  std::vector<std::vector<double>> type_programs;
+  std::vector<std::vector<double>> cell_weights;
+  std::vector<std::vector<double>> pair_profile;
+  std::vector<std::vector<double>> pair_induced_profile;
+  std::vector<std::vector<double>> type_ambient_profile;
   std::vector<GenerativeInducedGene> induced;
   std::vector<GenerativePairSummary> pairs;
+  // Pairs of source types (codes of the source level) closer than
+  // close_types_tv, nearest first.
+  std::vector<GenerativeCloseTypes> close_types;
   // Factor-to-type alignment used for the program initializations
   // (factor index -> type code, -1 unaligned).
   std::vector<int> factor_alignment;
-  // True when the run carries no nucleus-overlap flag and whole-cell
-  // profiles were used in place of cytoplasmic ones.
+  // Per gene the code of the ownership group that owns it (the level of
+  // owner_codes, else the source groups), as the fit used it: given by
+  // options.gene_owner or decided by the gene's highest level; and the
+  // second owner of a contested gene (-1 none).
+  std::vector<int> gene_owner;
+  std::vector<int> gene_owner2;
+  // True when the source profiles count every molecule of the bordering
+  // cells: the run carries no nucleus-overlap flag, or profile_compartment
+  // is "whole".
   bool whole_cell_profiles = false;
 };
 
@@ -181,5 +370,32 @@ GenerativeResult fit_generative(
 // weights w. Exposed for tests.
 std::vector<double> pava_increasing(
     const std::vector<double>& y, const std::vector<double>& w);
+
+// Additive model of a rate on several ordered covariates, each entering
+// through a monotone non-decreasing component that is zero at its
+// reference level (values below the reference are clipped to zero), fitted
+// by backfitting with weighted pool-adjacent-violators steps. y and w are
+// per-row rates and weights; strata[c][i] is row i's level index on
+// covariate c (0 .. n_levels[c]-1); reference[c] is covariate c's reference
+// level. Exposed for tests.
+struct AdditiveIsotonicFit {
+  double intercept = 0.0;
+  std::vector<std::vector<double>> components;  // per covariate, per level
+  int cycles = 0;
+};
+// cap_upto[c] (optional; -1 to skip) names the last level of a span of
+// low levels whose weighted mean fit also bounds the reference level from
+// above: the component is zero at the smaller of the fit at the reference
+// level and that mean, so a reference level whose rate exceeds its span's pooled
+// rate cannot lower the component (the audit's rule for its reference).
+AdditiveIsotonicFit additive_isotonic_fit(
+    const std::vector<double>& y,
+    const std::vector<double>& w,
+    const std::vector<std::vector<int>>& strata,
+    const std::vector<int>& n_levels,
+    const std::vector<int>& reference,
+    int max_cycles = 100,
+    double tol = 1e-10,
+    const std::vector<int>& cap_upto = {});
 
 }  // namespace celladmix

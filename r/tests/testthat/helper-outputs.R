@@ -1,0 +1,26 @@
+# Checks of the output layout shared by every correction's SingleCellExperiment.
+.check_output_layout <- function(sce, method) {
+  corrected <- SummarizedExperiment::assay(sce, "corrected")
+  counts <- SummarizedExperiment::assay(sce, "counts")
+  expect_equal(SummarizedExperiment::assayNames(sce)[1], "corrected")
+  expect_equal(dim(corrected), dim(counts))
+  expect_gte(min(corrected), 0)
+  expect_lte(max(corrected - counts), 1e-9)
+  cd <- SummarizedExperiment::colData(sce)
+  expect_equal(cd$n_removed, as.numeric(Matrix::colSums(counts - corrected)), tolerance = 1e-6)
+  expect_equal(cd$n_molecules, as.numeric(Matrix::colSums(counts)), tolerance = 1e-9)
+  expect_true(all(cd$removed_fraction >= 0 & cd$removed_fraction <= 1))
+  rd <- SummarizedExperiment::rowData(sce)
+  expect_true(all(rd$removed_fraction >= 0 & rd$removed_fraction <= 1))
+  xy <- SingleCellExperiment::reducedDim(sce, "spatial")
+  expect_equal(dim(xy), c(ncol(sce), 2L))
+  expect_true(all(is.finite(xy)))
+  meta <- S4Vectors::metadata(sce)$celladmix
+  expect_equal(meta$method, method)
+  path <- tempfile(fileext = ".rds")
+  saveRDS(sce, path)
+  back <- readRDS(path)
+  expect_equal(colnames(back), colnames(sce))
+  expect_equal(sum(abs(SummarizedExperiment::assay(back, "corrected") - corrected)), 0)
+  invisible(back)
+}

@@ -34,6 +34,45 @@ DenseMatrix row_correlation_matrix(const DenseMatrix& lhs, const DenseMatrix& rh
 // Returns match such that row i is paired with column match[i].
 std::vector<int> hungarian_match(const DenseMatrix& similarity);
 
+struct FactorMatchResult {
+  // For each row of `profiles`: the matched row of `reference` (-1 when the
+  // reference has fewer rows) and the ownership correlation of the pair.
+  std::vector<int> match;
+  std::vector<double> correlation;
+};
+
+// One-to-one matching of the factors of `profiles` to those of `reference`
+// by gene-ownership correlation, the restart-stability metric. Rectangular
+// inputs are handled by padding the assignment with zero-similarity slots.
+FactorMatchResult match_factor_profiles(
+    const DenseMatrix& profiles,
+    const DenseMatrix& reference);
+
+struct FactorClusterResult {
+  // Cluster index per input row (0-based), numbered in order of first
+  // appearance along the rows.
+  std::vector<int> cluster;
+  // Mean ownership correlation of each row with the other rows of its
+  // cluster; NaN for a row alone in its cluster.
+  std::vector<double> within_correlation;
+  int n_clusters = 0;
+};
+
+// Average-linkage agglomerative clustering of pooled factor profiles (one row
+// per factor of one factorization) on gene-ownership correlation distance
+// (1 - correlation). `group` names, per row, the factorization the row comes
+// from; ownership shares are normalized within each group, so a gene's
+// loading is divided among the factors of one factorization. Clusters merge
+// while their average pairwise distance stays at or below
+// 1 - min_correlation, and never merge two clusters that both hold a factor
+// of the same factorization: one factorization finds a program once, so a
+// cluster is the one-to-one correspondence of a program across
+// factorizations. Deterministic: ties resolve by row order.
+FactorClusterResult cluster_factor_profiles(
+    const DenseMatrix& profiles,
+    const std::vector<int>& group,
+    double min_correlation);
+
 struct FactorStabilityResult {
   // Mean matched ownership correlation per selected-run factor, averaged over
   // the comparison runs. Filled with 1.0 when there are no comparison runs.

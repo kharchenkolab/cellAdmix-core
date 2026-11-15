@@ -92,6 +92,29 @@ DenseMatrix cell_neighbor_type_counts(
     int n_types,
     int k);
 
+// Rank of the nearest cell of each type among a cell's max_k nearest
+// neighbor cells (1 = the closest neighbor), excluding the cell itself;
+// max_k + 1 when no cell of the type is among them. Returns a dense cells x
+// n_types matrix.
+DenseMatrix cell_nearest_type_rank(
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    int max_k);
+
+// Count cell types among the cells whose centroids lie farther than r_in
+// and at most r_out from each cell (2D, the cell itself excluded).
+// Unlabeled cells contribute no counts. Returns a dense cells x n_types
+// matrix.
+DenseMatrix cell_type_counts_within(
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    double r_in,
+    double r_out);
+
 // Distance from every cell to the nearest cell of each type, excluding the
 // cell itself. Returns a dense cells x n_types matrix; infinity for types
 // with no cells.

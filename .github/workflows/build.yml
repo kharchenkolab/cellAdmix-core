@@ -2,7 +2,10 @@ name: build
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 env:
   VCPKG_GIT_REF: 2026.03.18

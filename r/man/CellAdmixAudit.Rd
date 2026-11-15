@@ -8,5 +8,17 @@ Created by \code{\link[=celladmix_audit_admixture]{celladmix_audit_admixture()}}
 Holds per-cell-type-pair admixture-rate and admixed-molecule estimates
 (extrapolated from a conservative, directly measured marker-pool
 excess), plotting methods, and the \code{evaluate()} method that verifies a
-correction against the same measurements.
+correction against the same measurements. \code{exposure()} and \code{remaining()}
+return the tables behind \code{plot_exposure()} and \code{plot_remaining()}; given a
+correction, the exposure plot shades the band between the curves before
+and after it, the admixture the correction removed at each exposure level.
+\code{pairs()} lists every estimated pair, detected or not;
+\code{skipped_pairs()} the pairs not estimated, with the reason (too few
+target cells, too few target cells without a source neighbor, fewer than
+three markers); \code{detection_evidence()} the counts each pair's
+detection rests on, which several samples add up to a pooled test.
+\code{evaluate(correction, extra_pairs = ...)} also evaluates the given
+pairs the audit estimated but did not detect, reported with
+\code{detected = FALSE}, left out of the summary and shown in parentheses on
+the admixture map.
 }

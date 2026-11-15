@@ -66,6 +66,7 @@
     min_qv = NA_real_,
     keep_unassigned = FALSE,
     keep_non_gene = FALSE,
+    feature_classes = NULL,
     read_cells = TRUE,
     prefer_parquet = TRUE,
     store_dir,
@@ -84,6 +85,7 @@
     as.numeric(min_qv),
     isTRUE(keep_unassigned),
     isTRUE(keep_non_gene),
+    .celladmix_feature_classes_arg(feature_classes),
     isTRUE(read_cells),
     isTRUE(prefer_parquet),
     as.character(store_dir[[1]]),
@@ -94,6 +96,32 @@
     isTRUE(verbose),
     PACKAGE = "cellAdmixCore"
   )
+}
+
+.celladmix_load_xenium_cell_controls <- function(path, crops = NULL, cell_filter = NULL, min_qv = NA_real_,
+                                                feature_classes = NULL) {
+  .Call(
+    "_cellAdmixCore_celladmix_load_xenium_cell_controls",
+    path,
+    crops,
+    if (is.null(cell_filter)) NULL else as.character(cell_filter),
+    as.numeric(min_qv),
+    .celladmix_feature_classes_arg(feature_classes),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+.celladmix_xenium_panel_controls <- function(path) {
+  .Call("_cellAdmixCore_celladmix_xenium_panel_controls", path, PACKAGE = "cellAdmixCore")
+}
+
+# feature_classes (a named character vector or list: feature = class) as the
+# named character vector the native routines take; NULL for none
+.celladmix_feature_classes_arg <- function(feature_classes) {
+  if (is.null(feature_classes) || !length(feature_classes)) return(NULL)
+  out <- vapply(feature_classes, as.character, character(1))
+  if (is.null(names(out)) || any(!nzchar(names(out)))) stop("feature_classes must name every feature: c(feature = \"class\")")
+  out
 }
 
 .celladmix_build_tabular_store <- function(
@@ -264,7 +292,8 @@
     report_ncv_umap = FALSE,
     verbose = FALSE,
     nmf_fixed_h = NULL,
-    nmf_fixed_h_genes = NULL
+    nmf_fixed_h_genes = NULL,
+    nmf_fixed_h_members = NULL
   ) {
   .Call(
     "_cellAdmixCore_celladmix_fit_store_run",
@@ -294,6 +323,64 @@
     isTRUE(verbose),
     if (is.null(nmf_fixed_h)) NULL else as.matrix(nmf_fixed_h),
     if (is.null(nmf_fixed_h_genes)) NULL else as.character(nmf_fixed_h_genes),
+    if (is.null(nmf_fixed_h_members)) NULL else lapply(nmf_fixed_h_members, as.matrix),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+# Every restart's profile matrix persisted with a run (its ensemble member
+# pool), as factor x gene matrices with gene column names; empty when the
+# run carries no pool.
+.celladmix_ensemble_h <- function(run_path) {
+  .Call("_cellAdmixCore_celladmix_ensemble_h", as.character(run_path[[1]]),
+    PACKAGE = "cellAdmixCore")
+}
+
+# One-to-one matching of the factors (rows) of `profiles` to those of
+# `reference` by gene-ownership correlation; both are factor x gene matrices
+# over the same gene columns. Returns 1-based matched rows (NA when the
+# reference has fewer factors) and the matched correlations.
+.celladmix_profile_correlation <- function(profiles, reference) {
+  .Call(
+    "_cellAdmixCore_celladmix_profile_correlation",
+    as.matrix(profiles),
+    as.matrix(reference),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+.celladmix_cluster_factors <- function(profiles, group, min_correlation) {
+  .Call(
+    "_cellAdmixCore_celladmix_cluster_factors",
+    as.matrix(profiles),
+    as.integer(group),
+    as.numeric(min_correlation),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+.celladmix_match_factors <- function(profiles, reference) {
+  .Call(
+    "_cellAdmixCore_celladmix_match_factors",
+    as.matrix(profiles),
+    as.matrix(reference),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+# Loss of a run's sampled training rows under the given gene profiles
+# (factor x gene matrix with gene column names), in the run's NMF objective.
+.celladmix_training_loss <- function(run_path, profiles, num_threads = 1L) {
+  profiles <- as.matrix(profiles)
+  if (is.null(colnames(profiles))) {
+    stop("profiles must carry gene names as column names")
+  }
+  .Call(
+    "_cellAdmixCore_celladmix_training_loss",
+    as.character(run_path[[1]]),
+    profiles,
+    as.character(colnames(profiles)),
+    as.integer(num_threads),
     PACKAGE = "cellAdmixCore"
   )
 }
@@ -597,7 +684,8 @@
 }
 
 .celladmix_correct_run <- function(path, rules, out_dir, cell_types = NULL,
-                                   rule_member = NULL, min_votes = 1L) {
+                                   rule_member = NULL, min_votes = 1L,
+                                   limit = NULL) {
   .Call(
     "_cellAdmixCore_celladmix_correct_run",
     path,
@@ -606,6 +694,20 @@
     cell_types,
     if (is.null(rule_member)) NULL else as.integer(rule_member),
     as.integer(min_votes),
+    limit,
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+.celladmix_realize_run <- function(path, out_dir, cell_ids, genes, amounts, seed = 0L) {
+  .Call(
+    "_cellAdmixCore_celladmix_realize_run",
+    path,
+    as.character(out_dir[[1]]),
+    as.character(cell_ids),
+    as.character(genes),
+    as.numeric(amounts),
+    as.numeric(seed),
     PACKAGE = "cellAdmixCore"
   )
 }
@@ -822,6 +924,35 @@
   )
 }
 
+# The association test's regression in the C++ core: counts is the target
+# cells' gene x cell sparse matrix; terms a list of list(cell_factors (cells
+# x rank), gene_loadings (rank x genes)) and fixed one such term;
+# covariates a cells x m matrix. Returns the scales and standard errors as
+# (terms + m) x genes matrices, the terms' totals, and the joint test.
+.celladmix_fit_association_terms <- function(counts, terms, fixed, covariates, covariate_group, gene_group,
+                                             n_iter = 200L, tol = 1e-6, num_threads = 1L) {
+  counts <- methods::as(counts, "CsparseMatrix")
+  counts <- methods::as(counts, "generalMatrix")
+  counts <- methods::as(counts, "dMatrix")
+  pack <- function(term) list(as.integer(ncol(term$cell_factors)), as.numeric(t(term$cell_factors)),
+    as.numeric(t(term$gene_loadings)))
+  covariates <- as.matrix(covariates)
+  fit <- .Call(
+    "_cellAdmixCore_celladmix_fit_association_terms",
+    as.integer(counts@p), as.integer(counts@i), as.numeric(counts@x), as.integer(nrow(counts)),
+    lapply(terms, pack), pack(fixed), as.numeric(t(covariates)), as.integer(ncol(covariates)),
+    as.integer(covariate_group), as.integer(gene_group), as.integer(n_iter), as.numeric(tol),
+    as.integer(num_threads),
+    PACKAGE = "cellAdmixCore"
+  )
+  k <- fit$n_terms + fit$n_covariates
+  G <- fit$n_genes
+  fit$coef <- matrix(fit$coef, nrow = k, ncol = G, byrow = TRUE)
+  fit$se <- matrix(fit$se, nrow = k, ncol = G, byrow = TRUE)
+  fit$term_totals <- matrix(fit$term_totals, nrow = fit$n_terms, ncol = G, byrow = TRUE)
+  fit
+}
+
 .celladmix_cell_neighbor_type_counts <- function(x, y, type_codes, n_types, k = 15L) {
   .Call(
     "_cellAdmixCore_celladmix_cell_neighbor_type_counts",
@@ -830,6 +961,19 @@
     as.integer(type_codes),
     as.integer(n_types),
     as.integer(k),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+.celladmix_cell_type_counts_within <- function(x, y, type_codes, n_types, r_in, r_out) {
+  .Call(
+    "_cellAdmixCore_celladmix_cell_type_counts_within",
+    as.numeric(x),
+    as.numeric(y),
+    as.integer(type_codes),
+    as.integer(n_types),
+    as.numeric(r_in),
+    as.numeric(r_out),
     PACKAGE = "cellAdmixCore"
   )
 }

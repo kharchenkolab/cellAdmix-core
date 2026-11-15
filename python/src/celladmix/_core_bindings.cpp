@@ -1,3 +1,4 @@
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -15,11 +16,15 @@
 #include <unordered_map>
 #include <vector>
 
+#include "celladmix/association.hpp"
 #include "celladmix/bridge.hpp"
 #include "celladmix/clustering.hpp"
+#include "celladmix/count_removal.hpp"
 #include "celladmix/generative.hpp"
 #include "celladmix/input_store.hpp"
 #include "celladmix/membrane.hpp"
+#include "celladmix/nmf_stability.hpp"
+#include "celladmix/pipeline_common.hpp"
 #include "celladmix/pipeline_store.hpp"
 #include "celladmix/run_store.hpp"
 #include "celladmix/workflow.hpp"
@@ -28,6 +33,27 @@
 namespace py = pybind11;
 
 namespace {
+
+template <class T>
+std::vector<T> array_to_vector(const py::array_t<T, py::array::c_style | py::array::forcecast>& a) {
+  return std::vector<T>(a.data(), a.data() + a.size());
+}
+
+template <class T>
+py::array_t<T> vector_to_array(const std::vector<T>& v) {
+  py::array_t<T> out(static_cast<py::ssize_t>(v.size()));
+  std::copy(v.begin(), v.end(), out.mutable_data());
+  return out;
+}
+
+celladmix::LowRankTerm low_rank_term(const py::tuple& t) {
+  celladmix::LowRankTerm out;
+  out.rank = t[0].cast<int>();
+  out.cell_factors = array_to_vector<double>(t[1].cast<py::array_t<double, py::array::c_style | py::array::forcecast>>());
+  out.gene_loadings = array_to_vector<double>(t[2].cast<py::array_t<double, py::array::c_style | py::array::forcecast>>());
+  return out;
+}
+
 
 // The Python API receives plain dict/list objects rather than exposing C++
 // structs. These helpers keep serialization rules centralized and stable.
@@ -105,6 +131,8 @@ py::dict manifest_to_dict(const celladmix::RunManifest& manifest) {
   out["package_version"] = manifest.package_version;
   out["annotation_hash"] = manifest.annotation_hash;
   out["run_type"] = manifest.run_type;
+  out["fixed_profiles"] = manifest.fixed_profiles;
+  out["fixed_profile_members"] = manifest.fixed_profile_members;
   out["source"] = source_to_dict(manifest.source);
   out["paths"] = paths_to_dict(manifest.paths);
   out["pipeline_options"] = pipeline_options_to_dict(manifest.pipeline_options);
@@ -508,6 +536,7 @@ PYBIND11_MODULE(_core, m) {
          double min_qv,
          bool keep_unassigned,
          bool keep_non_gene,
+         const std::map<std::string, std::string>& feature_classes,
          bool read_cells,
          bool prefer_parquet,
          bool materialize_molecules,
@@ -520,6 +549,7 @@ PYBIND11_MODULE(_core, m) {
         load_options.min_qv = min_qv;
         load_options.keep_unassigned = keep_unassigned;
         load_options.keep_non_gene = keep_non_gene;
+        load_options.feature_classes = feature_classes;
         load_options.read_cells = read_cells;
         load_options.prefer_parquet = prefer_parquet;
 
@@ -545,12 +575,55 @@ PYBIND11_MODULE(_core, m) {
       py::arg("min_qv") = -1.0,
       py::arg("keep_unassigned") = false,
       py::arg("keep_non_gene") = false,
+      py::arg("feature_classes") = std::map<std::string, std::string>{},
       py::arg("read_cells") = true,
       py::arg("prefer_parquet") = true,
       py::arg("materialize_molecules") = true,
       py::arg("force") = false,
       py::arg("num_threads") = 1,
       py::arg("parquet_row_group_size") = 65536);
+
+  m.def(
+      "load_xenium_cell_controls",
+      [](const std::string& bundle_dir,
+         const std::vector<std::string>& cell_filter,
+         double min_qv,
+         const std::map<std::string, std::string>& feature_classes) {
+        celladmix::XeniumLoadOptions load_options;
+        load_options.cell_filter = cell_filter;
+        load_options.min_qv = min_qv;
+        load_options.feature_classes = feature_classes;
+        celladmix::CellControlCounts controls;
+        {
+          py::gil_scoped_release release;
+          controls = celladmix::load_xenium_cell_controls(bundle_dir, load_options);
+        }
+        py::dict counts;
+        for (std::size_t k = 0; k < controls.classes.size(); ++k) {
+          counts[py::str(controls.classes[k])] = py::array_t<int>(
+              static_cast<py::ssize_t>(controls.counts[k].size()), controls.counts[k].data());
+        }
+        py::dict out;
+        out["cell_id"] = controls.cell_ids;
+        out["counts"] = counts;
+        out["cell_area"] = py::array_t<double>(
+            static_cast<py::ssize_t>(controls.cell_area.size()), controls.cell_area.data());
+        out["nucleus_area"] = py::array_t<double>(
+            static_cast<py::ssize_t>(controls.nucleus_area.size()), controls.nucleus_area.data());
+        out["feature"] = controls.features;
+        out["feature_class"] = controls.feature_classes;
+        out["feature_molecules"] = controls.feature_molecules;
+        return out;
+      },
+      py::arg("bundle_dir"),
+      py::arg("cell_filter") = std::vector<std::string>{},
+      py::arg("min_qv") = -1.0,
+      py::arg("feature_classes") = std::map<std::string, std::string>{});
+
+  m.def(
+      "xenium_panel_controls",
+      [](const std::string& bundle_dir) { return celladmix::read_xenium_panel_controls(bundle_dir); },
+      py::arg("bundle_dir"));
 
   m.def(
       "read_input_store_manifest",
@@ -580,7 +653,10 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<std::string>& training_scope_cell_types,
          const std::string& annotation_hash,
          bool report_ncv_umap,
-         bool verbose) {
+         bool verbose,
+         const std::vector<double>& nmf_fixed_h,
+         const std::vector<std::string>& nmf_fixed_h_genes,
+         const std::vector<double>& nmf_fixed_h_members) {
         celladmix::BasicPipelineOptions pipeline_options;
         pipeline_options.ncv_k = ncv_k;
         pipeline_options.rank = rank;
@@ -604,6 +680,37 @@ PYBIND11_MODULE(_core, m) {
         const auto store_manifest = celladmix::read_input_store_manifest(store_dir);
         const auto source = source_from_store_manifest(store_dir, store_manifest);
         const auto counts = celladmix::load_input_store_counts(store_dir);
+        if (!nmf_fixed_h.empty()) {
+          // Supplied profiles (row-major over nmf_fixed_h_genes) are placed
+          // onto the store's gene order; an optional member pool of the
+          // same shape follows them into the run's ensemble pool.
+          if (nmf_fixed_h_genes.empty() || nmf_fixed_h.size() % nmf_fixed_h_genes.size() != 0) {
+            throw std::runtime_error("nmf_fixed_h must be rank x len(nmf_fixed_h_genes), row-major");
+          }
+          const int fixed_rank = static_cast<int>(nmf_fixed_h.size() / nmf_fixed_h_genes.size());
+          int matched = 0;
+          pipeline_options.nmf_fixed_h = celladmix::align_profiles_to_genes(
+              nmf_fixed_h, fixed_rank, nmf_fixed_h_genes, counts.genes, &matched);
+          if (matched < 2) {
+            throw std::runtime_error("nmf_fixed_h genes do not match the input store gene vocabulary");
+          }
+          if (!nmf_fixed_h_members.empty()) {
+            const std::size_t member_size = nmf_fixed_h.size();
+            if (nmf_fixed_h_members.size() % member_size != 0) {
+              throw std::runtime_error("nmf_fixed_h_members must hold matrices shaped like nmf_fixed_h");
+            }
+            const std::size_t n_members = nmf_fixed_h_members.size() / member_size;
+            for (std::size_t m = 0; m < n_members; ++m) {
+              const std::vector<double> member(
+                  nmf_fixed_h_members.begin() + static_cast<std::ptrdiff_t>(m * member_size),
+                  nmf_fixed_h_members.begin() + static_cast<std::ptrdiff_t>((m + 1) * member_size));
+              const auto aligned = celladmix::align_profiles_to_genes(
+                  member, fixed_rank, nmf_fixed_h_genes, counts.genes);
+              pipeline_options.nmf_fixed_h_members.insert(
+                  pipeline_options.nmf_fixed_h_members.end(), aligned.begin(), aligned.end());
+            }
+          }
+        }
 
         celladmix::StorePipelineResult fit;
         {
@@ -644,7 +751,127 @@ PYBIND11_MODULE(_core, m) {
       py::arg("training_scope_cell_types") = std::vector<std::string>{},
       py::arg("annotation_hash") = "",
       py::arg("report_ncv_umap") = false,
-      py::arg("verbose") = false);
+      py::arg("verbose") = false,
+      py::arg("nmf_fixed_h") = std::vector<double>{},
+      py::arg("nmf_fixed_h_genes") = std::vector<std::string>{},
+      py::arg("nmf_fixed_h_members") = std::vector<double>{});
+
+  m.def(
+      "ensemble_h",
+      [](const std::string& run_path) {
+        const auto pool = celladmix::load_ensemble_h(run_path);
+        const auto manifest = celladmix::read_run_manifest(run_path);
+        py::list out;
+        for (const auto& h : pool) {
+          out.append(dense_matrix_to_dict(h));
+        }
+        py::dict result;
+        result["members"] = out;
+        result["genes"] = manifest.genes;
+        return result;
+      },
+      py::arg("run_path"));
+
+  m.def(
+      "profile_correlation",
+      [](const std::vector<double>& profiles,
+         int profile_rows,
+         const std::vector<double>& reference,
+         int reference_rows) {
+        if (profile_rows <= 0 || reference_rows <= 0 ||
+            profiles.size() % static_cast<std::size_t>(profile_rows) != 0 ||
+            reference.size() % static_cast<std::size_t>(reference_rows) != 0) {
+          throw std::invalid_argument("profiles must be row-major matrices with the given row counts");
+        }
+        const int cols = static_cast<int>(profiles.size() / static_cast<std::size_t>(profile_rows));
+        celladmix::DenseMatrix a(profile_rows, cols, 0.0);
+        std::copy(profiles.begin(), profiles.end(), a.data().begin());
+        celladmix::DenseMatrix b(reference_rows, static_cast<int>(reference.size() / static_cast<std::size_t>(reference_rows)), 0.0);
+        std::copy(reference.begin(), reference.end(), b.data().begin());
+        return dense_matrix_to_dict(celladmix::row_correlation_matrix(
+            celladmix::ownership_profiles(a), celladmix::ownership_profiles(b)));
+      },
+      py::arg("profiles"),
+      py::arg("profile_rows"),
+      py::arg("reference"),
+      py::arg("reference_rows"));
+
+  m.def(
+      "cluster_factors",
+      [](const std::vector<double>& profiles,
+         int rows,
+         const std::vector<int>& group,
+         double min_correlation) {
+        if (rows <= 0 || profiles.size() % static_cast<std::size_t>(rows) != 0) {
+          throw std::invalid_argument("profiles must be a row-major matrix with the given row count");
+        }
+        const int cols = static_cast<int>(profiles.size() / static_cast<std::size_t>(rows));
+        celladmix::DenseMatrix h(rows, cols, 0.0);
+        std::copy(profiles.begin(), profiles.end(), h.data().begin());
+        const auto result = celladmix::cluster_factor_profiles(h, group, min_correlation);
+        py::dict out;
+        out["cluster"] = result.cluster;
+        out["within_correlation"] = result.within_correlation;
+        out["n_clusters"] = result.n_clusters;
+        return out;
+      },
+      py::arg("profiles"),
+      py::arg("rows"),
+      py::arg("group"),
+      py::arg("min_correlation"));
+
+  m.def(
+      "match_factors",
+      [](const std::vector<double>& profiles,
+         int profile_rows,
+         const std::vector<double>& reference,
+         int reference_rows) {
+        if (profile_rows <= 0 || reference_rows <= 0 ||
+            profiles.size() % static_cast<std::size_t>(profile_rows) != 0 ||
+            reference.size() % static_cast<std::size_t>(reference_rows) != 0) {
+          throw std::runtime_error("match_factors: matrices must be row-major with the given row counts");
+        }
+        const int cols = static_cast<int>(profiles.size() / static_cast<std::size_t>(profile_rows));
+        const int ref_cols = static_cast<int>(reference.size() / static_cast<std::size_t>(reference_rows));
+        celladmix::DenseMatrix lhs(profile_rows, cols, 0.0);
+        celladmix::DenseMatrix rhs(reference_rows, ref_cols, 0.0);
+        lhs.data() = profiles;
+        rhs.data() = reference;
+        const auto match = celladmix::match_factor_profiles(lhs, rhs);
+        py::dict out;
+        out["match"] = match.match;
+        out["correlation"] = match.correlation;
+        return out;
+      },
+      py::arg("profiles"),
+      py::arg("profile_rows"),
+      py::arg("reference"),
+      py::arg("reference_rows"));
+
+  m.def(
+      "training_loss",
+      [](const std::string& run_path,
+         const std::vector<double>& profiles,
+         int rank,
+         const std::vector<std::string>& genes,
+         int num_threads) {
+        const auto manifest = celladmix::read_run_manifest(run_path);
+        if (rank <= 0 || genes.empty() || profiles.size() != static_cast<std::size_t>(rank) * genes.size()) {
+          throw std::runtime_error("training_loss: profiles must be rank x len(genes), row-major");
+        }
+        const auto aligned = celladmix::align_profiles_to_genes(profiles, rank, genes, manifest.genes);
+        double loss = 0.0;
+        {
+          py::gil_scoped_release release;
+          loss = celladmix::training_loss_under_profiles(run_path, aligned, rank, num_threads);
+        }
+        return loss;
+      },
+      py::arg("run_path"),
+      py::arg("profiles"),
+      py::arg("rank"),
+      py::arg("genes"),
+      py::arg("num_threads") = 1);
 
   m.def(
       "read_run_manifest",
@@ -662,6 +889,67 @@ PYBIND11_MODULE(_core, m) {
       },
       py::arg("path"));
 
+
+  m.def(
+      "fit_association_terms",
+      [](const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indptr,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indices,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& counts_values,
+         int n_genes,
+         const py::list& terms,
+         const py::tuple& fixed,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& covariates,
+         int n_covariates,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& covariate_group,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& gene_group,
+         int n_iter,
+         double tol,
+         int num_threads) {
+        std::vector<celladmix::LowRankTerm> term_list;
+        for (const auto& t : terms) term_list.push_back(low_rank_term(t.cast<py::tuple>()));
+        const auto fixed_term = low_rank_term(fixed);
+        const auto indptr = array_to_vector<int>(counts_indptr);
+        const auto indices = array_to_vector<int>(counts_indices);
+        const auto values = array_to_vector<double>(counts_values);
+        const auto cov = array_to_vector<double>(covariates);
+        const auto cgroup = array_to_vector<int>(covariate_group);
+        const auto ggroup = array_to_vector<int>(gene_group);
+        celladmix::AssociationFit fit;
+        {
+          py::gil_scoped_release release;
+          fit = celladmix::fit_association_terms(indptr, indices, values, n_genes, term_list, fixed_term, cov,
+                                                 n_covariates, cgroup, ggroup, n_iter, tol, num_threads);
+        }
+        py::dict out;
+        out["n_terms"] = fit.n_terms;
+        out["n_covariates"] = fit.n_covariates;
+        out["n_genes"] = fit.n_genes;
+        out["coef"] = vector_to_array(fit.coef);
+        out["se"] = vector_to_array(fit.se);
+        out["term_totals"] = vector_to_array(fit.term_totals);
+        out["covariate_totals"] = vector_to_array(fit.covariate_totals);
+        out["observed"] = vector_to_array(fit.observed);
+        out["joint_stat"] = vector_to_array(fit.joint_stat);
+        out["joint_df"] = vector_to_array(fit.joint_df);
+        out["joint_response"] = vector_to_array(fit.joint_response);
+        out["iterations"] = fit.iterations;
+        out["final_change"] = fit.final_change;
+        return out;
+      },
+      py::arg("counts_indptr"),
+      py::arg("counts_indices"),
+      py::arg("counts_values"),
+      py::arg("n_genes"),
+      py::arg("terms"),
+      py::arg("fixed"),
+      py::arg("covariates"),
+      py::arg("n_covariates"),
+      py::arg("covariate_group"),
+      py::arg("gene_group"),
+      py::arg("n_iter") = 200,
+      py::arg("tol") = 1e-6,
+      py::arg("num_threads") = 1);
+
   m.def(
       "cell_neighbor_type_counts",
       [](const std::vector<double>& x,
@@ -677,6 +965,24 @@ PYBIND11_MODULE(_core, m) {
       py::arg("type_codes"),
       py::arg("n_types"),
       py::arg("k") = 15);
+
+  m.def(
+      "cell_type_counts_within",
+      [](const std::vector<double>& x,
+         const std::vector<double>& y,
+         const std::vector<int>& type_codes,
+         int n_types,
+         double r_in,
+         double r_out) {
+        return dense_matrix_to_dict(
+            celladmix::cell_type_counts_within(x, y, type_codes, n_types, r_in, r_out));
+      },
+      py::arg("x"),
+      py::arg("y"),
+      py::arg("type_codes"),
+      py::arg("n_types"),
+      py::arg("r_in"),
+      py::arg("r_out"));
 
   m.def(
       "cell_nearest_type_distance",
@@ -715,14 +1021,14 @@ PYBIND11_MODULE(_core, m) {
 
   m.def(
       "fit_generative",
-      [](const std::vector<int>& counts_indptr,
-         const std::vector<int>& counts_indices,
-         const std::vector<double>& counts_values,
+      [](const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indptr_in,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indices_in,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& counts_values_in,
          int n_genes,
          const std::vector<std::string>& cell_ids,
-         const std::vector<double>& x,
-         const std::vector<double>& y,
-         const std::vector<int>& type_codes,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& x_in,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& y_in,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& type_codes_in,
          int n_types,
          const std::string& molecules_parquet,
          const std::string& cells_parquet,
@@ -743,6 +1049,12 @@ PYBIND11_MODULE(_core, m) {
           if (d.contains("exposure")) {
             ps.exposure = d["exposure"].cast<std::vector<double>>();
           }
+          if (d.contains("induced_grant")) {
+            ps.induced_grant = d["induced_grant"].cast<std::vector<int>>();
+          }
+          if (d.contains("profile")) {
+            ps.profile = d["profile"].cast<std::vector<double>>();
+          }
           pairs.push_back(std::move(ps));
         }
         celladmix::GenerativeOptions opt;
@@ -762,8 +1074,34 @@ PYBIND11_MODULE(_core, m) {
           opt.seed = options["seed"].cast<unsigned int>();
         }
         set_int("n_programs", opt.n_programs);
+        if (options.contains("dose_mode")) {
+          opt.dose_mode = options["dose_mode"].cast<std::string>();
+        }
+        if (options.contains("profile_compartment")) {
+          opt.profile_compartment = options["profile_compartment"].cast<std::string>();
+        }
+        if (options.contains("owned_gene_profile")) {
+          opt.owned_gene_profile = options["owned_gene_profile"].cast<std::string>();
+        }
+        if (options.contains("induced_share")) {
+          opt.induced_share = options["induced_share"].cast<std::string>();
+        }
+        if (options.contains("profile_update")) {
+          opt.profile_update = options["profile_update"].cast<std::string>();
+        }
+        if (options.contains("dose_ladder")) {
+          opt.dose_ladder = options["dose_ladder"].cast<std::vector<int>>();
+        }
+        set_double("dose_reference_min_molecules", opt.dose_reference_min_molecules);
+        set_double("dose_min_z", opt.dose_min_z);
+        if (options.contains("permute_covariates_seed")) {
+          opt.permute_covariates_seed = options["permute_covariates_seed"].cast<unsigned int>();
+        }
         set_double("alpha_prior_strength", opt.alpha_prior_strength);
         set_double("alpha_cap", opt.alpha_cap);
+        set_double("alpha_strength_start", opt.alpha_strength_start);
+        set_double("alpha_strength_min", opt.alpha_strength_min);
+        set_double("alpha_strength_max", opt.alpha_strength_max);
         set_double("lambda_max", opt.lambda_max);
         set_double("ambient_prior_strength", opt.ambient_prior_strength);
         set_double("ambient_cap", opt.ambient_cap);
@@ -771,6 +1109,7 @@ PYBIND11_MODULE(_core, m) {
         set_double("induced_z", opt.induced_z);
         set_double("induced_min_excess", opt.induced_min_excess);
         set_double("profile_cv", opt.profile_cv);
+        set_double("close_types_tv", opt.close_types_tv);
         set_double("rho_shape", opt.rho_shape);
         set_double("rho_cap", opt.rho_cap);
         set_double("near_um", opt.near_um);
@@ -779,13 +1118,47 @@ PYBIND11_MODULE(_core, m) {
         set_double("far_um", opt.far_um);
         set_double("far_min_molecules", opt.far_min_molecules);
         set_int("em_iterations", opt.em_iterations);
-        set_int("topup_em_iterations", opt.topup_em_iterations);
-        set_int("topup_passes", opt.topup_passes);
         set_int("outer_rounds", opt.outer_rounds);
         set_int("neighbor_k", opt.neighbor_k);
         set_bool("use_ambient", opt.use_ambient);
         set_bool("use_induced", opt.use_induced);
+        set_bool("update_programs", opt.update_programs);
         set_int("num_threads", opt.num_threads);
+        if (options.contains("type_names")) {
+          opt.type_names = options["type_names"].cast<std::vector<std::string>>();
+        }
+        if (options.contains("source_codes")) {
+          opt.source_codes = options["source_codes"].cast<std::vector<int>>();
+          opt.n_source_types = options["n_source_types"].cast<int>();
+          if (options.contains("source_names")) {
+            opt.source_names = options["source_names"].cast<std::vector<std::string>>();
+          }
+        }
+        if (options.contains("owner_codes")) {
+          opt.owner_codes = options["owner_codes"].cast<std::vector<int>>();
+          opt.n_owner_types = options["n_owner_types"].cast<int>();
+        }
+        if (options.contains("gene_owner")) {
+          opt.gene_owner = options["gene_owner"].cast<std::vector<int>>();
+        }
+        if (options.contains("gene_owner2")) {
+          opt.gene_owner2 = options["gene_owner2"].cast<std::vector<int>>();
+        }
+        set_double("owner_margin", opt.owner_margin);
+        set_double("progress_interval_sec", opt.progress_interval_sec);
+        bool verbose = false;
+        set_bool("verbose", verbose);
+        // Progress lines go to stdout and are flushed one by one, so a
+        // redirected log shows them while the fit runs.
+        if (verbose) opt.progress = make_progress_logger(true);
+        // the counts, coordinates and labels arrive as arrays and are copied
+        // once, without a Python object per entry
+        const auto counts_indptr = array_to_vector<int>(counts_indptr_in);
+        const auto counts_indices = array_to_vector<int>(counts_indices_in);
+        const auto counts_values = array_to_vector<double>(counts_values_in);
+        const auto x = array_to_vector<double>(x_in);
+        const auto y = array_to_vector<double>(y_in);
+        const auto type_codes = array_to_vector<int>(type_codes_in);
         celladmix::GenerativeResult res;
         {
           py::gil_scoped_release release;
@@ -795,15 +1168,25 @@ PYBIND11_MODULE(_core, m) {
               pairs, factor_to_type, programs_flat, program_type, opt);
         }
         py::dict out;
-        out["removed"] = res.removed;
-        out["removed_without_retention"] = res.removed_without_retention;
+        const auto arrays = [](const auto& rows) {
+          py::list out_rows;
+          for (const auto& r : rows) out_rows.append(vector_to_array(r));
+          return out_rows;
+        };
+        out["removed"] = vector_to_array(res.removed);
+        out["removed_without_retention"] = vector_to_array(res.removed_without_retention);
         out["n_programs_used"] = res.n_programs_used;
-        out["pair_cells"] = res.pair_cells;
-        out["pair_dose"] = res.pair_dose;
-        out["pair_alpha"] = res.pair_alpha;
-        out["pair_rho"] = res.pair_rho;
-        out["pair_induced"] = res.pair_induced;
-        out["ambient_scale"] = res.ambient_scale;
+        out["pair_cells"] = arrays(res.pair_cells);
+        out["pair_dose"] = arrays(res.pair_dose);
+        out["pair_alpha"] = arrays(res.pair_alpha);
+        out["pair_rho"] = arrays(res.pair_rho);
+        out["pair_induced"] = arrays(res.pair_induced);
+        out["ambient_scale"] = vector_to_array(res.ambient_scale);
+        out["type_programs"] = arrays(res.type_programs);
+        out["cell_weights"] = arrays(res.cell_weights);
+        out["pair_profile"] = arrays(res.pair_profile);
+        out["pair_induced_profile"] = arrays(res.pair_induced_profile);
+        out["type_ambient_profile"] = arrays(res.type_ambient_profile);
         out["factor_alignment"] = res.factor_alignment;
         out["whole_cell_profiles"] = res.whole_cell_profiles;
         py::list induced;
@@ -825,9 +1208,24 @@ PYBIND11_MODULE(_core, m) {
           r["posterior_molecules"] = row.posterior_molecules;
           r["induced_molecules"] = row.induced_molecules;
           r["mean_dose_exposed"] = row.mean_dose_exposed;
+          r["prior_unexposed_molecules"] = row.prior_unexposed_molecules;
+          r["cross_attributed_molecules"] = row.cross_attributed_molecules;
+          r["prior_strength"] = row.prior_strength;
+          r["nuclear_share"] = row.nuclear_share;
           summaries.append(r);
         }
         out["pairs"] = summaries;
+        py::list close;
+        for (const auto& ct : res.close_types) {
+          py::dict r;
+          r["type_a"] = ct.type_a;
+          r["type_b"] = ct.type_b;
+          r["tv_distance"] = ct.tv_distance;
+          close.append(r);
+        }
+        out["close_types"] = close;
+        out["gene_owner"] = res.gene_owner;
+        out["gene_owner2"] = res.gene_owner2;
         return out;
       },
       py::arg("counts_indptr"),
@@ -1027,7 +1425,12 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<std::string>& annotation_cell_ids,
          const std::vector<std::string>& annotation_labels,
          const std::vector<int>& rule_members,
-         int min_votes) {
+         int min_votes,
+         const std::vector<std::string>& limit_cell_ids,
+         const std::vector<std::string>& limit_genes,
+         const std::vector<double>& limit_amounts,
+         double limit_scale,
+         unsigned int limit_seed) {
         if (factors.size() != target_cell_types.size()) {
           throw std::runtime_error("factors and target_cell_types must have the same length");
         }
@@ -1105,6 +1508,22 @@ PYBIND11_MODULE(_core, m) {
           keep_mask[i] = votes[i] < min_votes;
         }
 
+        // Optional limit per cell and gene (a count-level removal amount):
+        // molecules removed beyond it are restored, fewest votes first.
+        py::dict limit_info;
+        const bool limited = !limit_amounts.empty();
+        if (limited) {
+          const celladmix::CountRemoval amounts{limit_cell_ids, limit_genes, limit_amounts};
+          auto limit = celladmix::limit_removal(run_data.transcripts, votes, keep_mask,
+                                                amounts, limit_scale, limit_seed);
+          keep_mask = std::move(limit.keep_mask);
+          limit_info["amount_molecules"] = limit.amount_molecules;
+          limit_info["cap_molecules"] = limit.limit_molecules;
+          limit_info["restored"] = limit.restored;
+          limit_info["seed"] = limit_seed;
+          limit_info["scale"] = limit_scale;
+        }
+
         celladmix::RunManifest manifest;
         {
           // Writing corrected parquet files can be slow on large runs.
@@ -1126,6 +1545,7 @@ PYBIND11_MODULE(_core, m) {
         out["vote_histogram"] = vote_histogram;
         out["correction_summary_parquet"] =
             celladmix::correction_summary_parquet_path(manifest.paths.root_dir);
+        if (limited) out["cap"] = limit_info;
         return out;
       },
       py::arg("run_path"),
@@ -1135,7 +1555,46 @@ PYBIND11_MODULE(_core, m) {
       py::arg("annotation_cell_ids") = std::vector<std::string>{},
       py::arg("annotation_labels") = std::vector<std::string>{},
       py::arg("rule_members") = std::vector<int>{},
-      py::arg("min_votes") = 1);
+      py::arg("min_votes") = 1,
+      py::arg("limit_cell_ids") = std::vector<std::string>{},
+      py::arg("limit_genes") = std::vector<std::string>{},
+      py::arg("limit_amounts") = std::vector<double>{},
+      py::arg("limit_scale") = 1.0,
+      py::arg("limit_seed") = 0u);
+
+  m.def(
+      "realize_run",
+      [](const std::string& run_path,
+         const std::string& out_dir,
+         const std::vector<std::string>& cell_ids,
+         const std::vector<std::string>& genes,
+         const std::vector<double>& amounts,
+         unsigned int seed) {
+        auto run_data = celladmix::load_run_data(run_path);
+        const celladmix::CountRemoval removal{cell_ids, genes, amounts};
+        auto drawn = celladmix::draw_removal(run_data.transcripts, removal, seed);
+        celladmix::RunManifest manifest;
+        {
+          py::gil_scoped_release release;
+          manifest = celladmix::write_corrected_run(out_dir, run_path, run_data, drawn.keep_mask);
+        }
+        auto out = manifest_to_dict(manifest);
+        out["n_removed"] = drawn.removed;
+        py::dict info;
+        info["amount_molecules"] = drawn.amount_molecules;
+        info["removed"] = drawn.removed;
+        info["seed"] = seed;
+        out["realization"] = info;
+        out["correction_summary_parquet"] =
+            celladmix::correction_summary_parquet_path(manifest.paths.root_dir);
+        return out;
+      },
+      py::arg("run_path"),
+      py::arg("out_dir"),
+      py::arg("cell_ids"),
+      py::arg("genes"),
+      py::arg("amounts"),
+      py::arg("seed") = 0u);
 
   m.def(
       "ensemble_prepare",

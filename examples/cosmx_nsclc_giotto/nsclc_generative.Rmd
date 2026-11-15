@@ -10,6 +10,7 @@ output:
 ```{r setup, include=FALSE}
 library(cellAdmixCore)
 library(ggplot2)
+source("../generative_plots/generative_plots.R")
 knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = TRUE,
   fig.align = "center", dpi = 96, fig.retina = 2)
 ```
@@ -21,7 +22,7 @@ to its neighborhood; the contamination and ambient shares are removed,
 the induced expression retained
 ([docs/generative.md](../../docs/generative.md)). This page runs it on
 the CosMx NSCLC dataset and characterizes both sides of the separation:
-the pattern of material moving between cell types, and the induced
+the pattern of admixture between cell types, and the induced
 programs the correction preserves. One platform note applies throughout:
 this CosMx export carries no nucleus-overlap flag, so the model uses
 whole-cell rather than cytoplasmic source profiles.
@@ -77,37 +78,22 @@ model
 correction <- model$correct()
 ```
 
-The per-cell contamination fractions for the largest pair, by exposure
-and in space:
+The per-cell decomposition of the largest pair's target type, averaged
+by exposure to the source, and the pair's contamination fraction in
+space (the figure helpers are those of the model documentation, in
+[examples/generative_plots/generative_plots.R](../generative_plots/generative_plots.R)):
 
 ```{r composition, fig.width=6, fig.height=3.6}
 top_pair <- pairs[order(-pairs$admixed_molecules), ][1, ]
-comp <- model$composition(top_pair$source, top_pair$target)
 cells_xy <- ds$cells()
-expo <- setNames(
-  cellAdmixCore:::.celladmix_source_exposure_counts(
-    cells_xy, cell_annotation, 15L)$counts[, top_pair$source],
-  as.character(cells_xy$cell_id))
-comp$exposure <- pmin(expo[comp$cell_id], 4)
-ggplot(comp, aes(factor(exposure), contamination)) +
-  geom_boxplot(outlier.size = 0.3, fill = "#f4a582") +
-  labs(x = sprintf("%s cells among 15 nearest neighbors", top_pair$source),
-    y = sprintf("fraction of the %s cell's molecules\nattributed to %s contamination",
-      top_pair$target, top_pair$source)) +
-  theme_classic(base_size = 11)
+expo <- generative_exposure(cells_xy, cell_annotation, top_pair$source)
+generative_plot_composition(model, top_pair$target, expo,
+  sprintf("%s cells among 15 nearest neighbors", top_pair$source))
 ```
 
 ```{r composition-map, fig.width=7.5, fig.height=5}
-xy <- cells_xy[match(comp$cell_id, as.character(cells_xy$cell_id)), ]
-ggplot(cbind(comp, x = xy$x, y = xy$y), aes(x, y,
-    color = pmin(contamination, 0.5))) +
-  geom_point(size = 0.2) +
-  scale_color_viridis_c(option = "inferno",
-    name = sprintf("%s share\nof %s content",
-      top_pair$source, top_pair$target)) +
-  coord_equal() +
-  labs(x = NULL, y = NULL) +
-  theme_void(base_size = 11)
+generative_plot_composition_map(model, top_pair$source, top_pair$target,
+  cells_xy, cap = 0.5)
 ```
 
 ## The induction pattern
@@ -121,45 +107,46 @@ head(induced[order(-induced$excess),
   c("source", "target", "gene", "excess", "fold", "z")], 10)
 ```
 
-The contrast between a transferred and an induced gene, for the pair with
-the strongest induced signal — the observed rise of the transferred gene
-is flattened to the unexposed level, while the induced gene keeps its
+The contrast between an admixed and an induced gene, for the pair with
+the strongest induced signal — the observed rise of the admixed gene is
+flattened to the unexposed level, while the induced gene keeps its
 gradient:
 
 ```{r gene-contrast, fig.width=8.5, fig.height=3.6}
 ind_top <- induced[order(-induced$excess), ][1, ]
 mk <- audit$markers(ind_top$source, ind_top$target)
-transfer_gene <- setdiff(mk$pool, induced$gene)[1]
+admixed_gene <- setdiff(mk$pool, induced$gene)[1]
 before <- ds$counts()
 after <- correction$counts()
 t_cells <- model$composition(ind_top$source, ind_top$target)$cell_id
-expo_t <- setNames(
-  cellAdmixCore:::.celladmix_source_exposure_counts(
-    cells_xy, cell_annotation, 15L)$counts[, ind_top$source],
-  as.character(cells_xy$cell_id))[t_cells]
-tot <- Matrix::colSums(before[, t_cells])
-bins <- pmin(expo_t, 3)
-rate_by_bin <- function(m, gene) {
-  tapply(m[gene, t_cells], bins, sum) / tapply(tot, bins, sum) * 1e3
-}
-df <- do.call(rbind, lapply(c(transfer_gene, ind_top$gene), function(g) {
-  rbind(
-    data.frame(gene = g, counts = "observed", bin = 0:3,
-      rate = as.numeric(rate_by_bin(before, g))),
-    data.frame(gene = g, counts = "corrected", bin = 0:3,
-      rate = as.numeric(rate_by_bin(after, g))))
-}))
-df$gene <- factor(df$gene, levels = c(transfer_gene, ind_top$gene),
-  labels = c(sprintf("%s (transferred)", transfer_gene),
-    sprintf("%s (induced)", ind_top$gene)))
-ggplot(df, aes(bin, rate, color = counts)) +
-  geom_line() + geom_point() +
-  facet_wrap(~gene, scales = "free_y") +
-  scale_color_manual(values = c(observed = "#c0392b",
-    corrected = "#2980b9")) +
-  labs(x = sprintf("%s cells among 15 nearest neighbors", ind_top$source),
-    y = sprintf("rate in %s cells (per 1,000 molecules)", ind_top$target)) +
-  theme_classic(base_size = 11)
+expo_t <- generative_exposure(cells_xy, cell_annotation, ind_top$source)
+generative_plot_gene_contrast(before, after, t_cells, expo_t,
+  c(admixed_gene, ind_top$gene),
+  sprintf("%s cells among 15 nearest neighbors", ind_top$source),
+  sprintf("rate in %s cells (per 1,000 molecules)", ind_top$target))
+```
+
+Beyond the genes the model retains by its own screen, the corrected
+counts support the general question of which genes — of any ownership,
+in either direction — change in the target cells with the source's
+proximity, tested jointly across all sources
+([docs/generative.md](../../docs/generative.md), Figure 5). The same
+test on the observed counts shows what the correction changes. A change
+is reported at six standard errors (dotted line) and at least a 4%
+change per neighboring cell; reported genes are colored by direction,
+and genes not reported are small grey dots. Filled circles are genes
+with essentially none of their content removed as admixture and no
+meaningful share of the source's admixture profile; filled squares are
+genes partly removed as admixture, whose change after correction rests
+on the model's estimate of the admixed part. On the left (observed
+counts), hollow circles are associations reported before correction but
+not after: the admixture accounts for them. The most significant
+reported genes are named in each panel:
+
+```{r volcano, fig.width=11, fig.height=5.6}
+changes <- generative_induced_changes(before, after, model, cells_xy,
+  cell_annotation, ind_top$target)
+generative_plot_volcano_pair(changes, ind_top$source)
 ```
 
 ## Verification
@@ -172,5 +159,5 @@ report$plot_cleanup()
 
 The model never removes a target type's own marker genes, and induced
 expression is only recognizable when disproportionate to the source's
-transfer profile — see the identifiability limit in
+admixture profile — see the identifiability limit in
 [docs/generative.md](../../docs/generative.md).

@@ -338,30 +338,52 @@ class CellAdmixFit:
         return self.score_neighbor_enrichment(**kwargs)
 
     def correct(self, rules: pd.DataFrame, *, name: str = "clean",
-                rule_members=None, min_votes: int = 1):
+                rule_members=None, min_votes: int = 1, limit=None,
+                limit_scale: float = 1.0, limit_seed: int = 0):
         """Remove molecules matching factor/target-cell-type correction rules.
 
         With ``rule_members``, each rule row votes with the labeling of one
         ensemble member (see :meth:`CellAdmixScore.correct`); a molecule is
-        removed when at least ``min_votes`` members remove it.
+        removed when at least ``min_votes`` members remove it. ``limit``
+        (cell identifiers, gene names and amounts, as
+        ``correction.removal_amounts`` returns) caps the removal in every
+        cell and gene at ``limit_scale`` times the amount, restoring the
+        molecules with the fewest votes first.
         """
-        from .correction import CellAdmixCorrection
-
         if rules.empty:
             raise ValueError("rules table is empty")
+        manifest = self._correct_run(rules, name=name, rule_members=rule_members, min_votes=min_votes,
+                                     limit=limit, limit_scale=limit_scale, limit_seed=limit_seed)
+        return self._make_correction(name, manifest, rules)
+
+    def _correct_run(self, rules: pd.DataFrame, *, name: str, rule_members=None,
+                     min_votes: int = 1, limit=None, limit_scale: float = 1.0,
+                     limit_seed: int = 0) -> dict:
+        """Write the corrected run and return its manifest; an empty rule
+        table writes the run unchanged. ``limit`` caps the removal as in
+        :meth:`correct`."""
         cell_ids, labels = annotation_vectors(self.dataset.annotation)
-        out_dir = self.run_path / "corrected" / name
-        result = _core.correct_run(
+        return _core.correct_run(
             str(self.run_path),
-            str(out_dir),
+            str(self.run_path / "corrected" / name),
             factors=rules["factor"].astype(int).tolist(),
             target_cell_types=rules["target_cell_type"].astype(str).tolist(),
             annotation_cell_ids=cell_ids,
             annotation_labels=labels,
             rule_members=[int(m) for m in (rule_members or [])],
             min_votes=int(min_votes),
+            limit_cell_ids=list(limit[0]) if limit is not None else [],
+            limit_genes=list(limit[1]) if limit is not None else [],
+            limit_amounts=list(limit[2]) if limit is not None else [],
+            limit_scale=float(limit_scale),
+            limit_seed=int(limit_seed),
         )
-        correction = CellAdmixCorrection(str(out_dir), result, rules=rules)
+
+    def _make_correction(self, name: str, manifest: dict, rules: pd.DataFrame):
+        """Wrap a written corrected run, warning when a cell type was emptied."""
+        from .correction import CellAdmixCorrection
+
+        correction = CellAdmixCorrection(str(self.run_path / "corrected" / name), manifest, rules=rules)
         # Over-removal guard: a rule set whose factors jointly cover a cell
         # type's whole molecule content (typically because the factorization
         # has no native factor for a small type) erases the type rather than
@@ -424,7 +446,7 @@ class CellAdmixFit:
         """Read Xenium cell-boundary vertices for plotting."""
         from .examples import discover_cell_boundaries, read_cell_boundaries
 
-        path = discover_cell_boundaries(self.dataset.source, boundary_path=boundary_path)
+        path = discover_cell_boundaries(self.dataset.xenium_source(verbose=False), boundary_path=boundary_path)
         if path is None:
             return pd.DataFrame(columns=["cell_id", "x", "y"])
         return read_cell_boundaries(path, cells=cells, bbox=bbox)

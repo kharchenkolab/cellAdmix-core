@@ -35,7 +35,9 @@ short steps.
 - Python bindings with a high-level `CellAdmix` class and optional SpatialData
   adapter.
 - Native Xenium bundle support, including transcript tables, cell metadata,
-  boundaries, and morphology images when available.
+  boundaries, and morphology images when available. 10x Atera output
+  directories are read the same way, through Xenium-layout tables written once
+  from their Zarr stores ([docs/inputs.md](docs/inputs.md#atera)).
 - Generic tabular input support for `.csv`, `.csv.gz`, `.tsv`, `.tsv.gz`, and
   Parquet molecule tables.
 - Seurat integration: use a Seurat object for cells, genes, annotations, and
@@ -43,7 +45,10 @@ short steps.
   molecule-complete backing source.
 - Optional quick cell clustering and marker diagnostics when no annotation is
   available.
-- Corrected sparse gene-by-cell count collection and add-back to Seurat.
+- Corrections saved as one AnnData (Python) or SingleCellExperiment (R)
+  object in a layout shared by both languages, and added back to existing
+  AnnData, SingleCellExperiment, Seurat and SpatialData objects
+  ([docs/outputs.md](docs/outputs.md)).
 - Admixture audit: exposure-gradient estimates of leaked molecules per
   cell-type pair, independent of the factorization, with post-correction
   verification of cleanup sensitivity and false removal
@@ -51,6 +56,13 @@ short steps.
 - Ensemble correction by default: molecule-level voting across NMF restarts
   stabilizes seed-dependent corrections, with the vote threshold as a
   sensitivity/specificity dial.
+- Multi-sample processing: a consensus factorization across samples gives
+  replicates one shared factor space, one pooled rule set, and one shared
+  ensemble vote, with per-sample corrections and audits; the generative
+  model fits every sample with one set of pooled decisions (pairs, gene
+  ownership, screened genes) and one set of expression programs, within
+  each group of replicates, and each sample's own amounts
+  ([docs/multisample.md](docs/multisample.md)).
 
 ## NMF Methods
 
@@ -118,7 +130,7 @@ counts, genes, cells = correction.counts()
 
 Batch processing from Python is available through
 [`scripts/celladmix_batch.py`](scripts/celladmix_batch.py). The current Python
-batch entrypoint supports Xenium bundle inputs and mirrors the core R batch
+batch entrypoint supports Xenium and Atera bundle inputs and mirrors the core R batch
 workflow:
 
 ```bash
@@ -144,12 +156,19 @@ notebooks.
 - [Detailed Xenium pancreas tutorial](examples/xenium_pancreas_membrane_377_full/pancreas_membrane_scoring_clean.md): the full walkthrough on a membrane-stained Xenium bundle - audit, membrane and bridge scoring on their recommended factorizations (`invsqrt_kl` and `ls_nmf`), and the variant comparison behind that pairing.
 - [Seurat Xenium integration tutorial](examples/xenium_pancreas_membrane_377_full/pancreas_seurat_integration.md): the same pancreas dataset, using Seurat for cell-level state and cellAdmix for molecule-complete fitting, scoring, and correction.
 - [Xenium breast 5K membrane scoring tutorial](examples/xenium_breast_membrane_5k_full/breast_5k_membrane_scoring.md): the full-scale 5K-panel workflow behind the timing benchmark above.
+- [Multi-sample processing of two Xenium breast replicates](examples/xenium_breast_replicates/breast_replicates_multisample.md): two replicate sections through the consensus factorization, pooled rules, shared-ensemble correction, and per-sample audits, with every diagnostic table explained and a checklist for reporting on a pilot run.
+- [Multi-sample diagnostics on the breast replicates](examples/xenium_breast_replicates/breast_replicates_diagnostics.md): the companion page of diagnostic panels that set each sample's own factorization, scoring evidence, correction and audit against the consensus.
+- [Replicate sections under the generative model](examples/cosmx_lung_replicates/generative_multisample.md): three serial CosMx lung sections loaded as a collection, fitted with the generative model under pooled decisions, the corrected counts and expression profiles of every cell type written per section, and the cell states of every section before and after the correction.
+- [Neighbor influences across patients](examples/cosmx_lung_cohort/generative_cohort.md): eight CosMx lung sections of five patients grouped by patient from the data, corrected per patient, tested for the genes that rise in each cell type with each neighboring type, with the standard overview of the influences and the tumor cells followed across the sections, the floor set by serial sections, the influences every patient shares, a comparison between two patients and one influence checked against the raw counts.
 
 ### Python Examples
 
 - [Standalone Xenium pancreas tutorial](examples/xenium_pancreas_membrane_377_full/pancreas_python_standalone.ipynb): the pancreas dataset through the standalone Python API.
 - [SpatialData Xenium integration tutorial](examples/xenium_pancreas_membrane_377_full/pancreas_spatialdata_integration.ipynb): the same pancreas dataset through a SpatialData-first workflow.
 - [Standalone Xenium breast 5K tutorial](examples/xenium_breast_membrane_5k_full/breast_5k_python_standalone.ipynb): the same core workflow at 5K-panel scale.
+- [Multi-sample processing of two Xenium breast replicates](examples/xenium_breast_replicates/breast_replicates_multisample_python.ipynb): the same two-replicate workflow and diagnostics through the Python collection API.
+- [Replicate sections under the generative model](examples/cosmx_lung_replicates/generative_multisample.ipynb): the same three CosMx lung sections through the Python collection API, with the corrected profiles and the cell states before and after the correction; `prepare_cosmx_sections.py` turns the published flat files into bundles.
+- [Neighbor influences across patients](examples/cosmx_lung_cohort/generative_cohort.ipynb): the eight CosMx lung sections of five patients through the Python collection API, from the grouping by patient to the overview of influences and the comparison between patients with its floor.
 
 ## Documentation
 
@@ -160,6 +179,8 @@ notebooks.
 - [docs/scoring_methods.md](docs/scoring_methods.md): bridge, membrane, and coherence scoring definitions.
 - [docs/nmf_stability.md](docs/nmf_stability.md): the per-factor restart stability diagnostic.
 - [docs/audit.md](docs/audit.md): the admixture audit methodology and factorization/scoring comparisons.
+- [docs/multisample.md](docs/multisample.md): consensus factorization and pooled rules across samples.
+- [docs/outputs.md](docs/outputs.md): corrections as AnnData and SingleCellExperiment objects.
 - [docs/python-bindings.md](docs/python-bindings.md): Python interface and SpatialData integration overview.
 - [docs/python-batch.md](docs/python-batch.md): Python command-line batch workflow.
 

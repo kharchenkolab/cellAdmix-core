@@ -17,6 +17,16 @@
   sums / max(sum(sums), 1) * scale
 }
 
+# A character vector of labels named by cell id, from a named character
+# vector or factor (NA for cells without a label).
+.celladmix_cell_labels <- function(x, what) {
+  if (is.factor(x)) x <- stats::setNames(as.character(x), names(x))
+  if (!is.character(x) || is.null(names(x))) {
+    stop(what, " must be a character vector or factor of labels named by cell id")
+  }
+  x
+}
+
 .celladmix_audit_profiles <- function(counts, cell_types) {
   types <- sort(unique(cell_types[!is.na(cell_types)]))
   out <- sapply(types, function(t) {
@@ -39,6 +49,13 @@
   cand[order(contrast, profiles[cand, source], decreasing = TRUE)][
     seq_len(min(n_pool, length(cand)))]
 }
+
+# A pair's estimate is reliable when at least this many of its markers are at
+# least this many times higher in the source than in the target's cells with
+# no source neighbor; with fewer, the excess may be the target's own response
+# on genes both types express, and the coverage scaling multiplies it.
+.celladmix_specific_ratio <- 3
+.celladmix_min_specific_markers <- 3
 
 .celladmix_audit_pool_strict <- function(pool, profiles, source, baseline_cpm,
                                          baseline_frac = 0.05) {
@@ -182,8 +199,10 @@
 # target cells is disproportionate to the interface-local source profile is
 # more likely induced by proximity than transferred, and is excluded from
 # the panel (the panel is then filled from the remaining candidates in rank
-# order). The proportional expectation is a weighted regression of per-gene
-# excess on the profile, and the residual is standardized by counting noise
+# order). The proportional expectation is a regression of per-gene excess on
+# the profile, each gene weighted by the variance of its count expected under
+# the regression (a weight from the observed count would favor the genes that
+# fall below the proportion), and the residual is standardized by counting noise
 # plus a multiplicative profile-uncertainty term - without the latter, a
 # small relative deviation on a large transfer channel reaches an arbitrary
 # significance simply because the channel is large.
@@ -207,8 +226,13 @@
   excess <- as.numeric(m_exp - m_un / t_un * t_exp)
   var_count <- as.numeric(m_exp + (t_exp / t_un)^2 * m_un + 1)
   psi <- pmax(source_profile[genes], 0)
-  w <- 1 / var_count
-  slope <- max(sum(w * excess * psi) / max(sum(w * psi^2), 1e-12), 0)
+  ratio <- t_exp / t_un
+  reference <- as.numeric((ratio + ratio^2) * m_un + 1)
+  slope <- max(sum(excess) / max(sum(psi), 1e-12), 0)
+  for (i in seq_len(10L)) {
+    w <- 1 / (reference + slope * psi)
+    slope <- max(sum(w * excess * psi) / max(sum(w * psi^2), 1e-12), 0)
+  }
   expected <- slope * psi
   z <- (excess - expected) / sqrt(var_count + (profile_cv * expected)^2)
   sel <- z > z_min & excess > excess_min
@@ -301,14 +325,25 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
   names(native_markers) <- exposure$types
 
   pair_defs <- list()
+  skipped <- list()
+  skip <- function(source, target, reason, n_target, n_reference = NA_integer_, n_markers = NA_integer_)
+    skipped[[length(skipped) + 1L]] <<- data.frame(source = source, target = target, reason = reason,
+      n_target_cells = n_target, n_reference_cells = n_reference, n_markers = n_markers,
+      stringsAsFactors = FALSE)
   for (source in exposure$types) {
     for (target in setdiff(exposure$types, source)) {
       T_cells <- intersect(
         names(cell_types)[!is.na(cell_types) & cell_types == target],
         intersect(rownames(exposure$counts), colnames(counts)))
-      if (length(T_cells) < min_target_cells) next
+      if (length(T_cells) < min_target_cells) {
+        skip(source, target, "few target cells", length(T_cells))
+        next
+      }
       expo <- exposure$counts[T_cells, source]
-      if (sum(expo == 0) < min_reference_cells) next
+      if (sum(expo == 0) < min_reference_cells) {
+        skip(source, target, "few target cells without a source neighbor", length(T_cells), sum(expo == 0))
+        next
+      }
       baseline <- .celladmix_audit_pseudobulk(counts, T_cells[expo == 0])
       candidates <- .celladmix_audit_marker_pool(profiles, source, baseline,
         n_pool = 10L * n_pool)
@@ -318,7 +353,10 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
       screened <- .celladmix_audit_screen_panel(counts, candidates, T_cells,
         expo, totals, psi_interface, n_pool = n_pool)
       pool <- screened$pool
-      if (length(pool) < 3) next
+      if (length(pool) < 3) {
+        skip(source, target, "fewer than 3 markers", length(T_cells), sum(expo == 0), length(pool))
+        next
+      }
       strict <- .celladmix_audit_pool_strict(pool, profiles, source, baseline)
       bins <- .celladmix_audit_bins(expo)
       pool_counts <- .celladmix_audit_mcount(counts, pool, T_cells)
@@ -367,6 +405,9 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
         # marker-pool share of the source transcriptome: the extrapolation
         # factor from pool-demonstrated leakage to total admixture
         coverage = sum(profiles[pool, source]) / max(sum(profiles[, source]), 1),
+        # each marker's rate in the source over its rate in the target's
+        # cells with no source neighbor (the baseline the markers were ranked against)
+        marker_ratio = profiles[pool, source] / pmax(baseline[pool], 1e-9),
         target_molecules = sum(totals[T_cells]))
     }
   }
@@ -386,6 +427,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
   }
   CellAdmixAudit$new(cells = cells, pair_defs = pair_defs, counts = counts,
     totals = totals, cell_types = cell_types, native_markers = native_markers,
+    profiles = profiles, skipped = do.call(rbind, skipped),
     params = list(neighbor_k = neighbor_k, n_pool = n_pool, q_thresh = q_thresh,
       min_excess = min_excess))
 }
@@ -396,7 +438,18 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
 #' Holds per-cell-type-pair admixture-rate and admixed-molecule estimates
 #' (extrapolated from a conservative, directly measured marker-pool
 #' excess), plotting methods, and the `evaluate()` method that verifies a
-#' correction against the same measurements.
+#' correction against the same measurements. `exposure()` and `remaining()`
+#' return the tables behind `plot_exposure()` and `plot_remaining()`; given a
+#' correction, the exposure plot shades the band between the curves before
+#' and after it, the admixture the correction removed at each exposure level.
+#' `pairs()` lists every estimated pair, detected or not; `skipped_pairs()` the
+#' pairs not estimated, with the reason (too few target cells, too few target
+#' cells without a source neighbor, fewer than three markers);
+#' `detection_evidence()` the counts each pair's detection rests on, which
+#' several samples add up to a pooled test. `evaluate(correction, extra_pairs
+#' = ...)` also evaluates the given pairs the audit estimated but did not
+#' detect, reported with `detected = FALSE`, left out of the summary and shown
+#' in parentheses on the admixture map.
 #' @export
 CellAdmixAudit <- R6::R6Class(
   "CellAdmixAudit",
@@ -404,8 +457,10 @@ CellAdmixAudit <- R6::R6Class(
     params = NULL,
 
     initialize = function(cells, pair_defs, counts, totals, cell_types,
-                          native_markers, params = list()) {
+                          native_markers, params = list(), profiles = NULL,
+                          skipped = NULL) {
       self$params <- params
+      private$.skipped <- skipped
       private$.default_init <- "clusters"
       private$.cells <- cells
       private$.pair_defs <- pair_defs
@@ -413,6 +468,8 @@ CellAdmixAudit <- R6::R6Class(
       private$.totals <- totals
       private$.cell_types <- cell_types
       private$.native_markers <- native_markers
+      private$.profiles <- if (is.null(profiles))
+        .celladmix_audit_profiles(counts, cell_types) else profiles
     },
 
     pairs = function(detected_only = FALSE) {
@@ -443,6 +500,8 @@ CellAdmixAudit <- R6::R6Class(
           n_exposed = length(exposed), n_reference = sum(d$bins == "0"),
           n_markers = length(d$pool), n_strict = length(d$strict),
           n_induced = length(d$induced),
+          n_specific_markers = sum(d$marker_ratio >= .celladmix_specific_ratio),
+          reliable = sum(d$marker_ratio >= .celladmix_specific_ratio) >= .celladmix_min_specific_markers,
           stringsAsFactors = FALSE)
       }))
       rownames(out) <- NULL
@@ -455,11 +514,25 @@ CellAdmixAudit <- R6::R6Class(
     },
 
     fit_generative = function(init = NULL, n_programs = 4L, seed = 1L,
-                              num_threads = NULL, ...) {
+                              num_threads = NULL, verbose = FALSE,
+                              program_types = NULL, owner_types = NULL,
+                              decisions = NULL, ...) {
       # Fit the generative admixture model on the detected pairs: each
       # target cell's counts are decomposed into own expression, per-source
       # contamination, ambient background, and induced expression (see
-      # docs/generative.md). init selects the expression-program
+      # docs/generative.md). program_types (a character vector or factor of
+      # finer labels named by cell id, nested in the audit's types) makes
+      # the audit's types the source groups (exposure, bordering cells,
+      # profiles, owned genes, dose-response; the genes a group owns stay
+      # with the own expression of every finer label in it) while each
+      # finer label is a target with its own programs; each detected pair
+      # becomes one pair per finer label of its target, and the pair
+      # tables name the source by the audit's type and the target by the
+      # finer label. owner_types (labels named by cell id) sets the level
+      # at which genes are owned: a gene belongs to the label with its
+      # highest level, and a source or target owns it when its cells carry
+      # that label; the labels must nest with the sources' types in either
+      # direction. init selects the expression-program
       # initialization: an NMF fit uses its factor-labeled molecules (the
       # default for a fit-derived audit - the recommended configuration),
       # "clusters" derives programs by clustering each type's cells
@@ -467,7 +540,25 @@ CellAdmixAudit <- R6::R6Class(
       # dataset-derived audit), "pseudobulk" uses one pooled profile per
       # type, and a named list of programs-by-genes matrices (names =
       # cell types, columns = count-matrix genes) supplies explicit
-      # programs. Returns a CellAdmixGenerativeModel.
+      # programs. verbose = TRUE prints timestamped [INFO ...] progress
+      # lines while the fit runs: its stages, and per outer round and
+      # target type the dose prior, each expectation-maximization pass with
+      # its iteration count, log-likelihood and relative change, and the
+      # molecules attributed to contamination; within long loops at most one line every
+      # progress_interval_sec seconds (default 5). decisions (the
+      # decisions of other fits of the same tissue, as
+      # celladmix_pool_decisions() makes them) replaces the fit's own:
+      # its pairs are fitted, with their marker pools and strict genes,
+      # wherever the sample has both types, the owners it names replace
+      # the fit's gene ownership, the genes it grants to a pair's
+      # induced term are retained like the genes the pair's own screen
+      # selects, and a pair whose profile it carries is fitted with that
+      # profile in place of the one measured on the sample's bordering
+      # cells; the model carries the decisions it used as $decisions.
+      # owner_margin (an option of the fit, 1 by default) lets a gene be
+      # owned by two groups: when the group with the second-highest level
+      # reaches the highest divided by the margin, the gene is contested
+      # and untouchable in both. Returns a CellAdmixGenerativeModel.
       counts <- private$.counts
       cells <- colnames(counts)
       types <- sort(unique(private$.cell_types[!is.na(private$.cell_types)]))
@@ -479,17 +570,138 @@ CellAdmixAudit <- R6::R6Class(
       }
       codes <- type_code[as.character(private$.cell_types[cells])]
       codes[is.na(codes)] <- -1L
+      codes <- as.integer(codes)
 
+      source_codes <- NULL
+      source_names <- NULL
+      group_of <- list()
+      types_of_group <- list()
+      if (!is.null(program_types)) {
+        # the audit's types become the source groups; the finer labels the targets
+        fine_of <- .celladmix_cell_labels(program_types, "program_types")[cells]
+        labels <- sort(unique(fine_of[!is.na(fine_of)]))
+        if (!length(labels)) stop("program_types holds no label for the audit's cells")
+        fine_code <- stats::setNames(seq_along(labels) - 1L, labels)
+        source_codes <- codes
+        source_names <- as.character(types)
+        ok <- codes >= 0 & !is.na(fine_of)
+        members <- unique(data.frame(label = fine_of[ok], group = types[codes[ok] + 1L],
+          stringsAsFactors = FALSE))
+        spanning <- members$label[duplicated(members$label)]
+        if (length(spanning)) {
+          groups <- members$group[members$label == spanning[[1]]]
+          stop(sprintf(paste0("program_types label \"%s\" spans the audit types \"%s\" and \"%s\"; ",
+            "the labels must nest in the audit's types"), spanning[[1]], groups[[1]], groups[[2]]))
+        }
+        group_of <- as.list(stats::setNames(members$group, members$label))
+        types_of_group <- split(members$label, members$group)
+        codes <- ifelse(ok, unname(fine_code[ifelse(is.na(fine_of), labels[[1]], fine_of)]), -1L)
+        codes <- as.integer(codes)
+        types <- labels
+        type_code <- fine_code
+      }
+      owner_codes <- NULL
+      if (!is.null(owner_types)) {
+        own_of <- .celladmix_cell_labels(owner_types, "owner_types")[cells]
+        own_labels <- sort(unique(own_of[!is.na(own_of)]))
+        own_code <- stats::setNames(seq_along(own_labels) - 1L, own_labels)
+        owner_codes <- ifelse(codes >= 0 & !is.na(own_of),
+          unname(own_code[ifelse(is.na(own_of), own_labels[[1]], own_of)]), -1L)
+        owner_codes <- as.integer(owner_codes)
+        if (any(owner_codes[codes >= 0] < 0)) {
+          stop("owner_types must label every cell of the audit's types")
+        }
+      }
+
+      gene_names <- rownames(counts)
+      source_level <- if (is.null(program_types)) as.character(types) else source_names
+      if (is.null(decisions)) {
+        own_pairs <- lapply(Filter(function(d) d$detected, private$.pair_defs), function(d) {
+          list(source = d$source, target = d$target, pool = d$pool, strict = d$strict)
+        })
+      } else {
+        # the given pairs, wherever the sample has both types; genes by name
+        if (!inherits(decisions, "celladmix_decisions")) {
+          stop("decisions must be a celladmix_decisions object (a model's $decisions or celladmix_pool_decisions())")
+        }
+        own_pairs <- lapply(seq_len(nrow(decisions$pairs)), function(i) {
+          list(source = decisions$pairs$source[[i]], target = decisions$pairs$target[[i]],
+            pool = intersect(decisions$pairs$pool[[i]], gene_names),
+            strict = intersect(decisions$pairs$strict[[i]], gene_names))
+        })
+      }
+      given_profiles <- list()
+      if (!is.null(decisions) && length(decisions$profiles)) {
+        for (key in names(decisions$profiles)) {
+          v <- decisions$profiles[[key]][gene_names]
+          v[is.na(v)] <- 0
+          given_profiles[[key]] <- as.numeric(v)
+        }
+      }
+      grants <- list()
+      if (!is.null(decisions) && nrow(decisions$induced)) {
+        ok <- decisions$induced$gene %in% gene_names
+        grants <- split(match(decisions$induced$gene[ok], gene_names) - 1L,
+          paste(decisions$induced$source[ok], decisions$induced$target[ok], sep = "\r"))
+      }
       pair_specs <- list()
       pair_names <- list()
-      for (d in private$.pair_defs) {
-        if (!d$detected) next
-        pair_specs[[length(pair_specs) + 1]] <- list(
+      for (d in own_pairs) {
+        if (!(d$source %in% source_level) || length(d$pool) < 1) next
+        if (!is.null(program_types)) {
+          src <- match(d$source, source_names) - 1L
+          targets <- if (d$target %in% names(type_code)) d$target else sort(types_of_group[[d$target]])
+          for (lab in targets) {
+            spec <- list(
+              source_type = src,
+              target_type = unname(type_code[[lab]]),
+              pool = match(d$pool, gene_names) - 1L,
+              strict = match(d$strict, gene_names) - 1L)
+            key <- paste(d$source, lab, sep = "\r")
+            if (!is.null(grants[[key]])) spec$induced_grant <- sort(unique(grants[[key]]))
+            pkey <- paste(d$source, lab, sep = " -> ")
+            if (!is.null(given_profiles[[pkey]])) spec$profile <- given_profiles[[pkey]]
+            pair_specs[[length(pair_specs) + 1]] <- spec
+            pair_names[[length(pair_names) + 1]] <- c(d$source, lab)
+          }
+          next
+        }
+        if (!(d$target %in% names(type_code))) next
+        spec <- list(
           source_type = unname(type_code[[d$source]]),
           target_type = unname(type_code[[d$target]]),
-          pool = match(d$pool, rownames(counts)) - 1L,
-          strict = match(d$strict, rownames(counts)) - 1L)
+          pool = match(d$pool, gene_names) - 1L,
+          strict = match(d$strict, gene_names) - 1L)
+        key <- paste(d$source, d$target, sep = "\r")
+        if (!is.null(grants[[key]])) spec$induced_grant <- sort(unique(grants[[key]]))
+        pkey <- paste(d$source, d$target, sep = " -> ")
+        if (!is.null(given_profiles[[pkey]])) spec$profile <- given_profiles[[pkey]]
+        pair_specs[[length(pair_specs) + 1]] <- spec
         pair_names[[length(pair_names) + 1]] <- c(d$source, d$target)
+      }
+      if (!is.null(decisions) && !length(pair_specs)) {
+        stop("none of the given pairs can be fitted on this sample: no pair has both its types here")
+      }
+      # the ownership level: the owner_types labels, else the sources' types
+      if (!is.null(owner_types)) {
+        owner_level <- own_labels
+        owner_labels <- stats::setNames(ifelse(codes >= 0, own_of, NA_character_), cells)
+      } else {
+        owner_level <- source_level
+        src_code <- if (is.null(program_types)) codes else source_codes
+        owner_labels <- stats::setNames(ifelse(src_code >= 0, owner_level[pmax(src_code, 0L) + 1L], NA_character_), cells)
+      }
+      owner_labels <- owner_labels[!is.na(owner_labels)]
+      gene_owner <- NULL
+      gene_owner2 <- NULL
+      if (!is.null(decisions) && length(decisions$owners)) {
+        to_codes <- function(given) {
+          codes <- ifelse(is.na(given), -1L, match(given, owner_level) - 1L)
+          codes[is.na(codes)] <- -1L
+          as.integer(codes)
+        }
+        gene_owner <- to_codes(decisions$owners[gene_names])
+        gene_owner2 <- to_codes(if (is.null(decisions$owners2)) rep(NA_character_, length(gene_names)) else decisions$owners2[gene_names])
       }
 
       # Resolve the initialization.
@@ -537,6 +749,21 @@ CellAdmixAudit <- R6::R6Class(
       options$init_mode <- init_mode
       options$n_programs <- as.integer(n_programs)
       options$seed <- as.integer(seed)
+      options$verbose <- isTRUE(verbose)
+      options$type_names <- as.character(types)
+      if (!is.null(source_codes)) {
+        options$source_codes <- as.integer(source_codes)
+        options$n_source_types <- length(source_names)
+        options$source_names <- source_names
+      }
+      if (!is.null(owner_codes)) {
+        options$owner_codes <- as.integer(owner_codes)
+        options$n_owner_types <- length(own_labels)
+      }
+      if (!is.null(gene_owner)) {
+        options$gene_owner <- gene_owner
+        options$gene_owner2 <- gene_owner2
+      }
       if (!is.null(num_threads)) options$num_threads <- num_threads
 
       res <- .celladmix_fit_generative(
@@ -587,7 +814,73 @@ CellAdmixAudit <- R6::R6Class(
         removed_molecules_expected = res$pairs$posterior_molecules,
         induced_molecules = res$pairs$induced_molecules,
         mean_dose_exposed = res$pairs$mean_dose_exposed,
+        prior_unexposed_molecules = res$pairs$prior_unexposed_molecules,
+        cross_attributed_molecules = res$pairs$cross_attributed_molecules,
+        prior_strength = res$pairs$prior_strength,
+        nuclear_share = res$pairs$nuclear_share,
         stringsAsFactors = FALSE)
+
+      # the fitted components, for the model's expectation per cell and gene
+      n_genes <- nrow(counts)
+      programs <- list(); weights <- list(); cells_of <- list(); ambient_profile <- list()
+      for (ti in seq_along(types)) {
+        progs <- res$type_programs[[ti]]
+        if (!length(progs)) next
+        t <- types[[ti]]
+        programs[[t]] <- matrix(progs, ncol = n_genes, byrow = TRUE)
+        cols <- which(codes == ti - 1L)
+        cells_of[[t]] <- cols
+        weights[[t]] <- do.call(rbind, lapply(res$cell_weights[cols], as.numeric))
+        ambient_profile[[t]] <- as.numeric(res$type_ambient_profile[[ti]])
+      }
+      pair_profile <- list(); pair_induced_profile <- list(); pair_st <- list()
+      for (j in seq_along(pair_specs)) {
+        if (!length(res$pair_profile[[j]])) next
+        key <- paste(pair_source[[j]], pair_target[[j]], sep = " -> ")
+        pair_profile[[key]] <- as.numeric(res$pair_profile[[j]])
+        pair_induced_profile[[key]] <- as.numeric(res$pair_induced_profile[[j]])
+        pair_st[[key]] <- c(pair_source[[j]], pair_target[[j]])
+      }
+      components <- list(programs = programs, weights = weights, cells_of = cells_of,
+        ambient_profile = ambient_profile, ambient_scale = as.numeric(res$ambient_scale),
+        pair_profile = pair_profile, pair_induced_profile = pair_induced_profile,
+        pair_st = pair_st, floor_total = options$floor_total %||% 0.002,
+        neighbor_k = as.integer(options$neighbor_k), cell_table = cell_tbl,
+        annotation = private$.cell_types)
+
+      # source types with nearly the same expression profile
+      src_names <- if (is.null(source_names)) as.character(types) else source_names
+      close_types <- data.frame(
+        type_a = src_names[res$close_types$type_a + 1L],
+        type_b = src_names[res$close_types$type_b + 1L],
+        tv_distance = as.numeric(res$close_types$tv_distance),
+        stringsAsFactors = FALSE)
+      if (nrow(close_types) > 0) {
+        warning(sprintf(paste0(
+          "%d pair(s) of source types have nearly the same expression profile: %s. ",
+          "Either they are two labels of one cell type, which should be merged, or one of them ",
+          "consists largely of the other's material; the fit treats each one's material in the ",
+          "other as contamination. See $close_types."),
+          nrow(close_types),
+          paste(sprintf("%s and %s (%.3f)", close_types$type_a, close_types$type_b, close_types$tv_distance),
+                collapse = "; ")), call. = FALSE)
+      }
+
+      # the decisions the fit used: the pairs with their gene sets, the
+      # ownership the core applied, and the genes its screen selected
+      used_owner <- as.integer(res$gene_owner)
+      owners <- stats::setNames(ifelse(used_owner >= 0 & used_owner < length(owner_level),
+        owner_level[pmax(used_owner, 0L) + 1L], NA_character_), gene_names)
+      used_owner2 <- as.integer(res$gene_owner2)
+      owners2 <- stats::setNames(ifelse(used_owner2 >= 0 & used_owner2 < length(owner_level),
+        owner_level[pmax(used_owner2, 0L) + 1L], NA_character_), gene_names)
+      used_pairs <- data.frame(source = pair_source, target = pair_target, stringsAsFactors = FALSE)
+      used_pairs$pool <- lapply(pair_specs, function(sp) gene_names[sp$pool + 1L])
+      used_pairs$strict <- lapply(pair_specs, function(sp) gene_names[sp$strict + 1L])
+      used_pairs$samples <- replicate(nrow(used_pairs), character(0), simplify = FALSE)
+      used_induced <- induced[, c("source", "target", "gene"), drop = FALSE]
+      used_induced$samples <- replicate(nrow(used_induced), character(0), simplify = FALSE)
+      used <- .celladmix_decisions(used_pairs, owners, used_induced, owners2 = owners2)
 
       CellAdmixGenerativeModel$new(
         counts = counts, removed = res$removed,
@@ -595,7 +888,10 @@ CellAdmixAudit <- R6::R6Class(
         pairs = pairs_summary, induced = induced, composition = composition,
         n_programs = stats::setNames(res$n_programs_used, types),
         whole_cell_profiles = isTRUE(res$whole_cell_profiles),
-        init = init_label, cell_types = private$.cell_types)
+        init = init_label, cell_types = private$.cell_types,
+        components = components, close_types = close_types, group_of = group_of,
+        decisions = used, owner_labels = owner_labels,
+        num_threads = if (is.null(num_threads)) 1L else as.integer(num_threads))
     },
 
     correct_generative = function(name = "generative", ...) {
@@ -611,45 +907,81 @@ CellAdmixAudit <- R6::R6Class(
         induced_stats = d$induced_stats)
     },
 
+    detection_evidence = function() {
+      # Per estimated pair, the evidence its detection rests on: the marker
+      # molecules in target cells with a source neighbor, the number
+      # expected there at the rate of the cells without one, and the
+      # exposure-gradient excess, with the pair's marker pool and strict
+      # genes. The evidence of several samples adds up to one pooled test
+      # (the collection's fit_generative(), detect_over).
+      rows <- lapply(private$.pair_defs, function(d) {
+        r0 <- d$rates$rate[d$rates$bin == "0"]
+        exposed <- d$rates[d$rates$bin != "0", , drop = FALSE]
+        out <- data.frame(source = d$source, target = d$target, detected = d$detected,
+          markers = sum(exposed$markers),
+          expected = if (length(r0)) r0 * sum(exposed$totals) else 0,
+          excess = d$excess_gradient, stringsAsFactors = FALSE)
+        out$pool <- list(d$pool)
+        out$strict <- list(d$strict)
+        out
+      })
+      if (!length(rows)) {
+        out <- data.frame(source = character(), target = character(), detected = logical(),
+          markers = numeric(), expected = numeric(), excess = numeric(), stringsAsFactors = FALSE)
+        out$pool <- list(); out$strict <- list()
+        return(out)
+      }
+      out <- do.call(rbind, rows)
+      rownames(out) <- NULL
+      out
+    },
+
+    skipped_pairs = function() {
+      # The source-target pairs the audit could not estimate, with the
+      # reason: too few target cells, too few target cells without a
+      # source neighbor to measure the reference level, or fewer than three
+      # markers left after screening.
+      private$.skipped %||% data.frame(source = character(), target = character(),
+        reason = character(), n_target_cells = integer(), n_reference_cells = integer(),
+        n_markers = integer(), stringsAsFactors = FALSE)
+    },
+
     plot_map = function(value = c("rate", "molecules"), detected_only = TRUE) {
       .celladmix_require_ggplot2()
       value <- match.arg(value)
-      df <- self$pairs()
-      if (detected_only) df <- df[df$detected, , drop = FALSE]
-      if (!nrow(df)) {
+      df <- self$pairs(detected_only = detected_only)
+      if (is.null(df) || !nrow(df)) {
         return(.celladmix_empty_plot("No detected admixture pairs"))
       }
-      if (value == "rate") {
-        df$fill <- 100 * df$rate
-        df$label <- sprintf("%.1f", 100 * df$rate)
-        legend_name <- "% of target-type\nmolecules"
-        subtitle <- "estimated admixture rate: molecules leaked from source,\nas % of the target type's molecules"
-      } else {
-        df$fill <- df$admixed_molecules
-        df$label <- ifelse(df$admixed_molecules >= 1000,
-          sprintf("%.0fk", df$admixed_molecules / 1000),
-          sprintf("%d", df$admixed_molecules))
-        legend_name <- "admixed\nmolecules"
-        subtitle <- "cell text: estimated admixed molecules"
-      }
-      ggplot2::ggplot(df, ggplot2::aes(x = target, y = source, fill = fill)) +
-        ggplot2::geom_tile(color = "white", linewidth = 0.4) +
-        ggplot2::geom_text(ggplot2::aes(label = label), size = 2.8) +
-        ggplot2::scale_fill_gradient(low = "#fff5eb", high = "#d94801",
-          name = legend_name) +
-        ggplot2::labs(x = "target cell type", y = "source cell type",
-          title = "Estimated admixture by cell-type pair",
-          subtitle = subtitle) +
-        ggplot2::theme_minimal(base_size = 10) +
-        ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 40, hjust = 1),
-          panel.grid = ggplot2::element_blank(),
-          panel.border = ggplot2::element_rect(fill = NA, color = "grey35",
-            linewidth = 0.35))
+      .celladmix_plot_pair_maps(data.frame(source = df$source, target = df$target,
+        fill = if (value == "rate") 100 * df$rate else df$admixed_molecules,
+        reliable = df$reliable, stringsAsFactors = FALSE), value)
     },
 
-    plot_exposure = function(source = NULL, target = NULL, correction = NULL,
-                             strict = TRUE) {
-      .celladmix_require_ggplot2()
+    type_profiles_counts = function() {
+      # The audit's count matrix (genes x cells) and each cell's type (NA
+      # for the untyped), for analyses over several audits.
+      ct <- private$.cell_types[colnames(private$.counts)]
+      ct[ct == "None"] <- NA_character_
+      list(counts = private$.counts, cell_types = stats::setNames(unname(ct), colnames(private$.counts)))
+    },
+
+    plot_annotation_tree = function(labels = NULL, levels = NULL, ...) {
+      # The audit's cell types (or the given labels, for instance the finer
+      # labels of a two-level fit) arranged by the distance between their
+      # pooled expression profiles, with the sets of labels the admixture
+      # model cannot tell apart; see celladmix_plot_annotation_tree().
+      celladmix_plot_annotation_tree(private$.counts,
+        labels %||% private$.cell_types, levels = levels, ...)
+    },
+
+    exposure = function(source = NULL, target = NULL, correction = NULL, strict = TRUE) {
+      # The table drawn by plot_exposure(): per exposure bin (source-type cells
+      # among the nearest neighbors), the admixture-marker rate with its 95%
+      # interval, before and, given a correction, after it. Without a pair the
+      # rates are each detected pair's excess over its own ambient reference,
+      # pooled; for one pair they are the raw rates, with the pair's ambient
+      # reference rate and kind in `reference_rate` and `reference_kind`.
       counts_after <- if (!is.null(correction)) correction$counts() else NULL
       if (is.null(source) != is.null(target)) {
         stop("Provide both source and target, or neither for the cumulative view")
@@ -708,61 +1040,33 @@ CellAdmixAudit <- R6::R6Class(
       df <- build(private$.counts, "before")
       if (!is.null(counts_after)) {
         df <- rbind(df, build(counts_after, "after cleanup"))
-        df$state <- factor(df$state, levels = c("before", "after cleanup"))
       }
+      df$state <- factor(df$state, levels = c("before", "after cleanup"))
       df$bin <- factor(df$bin, levels = c("0", "1", "2", "3+"))
-      r0 <- df$rate[df$bin == "0" & df$state == "before"]
-      r_ref <- if (!pooled) {
+      if (!pooled) {
         d <- private$.pair(source, target)
         genes <- if (strict && length(d$strict) >= 2) d$strict else d$pool
         counts_g <- .celladmix_audit_mcount(private$.counts, genes, d$T_cells)
-        sum(counts_g[d$ref_mask]) /
+        df$reference_rate <- sum(counts_g[d$ref_mask]) /
           max(sum(private$.totals[d$T_cells][d$ref_mask]), 1)
-      } else NA_real_
-      title <- if (pooled) {
-        "Admixture exposure profile (pooled over detected pairs)"
-      } else {
-        sprintf("%s → %s", source, target)
+        df$reference_kind <- d$reference_kind
       }
-      ylab <- if (pooled) {
-        "excess admixture-marker rate over pair ambient reference\n(per 1,000 molecules)"
-      } else {
-        "admixture-marker rate (per 1,000 molecules)"
-      }
-      subtitle <- if (pooled) {
-        "each pair's excess over its own ambient reference, pooled;\nerror bars: 95% intervals"
-      } else {
-        paste0("error bars: 95% Poisson intervals (often narrower than the symbols);\n",
-          "dotted: zero-neighbor rate; dashed: ambient reference (",
-          private$.pair(source, target)$reference_kind, ")")
-      }
-      cols <- c("before" = "#c0392b", "after cleanup" = "#2980b9")
-      p <- ggplot2::ggplot(df, ggplot2::aes(x = bin, group = state)) +
-        ggplot2::geom_ribbon(ggplot2::aes(ymin = rate_lo * 1e3, ymax = rate_hi * 1e3,
-          fill = state), alpha = 0.25) +
-        ggplot2::geom_errorbar(ggplot2::aes(ymin = rate_lo * 1e3,
-          ymax = rate_hi * 1e3, color = state), width = 0.12, linewidth = 0.4) +
-        ggplot2::geom_line(ggplot2::aes(y = rate * 1e3, color = state)) +
-        ggplot2::geom_point(ggplot2::aes(y = rate * 1e3, color = state), size = 1.8)
-      if (!pooled) {
-        p <- p + ggplot2::geom_hline(yintercept = r0 * 1e3, linetype = "dotted",
-          color = "grey40") +
-          ggplot2::geom_hline(yintercept = r_ref * 1e3, linetype = "dashed",
-            color = "grey25")
-      }
-      p +
-        ggplot2::scale_color_manual(values = cols, name = NULL) +
-        ggplot2::scale_fill_manual(values = cols, name = NULL) +
-        ggplot2::labs(x = "source-type cells among nearest neighbors",
-          y = ylab,
-          title = title,
-          subtitle = subtitle) +
-        ggplot2::theme_classic(base_size = 10) +
-        ggplot2::theme(legend.position = if (is.null(counts_after)) "none" else "bottom")
+      rownames(df) <- NULL
+      df
     },
 
-    plot_remaining = function(corrections = list()) {
+    plot_exposure = function(source = NULL, target = NULL, correction = NULL,
+                             strict = TRUE) {
       .celladmix_require_ggplot2()
+      .celladmix_plot_exposure(
+        self$exposure(source, target, correction = correction, strict = strict),
+        pooled = is.null(source), source = source, target = target)
+    },
+
+    remaining = function(corrections = list()) {
+      # The table drawn by plot_remaining(): the estimated admixture of the
+      # dataset, as % of all molecules before any correction, uncorrected and
+      # after each given correction, with 95% intervals.
       if (length(corrections) && is.null(names(corrections))) {
         stop("corrections must be a named list, e.g. list(membrane = corr)")
       }
@@ -789,22 +1093,19 @@ CellAdmixAudit <- R6::R6Class(
       states <- c(list(uncorrected = private$.counts),
         lapply(corrections, function(x) x$counts()))
       est <- t(vapply(states, state_excess, c(excess = 0, sd = 0)))
-      # fixed denominator: all molecules before correction, so bars read as
-      # the estimated admixed fraction of the dataset's molecules
+      # fixed denominator: all molecules before correction, so the values read
+      # as the estimated admixed fraction of the dataset's molecules
       denom <- max(sum(private$.totals), 1)
-      df <- data.frame(state = factor(rownames(est), levels = rownames(est)),
-        y = est[, "excess"] / denom,
-        lo = pmax(est[, "excess"] - 1.96 * est[, "sd"], 0) / denom,
-        hi = (est[, "excess"] + 1.96 * est[, "sd"]) / denom)
-      ggplot2::ggplot(df, ggplot2::aes(x = state, y = 100 * y)) +
-        ggplot2::geom_col(fill = "#34495e", width = 0.6, alpha = 0.9) +
-        ggplot2::geom_errorbar(ggplot2::aes(ymin = 100 * lo, ymax = 100 * hi),
-          width = 0.15, linewidth = 0.4) +
-        ggplot2::labs(x = NULL,
-          y = "estimated admixture (% of all molecules)",
-          title = "Remaining admixture by correction",
-          subtitle = "estimate over detected cell-type pairs;\nerror bars: 95% intervals") +
-        ggplot2::theme_classic(base_size = 10)
+      data.frame(state = rownames(est),
+        estimate = 100 * est[, "excess"] / denom,
+        lo = 100 * pmax(est[, "excess"] - 1.96 * est[, "sd"], 0) / denom,
+        hi = 100 * (est[, "excess"] + 1.96 * est[, "sd"]) / denom,
+        stringsAsFactors = FALSE, row.names = NULL)
+    },
+
+    plot_remaining = function(corrections = list()) {
+      .celladmix_require_ggplot2()
+      .celladmix_plot_remaining(self$remaining(corrections))
     },
 
     plot_reference = function(source, target) {
@@ -834,11 +1135,18 @@ CellAdmixAudit <- R6::R6Class(
         ggplot2::theme_classic(base_size = 10)
     },
 
-    evaluate = function(correction, warn_uncovered = TRUE) {
+    evaluate = function(correction, warn_uncovered = TRUE,
+                        yardstick_min_molecules = 200, extra_pairs = NULL) {
+      # extra_pairs (a data frame with source and target) adds pairs the
+      # audit estimated but did not detect, such as the pairs a group's
+      # correction fitted because other samples detected them; they are
+      # reported with detected = FALSE and left out of the summary.
       counts_after <- correction$counts()
+      extra <- if (is.null(extra_pairs) || !nrow(extra_pairs)) character() else
+        paste(extra_pairs$source, extra_pairs$target, sep = "\r")
       rows <- list()
       for (d in private$.pair_defs) {
-        if (!d$detected) next
+        if (!d$detected && !(paste(d$source, d$target, sep = "\r") %in% extra)) next
         totals_T <- private$.totals[d$T_cells]
         ref_of <- function(counts_g) {
           sum(counts_g[d$ref_mask]) / max(sum(totals_T[d$ref_mask]), 1)
@@ -860,10 +1168,13 @@ CellAdmixAudit <- R6::R6Class(
           admixed_molecules = round(d$excess / d$coverage),
           excess = round(d$excess), excess_strict = round(d$excess_strict),
           sensitivity = power_vs_ref(d$pool, d$rates, d$reference_rate),
-          sensitivity_strict = sens_strict,
+          sensitivity_strict = sens_strict, detected = d$detected,
           stringsAsFactors = FALSE)
       }
-      pairs <- do.call(rbind, rows)
+      pairs <- if (length(rows)) do.call(rbind, rows) else data.frame(
+        source = character(), target = character(), admixed_molecules = numeric(),
+        excess = numeric(), excess_strict = numeric(), sensitivity = numeric(),
+        sensitivity_strict = numeric(), detected = logical(), stringsAsFactors = FALSE)
       rownames(pairs) <- NULL
       fr <- do.call(rbind, lapply(names(private$.native_markers), function(t) {
         tc <- names(private$.cell_types)[!is.na(private$.cell_types) &
@@ -886,7 +1197,7 @@ CellAdmixAudit <- R6::R6Class(
         # Warn from the measured removal, not from the rule list: ensemble
         # members can remove molecules for pairs absent from the primary
         # rules, and rules can exist yet remove nothing.
-        missed <- pairs[!is.na(pairs$sensitivity) & pairs$sensitivity < 0.2 &
+        missed <- pairs[pairs$detected & !is.na(pairs$sensitivity) & pairs$sensitivity < 0.2 &
           pairs$excess >= self$params$min_excess * 5, , drop = FALSE]
         for (i in seq_len(nrow(missed))) {
           warning(sprintf(paste0(
@@ -897,15 +1208,70 @@ CellAdmixAudit <- R6::R6Class(
             missed$source[[i]], missed$target[[i]]), call. = FALSE)
         }
       }
+      yardstick_genes <- private$.yardstick_genes(counts_after,
+        yardstick_min_molecules)
       CellAdmixCleanupReport$new(audit = self, correction = correction,
-        pairs = pairs, false_removal = fr)
+        pairs = pairs, false_removal = fr,
+        yardstick = .celladmix_audit_yardstick_by_type(yardstick_genes),
+        yardstick_genes = yardstick_genes)
     }
   ),
   private = list(
     .cells = NULL,
     .default_init = "clusters",
-    .pair_defs = NULL, .counts = NULL, .totals = NULL,
-    .cell_types = NULL, .native_markers = NULL,
+    .pair_defs = NULL, .skipped = NULL, .counts = NULL, .totals = NULL,
+    .cell_types = NULL, .native_markers = NULL, .profiles = NULL,
+    # Per cell type and gene: the share of the gene's content in the
+    # type's cells above its level in the type's reference cells for the
+    # class that sheds the gene (the audited pair's reference stratum, out
+    # of reach of transfer from that class), and the share the correction
+    # removed. A gene's shedding class is the other type expressing it
+    # most; genes whose shedding class has no audited pair into the type,
+    # or with fewer than min_molecules molecules in it, are left out.
+    .yardstick_genes = function(counts_after, min_molecules = 200) {
+      counts <- private$.counts
+      profiles <- private$.profiles
+      types <- colnames(profiles)
+      empty <- data.frame(cell_type = character(), gene = character(),
+        shedding_type = character(), molecules = numeric(),
+        excess_share = numeric(), removed_share = numeric(),
+        stringsAsFactors = FALSE)
+      rows <- list()
+      for (t in types) {
+        defs <- Filter(function(d) d$target == t, private$.pair_defs)
+        if (!length(defs)) next
+        T_cells <- defs[[1]]$T_cells
+        tot <- private$.totals[T_cells]
+        total <- sum(tot)
+        content <- Matrix::rowSums(counts[, T_cells, drop = FALSE])
+        kept <- stats::setNames(rep(0, nrow(counts)), rownames(counts))
+        common_g <- intersect(rownames(counts), rownames(counts_after))
+        common_c <- intersect(T_cells, colnames(counts_after))
+        kept[common_g] <- Matrix::rowSums(
+          counts_after[common_g, common_c, drop = FALSE])
+        others <- setdiff(types, t)
+        shedding <- others[max.col(profiles[, others, drop = FALSE],
+          ties.method = "first")]
+        for (d in defs) {
+          mask <- d$ref_mask
+          far_total <- sum(tot[mask])
+          genes <- which(shedding == d$source & content >= min_molecules)
+          if (far_total <= 0 || !length(genes)) next
+          far <- Matrix::rowSums(counts[, T_cells[mask], drop = FALSE])
+          expected_own <- far[genes] / far_total * total
+          rows[[length(rows) + 1]] <- data.frame(cell_type = t,
+            gene = rownames(counts)[genes], shedding_type = d$source,
+            molecules = as.numeric(content[genes]),
+            excess_share = pmin(pmax(1 - expected_own / content[genes], 0), 1),
+            removed_share = 1 - as.numeric(kept[genes]) / as.numeric(content[genes]),
+            stringsAsFactors = FALSE)
+        }
+      }
+      if (!length(rows)) return(empty)
+      out <- do.call(rbind, rows)
+      rownames(out) <- NULL
+      out
+    },
     .pair = function(source, target) {
       d <- private$.pair_defs[[paste(source, target, sep = " -> ")]]
       if (is.null(d)) {
@@ -917,11 +1283,38 @@ CellAdmixAudit <- R6::R6Class(
   )
 )
 
+# The excess yardstick per cell type: molecule-weighted excess and removed
+# shares over the type's genes, the mean absolute deviation of removal from
+# excess, and a row over all types.
+.celladmix_audit_yardstick_by_type <- function(genes) {
+  empty <- data.frame(cell_type = character(), genes = integer(),
+    molecules = numeric(), excess_share = numeric(), removed_share = numeric(),
+    deviation = numeric(), stringsAsFactors = FALSE)
+  if (!nrow(genes)) return(empty)
+  one <- function(t, d) {
+    w <- d$molecules
+    data.frame(cell_type = t, genes = nrow(d), molecules = sum(w),
+      excess_share = sum(d$excess_share * w) / sum(w),
+      removed_share = sum(d$removed_share * w) / sum(w),
+      deviation = sum(abs(d$removed_share - d$excess_share) * w) / sum(w),
+      stringsAsFactors = FALSE)
+  }
+  by_type <- lapply(split(genes, genes$cell_type), function(d) one(d$cell_type[[1]], d))
+  out <- rbind(do.call(rbind, by_type), one("all", genes))
+  rownames(out) <- NULL
+  out
+}
+
 #' Cleanup Verification Report
 #'
 #' Created by `audit$evaluate(correction)`: per-pair cleanup sensitivity
-#' against the audit's leakage estimates, plus own-marker false-removal
-#' rates per cell type.
+#' against the audit's leakage estimates, own-marker false-removal rates
+#' per cell type, and the excess yardstick (`yardstick()`, per cell type;
+#' `yardstick_genes()`, gene by gene). `plot_map()` draws the audit's
+#' admixture map before the correction next to the admixture that remains
+#' after it, on one color scale; a pair's remaining admixture is its
+#' estimate times the share of its exposure-linked excess the correction
+#' left.
 #' @export
 CellAdmixCleanupReport <- R6::R6Class(
   "CellAdmixCleanupReport",
@@ -929,19 +1322,34 @@ CellAdmixCleanupReport <- R6::R6Class(
     audit = NULL,
     correction = NULL,
 
-    initialize = function(audit, correction, pairs, false_removal) {
+    initialize = function(audit, correction, pairs, false_removal,
+                          yardstick = NULL, yardstick_genes = NULL) {
       self$audit <- audit
       self$correction <- correction
       private$.pairs <- pairs
       private$.false_removal <- false_removal
+      private$.yardstick_genes <- if (is.null(yardstick_genes))
+        data.frame() else yardstick_genes
+      private$.yardstick <- if (is.null(yardstick))
+        .celladmix_audit_yardstick_by_type(private$.yardstick_genes) else yardstick
     },
 
     pairs = function() private$.pairs,
     false_removal = function() private$.false_removal,
+    # The excess yardstick per cell type and over all: for the genes shed
+    # into the type by its audited sources, the molecule-weighted share of
+    # their content above the level in the type's reference cells (what a
+    # correction should at least remove), the share the correction removed,
+    # and the mean absolute deviation between the two.
+    yardstick = function() private$.yardstick,
+    yardstick_genes = function() private$.yardstick_genes,
 
     summary = function() {
       p <- private$.pairs
+      if (!is.null(p$detected)) p <- p[p$detected, , drop = FALSE]
       fr <- private$.false_removal
+      y <- private$.yardstick
+      y_all <- if (nrow(y)) y[y$cell_type == "all", , drop = FALSE] else y
       total <- sum(p$admixed_molecules)
       removed <- sum(p$admixed_molecules * pmax(p$sensitivity, 0), na.rm = TRUE)
       list(
@@ -951,8 +1359,18 @@ CellAdmixCleanupReport <- R6::R6Class(
         median_pair_sensitivity = stats::median(p$sensitivity, na.rm = TRUE),
         own_marker_false_removal = sum(fr$false_removal * fr$own_marker_molecules) /
           max(sum(fr$own_marker_molecules), 1),
-        worst_false_removal = fr$cell_type[which.max(fr$false_removal)]
+        worst_false_removal = fr$cell_type[which.max(fr$false_removal)],
+        yardstick_excess_share = if (nrow(y_all)) y_all$excess_share[[1]] else NA_real_,
+        yardstick_removed_share = if (nrow(y_all)) y_all$removed_share[[1]] else NA_real_,
+        yardstick_deviation = if (nrow(y_all)) y_all$deviation[[1]] else NA_real_
       )
+    },
+
+    plot_map = function(value = c("rate", "molecules")) {
+      .celladmix_require_ggplot2()
+      value <- match.arg(value)
+      .celladmix_plot_pair_maps(.celladmix_cleanup_map_frame(self, value), value,
+        subtitle_suffix = ", before and after the correction")
     },
 
     plot_cleanup = function() {
@@ -976,10 +1394,197 @@ CellAdmixCleanupReport <- R6::R6Class(
         ggplot2::theme_classic(base_size = 9)
     }
   ),
-  private = list(.pairs = NULL, .false_removal = NULL)
+  private = list(.pairs = NULL, .false_removal = NULL, .yardstick = NULL,
+    .yardstick_genes = NULL)
 )
 
 scales_comma <- function(x) format(x, big.mark = ",", scientific = FALSE)
+
+# The exposure profile drawn by plot_exposure(): the before curve, the after
+# curve when present with the band between the two (the admixture the
+# correction removed), 95% error bars, and for one pair its zero-neighbor and
+# ambient reference lines. A `sample` column in `df` gives one panel per sample.
+.celladmix_plot_exposure <- function(df, pooled, source = NULL, target = NULL, ncol = NULL) {
+  by_sample <- "sample" %in% names(df)
+  keys <- if (by_sample) "sample" else character()
+  has_after <- "after cleanup" %in% as.character(df$state)
+  band <- NULL
+  if (has_after) {
+    before <- df[df$state == "before", c(keys, "bin", "rate"), drop = FALSE]
+    after <- df[df$state == "after cleanup", c(keys, "bin", "rate"), drop = FALSE]
+    band <- merge(before, after, by = c(keys, "bin"), suffixes = c("_before", "_after"))
+    band$lower <- pmin(band$rate_before, band$rate_after)
+    band$upper <- pmax(band$rate_before, band$rate_after)
+  }
+  lines <- NULL
+  if (!pooled) {
+    first <- df[df$state == "before" & df$bin == "0", , drop = FALSE]
+    lines <- data.frame(first[, keys, drop = FALSE], zero_neighbor = first$rate,
+      reference = first$reference_rate)
+  }
+  title <- if (pooled) {
+    "Admixture exposure profile (pooled over detected pairs)"
+  } else {
+    sprintf("%s \u2192 %s", source, target)
+  }
+  ylab <- if (pooled) {
+    "excess admixture-marker rate over pair ambient reference\n(per 1,000 molecules)"
+  } else {
+    "admixture-marker rate (per 1,000 molecules)"
+  }
+  subtitle <- if (pooled) {
+    paste0("each pair's excess over its own ambient reference, pooled;\n",
+      if (has_after) "shaded: admixture removed; " else "", "error bars: 95% intervals")
+  } else {
+    paste0("error bars: 95% Poisson intervals (often narrower than the symbols);\n",
+      if (has_after) "shaded: admixture removed; " else "",
+      "dotted: zero-neighbor rate; dashed: ambient reference (",
+      paste(unique(df$reference_kind), collapse = "/"), ")")
+  }
+  cols <- c("before" = "#c0392b", "after cleanup" = "#2980b9")
+  p <- ggplot2::ggplot(df, ggplot2::aes(x = bin, group = state))
+  if (!is.null(band)) {
+    p <- p + ggplot2::geom_ribbon(data = band,
+      ggplot2::aes(x = bin, ymin = lower * 1e3, ymax = upper * 1e3, group = 1),
+      fill = "#c0392b", alpha = 0.12, inherit.aes = FALSE)
+  }
+  if (!is.null(lines)) {
+    p <- p +
+      ggplot2::geom_hline(data = lines, ggplot2::aes(yintercept = zero_neighbor * 1e3),
+        linetype = "dotted", color = "grey40") +
+      ggplot2::geom_hline(data = lines, ggplot2::aes(yintercept = reference * 1e3),
+        linetype = "dashed", color = "grey25")
+  }
+  p <- p +
+    ggplot2::geom_errorbar(ggplot2::aes(ymin = rate_lo * 1e3, ymax = rate_hi * 1e3,
+      color = state), width = 0.12, linewidth = 0.4) +
+    ggplot2::geom_line(ggplot2::aes(y = rate * 1e3, color = state)) +
+    ggplot2::geom_point(ggplot2::aes(y = rate * 1e3, color = state), size = 1.8) +
+    ggplot2::scale_color_manual(values = cols, name = NULL) +
+    ggplot2::labs(x = "source-type cells among nearest neighbors", y = ylab,
+      title = title, subtitle = subtitle) +
+    ggplot2::theme_classic(base_size = 10) +
+    ggplot2::theme(legend.position = if (has_after) "bottom" else "none")
+  if (by_sample) p <- p + ggplot2::facet_wrap(~sample, ncol = ncol)
+  p
+}
+
+# Bars of the estimated admixture per state (uncorrected and after each
+# correction); with a `sample` column in `df` the states are grouped by sample.
+.celladmix_plot_remaining <- function(df) {
+  df$state <- factor(df$state, levels = unique(df$state))
+  by_sample <- "sample" %in% names(df)
+  p <- if (by_sample) {
+    palette <- rep(c("#95a5a6", "#34495e", "#2980b9", "#8e44ad", "#e67e22"),
+      length.out = nlevels(df$state))
+    dodge <- ggplot2::position_dodge(width = 0.7)
+    ggplot2::ggplot(df, ggplot2::aes(x = sample, y = estimate, fill = state)) +
+      ggplot2::geom_col(position = dodge, width = 0.65, alpha = 0.9) +
+      ggplot2::geom_errorbar(ggplot2::aes(ymin = lo, ymax = hi), position = dodge,
+        width = 0.2, linewidth = 0.4) +
+      ggplot2::scale_fill_manual(values = stats::setNames(palette, levels(df$state)), name = NULL) +
+      ggplot2::theme_classic(base_size = 10) +
+      ggplot2::theme(legend.position = "bottom",
+        axis.text.x = ggplot2::element_text(angle = 40, hjust = 1))
+  } else {
+    ggplot2::ggplot(df, ggplot2::aes(x = state, y = estimate)) +
+      ggplot2::geom_col(fill = "#34495e", width = 0.6, alpha = 0.9) +
+      ggplot2::geom_errorbar(ggplot2::aes(ymin = lo, ymax = hi), width = 0.15, linewidth = 0.4) +
+      ggplot2::theme_classic(base_size = 10)
+  }
+  p + ggplot2::labs(x = NULL, y = "estimated admixture (% of all molecules)",
+    title = "Remaining admixture by correction",
+    subtitle = "estimate over detected cell-type pairs;\nerror bars: 95% intervals")
+}
+
+# The before-and-after frame of a cleanup report: per evaluated pair (the
+# detected pairs and any extra pairs the evaluation was given), the audit's
+# estimate before the correction and what remains after it, as the admixture
+# rate in percent or as molecules. A pair's remaining admixture is its
+# estimate times the share of its exposure-linked excess the correction left;
+# a pair whose sensitivity could not be measured is shown unchanged.
+.celladmix_cleanup_map_frame <- function(report, value) {
+  after <- report$pairs()
+  before <- report$audit$pairs(detected_only = is.null(after$detected))
+  key <- function(x) paste(x$source, x$target, sep = "\r")
+  if (!is.null(before) && nrow(before)) before <- before[key(before) %in% key(after), , drop = FALSE]
+  if (is.null(before) || !nrow(before)) {
+    return(data.frame(source = character(), target = character(), stage = character(),
+      fill = numeric(), stringsAsFactors = FALSE))
+  }
+  sensitivity <- after$sensitivity[match(key(before), key(after))]
+  left <- 1 - pmax(sensitivity, 0)
+  left[is.na(left)] <- 1
+  amount <- pmax(if (identical(value, "rate")) 100 * before$rate else before$admixed_molecules, 0)
+  stage <- function(name, fill) {
+    data.frame(source = before$source, target = before$target, stage = rep(name, nrow(before)),
+      fill = fill, reliable = before$reliable, detected = before$detected, stringsAsFactors = FALSE)
+  }
+  rbind(stage("before correction", amount), stage("after correction", amount * left))
+}
+
+# The notes under an admixture map: what an outline and a value in
+# parentheses mean, for the marks the map uses.
+.celladmix_pair_map_caption <- function(outlined, undetected) {
+  notes <- c(
+    if (outlined) sprintf(paste0("outlined: fewer than %d of the pair's markers are %g times ",
+      "higher in the source than in the target; the estimate is unreliable"),
+      .celladmix_min_specific_markers, .celladmix_specific_ratio),
+    if (undetected) paste0("in parentheses: not detected in this sample, fitted because other samples ",
+      "of its group detect the pair, or their pooled evidence does"))
+  if (length(notes)) paste(notes, collapse = "\n") else NULL
+}
+
+# Admixture maps in the style of the audit's own map: `df` holds source,
+# target, and the fill (the rate in percent or the molecule estimate), with an
+# optional `sample` column that becomes the facet rows and an optional `stage`
+# column that becomes the facet columns; every panel shares one color scale.
+.celladmix_plot_pair_maps <- function(df, value, subtitle_suffix = "") {
+  if (!nrow(df)) {
+    return(.celladmix_empty_plot("No detected admixture pairs"))
+  }
+  if ("stage" %in% names(df)) {
+    df$stage <- factor(df$stage, levels = c("before correction", "after correction"))
+  }
+  if (identical(value, "rate")) {
+    df$label <- sprintf("%.1f", df$fill)
+    legend_name <- "% of target-type\nmolecules"
+    subtitle <- paste0("estimated admixture rate: molecules leaked from source,\nas % of the target type's molecules", subtitle_suffix)
+  } else {
+    df$label <- ifelse(df$fill >= 1000, sprintf("%.0fk", df$fill / 1000), sprintf("%.0f", df$fill))
+    legend_name <- "admixed\nmolecules"
+    subtitle <- paste0("cell text: estimated admixed molecules", subtitle_suffix)
+  }
+  # a pair the sample did not detect itself (corrected as one detected in
+  # other samples of its group) shows its value in parentheses
+  if (!"detected" %in% names(df)) df$detected <- TRUE
+  df$detected[is.na(df$detected)] <- TRUE
+  df$label <- ifelse(df$detected, df$label, paste0("(", df$label, ")"))
+  # a pair whose estimate is not reliable is drawn as an outline in the
+  # color of its value, in place of a filled cell
+  if (!"reliable" %in% names(df)) df$reliable <- TRUE
+  df$reliable[is.na(df$reliable)] <- TRUE
+  limits <- range(df$fill, na.rm = TRUE)
+  outlined <- df[!df$reliable, , drop = FALSE]
+  p <- ggplot2::ggplot(df, ggplot2::aes(x = target, y = source)) +
+    ggplot2::geom_tile(data = df[df$reliable, , drop = FALSE], ggplot2::aes(fill = fill),
+      color = "white", linewidth = 0.4) +
+    ggplot2::geom_tile(data = outlined, ggplot2::aes(colour = fill), fill = NA,
+      width = 0.84, height = 0.84, linewidth = 1.1) +
+    ggplot2::geom_text(ggplot2::aes(label = label), size = 2.6) +
+    ggplot2::scale_fill_gradient(low = "#fff5eb", high = "#d94801", name = legend_name, limits = limits) +
+    ggplot2::scale_colour_gradient(low = "#fff5eb", high = "#d94801", limits = limits, guide = "none") +
+    ggplot2::labs(x = "target cell type", y = "source cell type",
+      title = "Estimated admixture by cell-type pair", subtitle = subtitle,
+      caption = .celladmix_pair_map_caption(nrow(outlined) > 0, !all(df$detected))) +
+    ggplot2::theme_minimal(base_size = 10) +
+    ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 40, hjust = 1),
+      panel.grid = ggplot2::element_blank(),
+      panel.border = ggplot2::element_rect(fill = NA, color = "grey35", linewidth = 0.35))
+  rows <- if ("sample" %in% names(df)) ggplot2::vars(sample) else NULL
+  cols <- if ("stage" %in% names(df)) ggplot2::vars(stage) else NULL
+  if (is.null(rows) && is.null(cols)) p else p + ggplot2::facet_grid(rows = rows, cols = cols)
+}
 
 #' Generative Admixture Model
 #'
@@ -987,8 +1592,18 @@ scales_comma <- function(x) format(x, big.mark = ",", scientific = FALSE)
 #' cell's counts into own expression, per-source contamination, ambient
 #' background, and induced expression. Exposes the per-cell decomposition
 #' (`composition()`), the retained induced genes (`induced`), per-pair
-#' summaries (`pairs`), and derives corrections without refitting
-#' (`correct()`). Created by `audit$fit_generative()`.
+#' summaries (`pairs`), the fitted expectation per cell and gene
+#' (`expectation()`), a detection of associations between neighboring
+#' cell types and expression (`detect_responses()`), the pairs of source
+#' types whose pooled expression profiles lie within `close_types_tv` of
+#' each other (`close_types`: two labels of one cell type, to be merged,
+#' or one type made largely of the other's material; the fit treats each
+#' one's material in the other as contamination), how closely the
+#' annotation's types are related and what the fit moved between them
+#' (`related_types()`), the molecule removal per cell with its
+#' distribution per type (`cell_summary()`, `plot_removed_fraction()`),
+#' and derives corrections without refitting (`correct()`). Created by
+#' `audit$fit_generative()`.
 #' @export
 CellAdmixGenerativeModel <- R6::R6Class(
   "CellAdmixGenerativeModel",
@@ -998,20 +1613,519 @@ CellAdmixGenerativeModel <- R6::R6Class(
     n_programs = NULL,
     whole_cell_profiles = NULL,
     init = NULL,
+    retained_responses = NULL,
+    close_types = NULL,
+    decisions = NULL,
 
     initialize = function(counts, removed, removed_without_retention,
                           pairs, induced, composition, n_programs,
-                          whole_cell_profiles, init, cell_types = NULL) {
+                          whole_cell_profiles, init, cell_types = NULL,
+                          components = NULL, close_types = NULL, group_of = NULL,
+                          decisions = NULL, owner_labels = NULL, num_threads = 1L) {
+      # decisions: the pairs, gene ownership and induced grants this fit
+      # used (its own, or the pooled ones it was given); owner_labels: the
+      # label of every typed cell at the ownership level, for pooling
+      self$decisions <- decisions
+      private$.owner_labels <- owner_labels
       self$pairs <- pairs
       self$induced <- induced
       self$n_programs <- n_programs
       self$whole_cell_profiles <- whole_cell_profiles
       self$init <- init
+      self$close_types <- if (is.null(close_types)) {
+        data.frame(type_a = character(), type_b = character(), tv_distance = numeric())
+      } else close_types
       private$.counts <- counts
       private$.removed <- removed
       private$.removed_strict <- removed_without_retention
       private$.composition <- composition
       private$.cell_types <- cell_types
+      private$.components <- components
+      private$.group_of <- if (is.null(group_of)) list() else group_of   # finer target label -> audit type
+      private$.expectations <- list()
+      private$.num_threads <- as.integer(num_threads)
+    },
+
+    counts = function() {
+      # The original counts the model was fitted on (genes x cells).
+      private$.counts
+    },
+
+    coordinates = function() {
+      # The x and y coordinates of the model's cells, one row per cell of
+      # the count matrix.
+      tbl <- private$.components$cell_table
+      pos <- match(colnames(private$.counts), as.character(tbl$cell_id))
+      out <- cbind(x = as.numeric(tbl$x[pos]), y = as.numeric(tbl$y[pos]))
+      rownames(out) <- colnames(private$.counts)
+      out
+    },
+
+    ambient_fraction = function() {
+      # The fitted ambient fraction of each cell of the count matrix (0 for
+      # cells of types no fitted pair enters).
+      stats::setNames(as.numeric(private$.components$ambient_scale), colnames(private$.counts))
+    },
+
+    neighbor_counts = function() {
+      # Per cell of the count matrix, the number of cells of each type among
+      # its nearest neighbors (the audit's neighbor_k): the exposure counts
+      # the association test regresses on and the dose its table reports.
+      # Rows are the cells, columns the types.
+      ex <- private$.exposure()
+      cells <- colnames(private$.counts)
+      rows <- match(cells, as.character(private$.components$cell_table$cell_id))
+      out <- as.matrix(ex$counts[rows, , drop = FALSE])
+      dimnames(out) <- list(cells, ex$types)
+      out
+    },
+
+    exposure_summary = function(target) {
+      # Per neighboring type, the fraction of the target type's cells with at
+      # least one such cell among their nearest neighbors and the mean number
+      # of such neighbors: the dose beside the association test's effect.
+      ex <- private$.exposure()
+      cells <- colnames(private$.counts)
+      rows <- match(cells[!is.na(private$.cell_types[cells]) & private$.cell_types[cells] == target],
+        as.character(private$.components$cell_table$cell_id))
+      rows <- rows[!is.na(rows)]
+      counts <- ex$counts[rows, , drop = FALSE]
+      data.frame(source = ex$types, exposed_fraction = colMeans(counts > 0), mean_neighbors = colMeans(counts),
+        stringsAsFactors = FALSE)
+    },
+
+    programs = function() {
+      # The fitted expression programs of every target type: a list named
+      # by type of matrices, programs (rows, each a distribution over
+      # genes) by genes (columns).
+      genes <- rownames(private$.counts)
+      lapply(private$.components$programs, function(F) {
+        F <- F / pmax(rowSums(F), .Machine$double.xmin)
+        colnames(F) <- genes
+        F
+      })
+    },
+
+    pair_profiles = function() {
+      # The fitted source profile of every pair (one share per gene, named
+      # by gene), in a list named "<source> -> <target>".
+      prof <- private$.components$pair_profile
+      genes <- rownames(private$.counts)
+      lapply(prof, function(v) stats::setNames(as.numeric(v), genes))
+    },
+
+    owner_profiles = function() {
+      # Molecules per gene (rows) and label of the ownership level
+      # (columns) over the typed cells, the material
+      # celladmix_pool_decisions() pools for the gene ownership.
+      labs <- private$.owner_labels
+      cols <- match(names(labs), colnames(private$.counts))
+      keep <- !is.na(cols)
+      labs <- labs[keep]; cols <- cols[keep]
+      levels <- sort(unique(labs))
+      out <- sapply(levels, function(l) Matrix::rowSums(private$.counts[, cols[labs == l], drop = FALSE]))
+      out <- matrix(out, nrow = nrow(private$.counts), dimnames = list(rownames(private$.counts), levels))
+      out
+    },
+
+    related_types = function(min_ratio = 0.5) {
+      # How closely the annotation's types are related, and what the fit
+      # moved between them: an annotation finer than the expression it can
+      # resolve makes related types remove each other's markers. One row
+      # per ordered pair of the audit's types (owner, other): tv_distance
+      # between the two pseudobulk profiles (total variation, 0 identical
+      # to 1 disjoint); n_owned, the genes the owner owns (highest counts
+      # per million among the types); n_shared, those of them the other
+      # type expresses at min_ratio of the owner's level or more;
+      # shared_share_of_other, the share of the other type's molecules in
+      # those genes; attributed_molecules and attributed_share_of_other,
+      # what the fit attributed to the owner as a source in the other
+      # type's cells (summed over the other's finer labels when the fit
+      # used program_types). A large shared share with a small distance
+      # marks a pair the annotation does not resolve.
+      counts <- private$.counts
+      col_type <- as.character(private$.cell_types[colnames(counts)])
+      types <- sort(unique(col_type[!is.na(col_type)]))
+      prof <- vapply(types, function(t) {
+        v <- Matrix::rowSums(counts[, which(col_type == t), drop = FALSE])
+        v / max(sum(v), 1)
+      }, numeric(nrow(counts)))
+      prof <- matrix(prof, ncol = length(types))
+      totals <- vapply(types, function(t) sum(counts[, which(col_type == t), drop = FALSE]), numeric(1))
+      owner <- max.col(prof, ties.method = "first")
+      attributed <- list()
+      for (i in seq_len(nrow(self$pairs))) {
+        tg <- self$pairs$target[[i]]
+        grp <- private$.group_of[[tg]] %||% tg
+        key <- paste(self$pairs$source[[i]], grp, sep = "\r")
+        attributed[[key]] <- (attributed[[key]] %||% 0) + self$pairs$removed_molecules_expected[[i]]
+      }
+      rows <- list()
+      for (a in seq_along(types)) {
+        owned <- which(owner == a)
+        for (o in seq_along(types)) {
+          if (o == a) next
+          shared <- owned[prof[owned, o] >= min_ratio * prof[owned, a]]
+          moved <- attributed[[paste(types[[a]], types[[o]], sep = "\r")]] %||% 0
+          rows[[length(rows) + 1]] <- data.frame(
+            owner = types[[a]], other = types[[o]],
+            tv_distance = 0.5 * sum(abs(prof[, a] - prof[, o])),
+            n_owned = length(owned), n_shared = length(shared),
+            shared_share_of_other = sum(prof[shared, o]),
+            attributed_molecules = moved,
+            attributed_share_of_other = moved / max(totals[[o]], 1),
+            stringsAsFactors = FALSE)
+        }
+      }
+      out <- do.call(rbind, rows)
+      out <- out[order(-out$shared_share_of_other), , drop = FALSE]
+      rownames(out) <- NULL
+      out
+    },
+
+    expectation = function(target) {
+      # The model's expectation per cell and gene for the cells of one
+      # target type, in molecules, as dense matrices (cells x genes): own
+      # (the cell's expression programs), admixed (a list by source type),
+      # ambient, induced (a list by source type, only sources with induced
+      # genes) and floor (the uniform floor), with cells the column
+      # indices of the cells and totals their molecule counts.
+      if (!is.null(private$.expectations[[target]])) {
+        return(private$.expectations[[target]])
+      }
+      comp <- private$.components
+      if (is.null(comp) || is.null(comp$programs[[target]])) {
+        stop("no fitted pairs into ", target)
+      }
+      n_genes <- nrow(private$.counts)
+      cols <- comp$cells_of[[target]]
+      totals <- as.numeric(Matrix::colSums(private$.counts[, cols, drop = FALSE]))
+      cell_ids <- colnames(private$.counts)[cols]
+      own <- (comp$weights[[target]] %*% comp$programs[[target]]) * totals
+      admixed <- list(); induced <- list()
+      for (key in names(comp$pair_profile)) {
+        st <- comp$pair_st[[key]]
+        if (st[[2]] != target) next
+        d <- private$.composition[private$.composition$source == st[[1]] &
+          private$.composition$target == target, , drop = FALSE]
+        idx <- match(cell_ids, as.character(d$cell_id))
+        alpha <- d$contamination[idx]; alpha[is.na(alpha)] <- 0
+        admixed[[st[[1]]]] <- outer(alpha * totals, comp$pair_profile[[key]])
+        mi <- comp$pair_induced_profile[[key]]
+        if (sum(mi) > 0) {
+          ind <- d$induced[idx]; ind[is.na(ind)] <- 0
+          induced[[st[[1]]]] <- outer(ind * totals, mi)
+        }
+      }
+      amb <- comp$ambient_profile[[target]]
+      if (is.null(amb)) amb <- rep(0, n_genes)
+      ambient <- outer(comp$ambient_scale[cols] * totals, amb)
+      floor <- matrix(comp$floor_total / n_genes, nrow = length(cols), ncol = n_genes) * totals
+      out <- list(cells = cols, totals = totals, own = own, admixed = admixed,
+        ambient = ambient, induced = induced, floor = floor)
+      private$.expectations[[target]] <- out
+      out
+    },
+
+    detect_responses = function(source = NULL, target = NULL, z_min = 6,
+                                min_share = 0, n_iter = 200L,
+                                kernels = c("contact", "both"),
+                                range_um = c(20, 60), own = c("fitted", "type"),
+                                flag_z = 3, cell_area = NULL,
+                                num_threads = NULL, verbose = TRUE) {
+      # Detect associations between the presence of neighboring cell types
+      # and the expression of a target type, on the fitted expectation: for
+      # each target type (or target) and gene, the target cells' counts
+      # regressed, as a Poisson model with non-negative scales, on the
+      # cell's own expectation, the admixed expectation of every source the
+      # fit carries for the type, each with its own free per-gene scale,
+      # and, for every other labeled type, the number of its cells among
+      # the cell's nearest neighbors (the exposure count); the ambient
+      # expectation and the floor are held fixed and the fit's induced
+      # terms are left out, so the test reads the response from the counts
+      # (screen_flagged says what the screen made of the gene). The free
+      # admixed scales absorb an error of a source profile and a remainder
+      # of admixture the fit left in the cells, which follows that source's
+      # neighbors; with every type's neighbors in one regression, such a
+      # remainder is not credited to another type that happens to sit near
+      # the source. The fit's admixed profiles are zeroed on the genes the
+      # target's group owns and on the genes contested between groups;
+      # here each source's admixed expectation is extended to every gene
+      # its profile leaves at zero that the source expresses on its own
+      # (at least a tenth of the target's rate, measured in cells away
+      # from each other), so that admixture on genes both types express,
+      # which the fit never removes, is not read as a response. The free
+      # scale also absorbs a response proportional to a source's dose on
+      # genes that source carries. Each row is a
+      # neighboring type (source), target and gene: the type's rate per
+      # neighbor and its z, called when the z reaches z_min and the
+      # molecules the type's terms explain make at least min_share of the
+      # gene's content. joint_z tests all neighboring types together (a
+      # Wald test over every neighbor term except those of the gene's
+      # owner, the type with the highest rate, whose association with its
+      # own gene cannot be told from admixture), as a z of equal tail
+      # probability; joint_called marks a gene associated with the
+      # neighborhood, including where types that co-occur share the
+      # association and none reaches z_min alone. With kernels "both" each
+      # type also enters with its cells between range_um[1] and
+      # range_um[2] micrometers of the cell per 1000 square micrometers,
+      # so that a response to cells beyond the nearest neighbors loads on
+      # it; the table then carries range_rate, range_se, range_z and
+      # range_share (the range term's share of the type's response), and a
+      # gene is called for a type on either term's z. own chooses the
+      # cell's own expectation: "fitted", the cell's expression programs
+      # as the fit weighted them, which take up any expression they span,
+      # an exposure-linked state included; or "type", the type's pooled
+      # own profile scaled by each cell's own amount, so that only the
+      # cell's size and its type's profile are accounted for and every
+      # expression that follows the neighbors is left to the neighbor
+      # terms. The regression runs in the C++ core on num_threads threads
+      # (by default those the fit was given), gene by gene from each gene's
+      # nonzero counts, with every expectation term in low-rank form (the
+      # cell's program weights or admixed amount times the programs or the
+      # pair profile), so that no cells-by-genes matrix is formed. Two
+      # caveats say what else an association may be: n_sources counts the
+      # neighboring types the gene rises with in the target at flag_z, and
+      # several_sources marks three or more, where no single type accounts
+      # for the association, as with a regional state or a response acting
+      # beyond the nearest neighbors; source_level_ratio is the neighboring
+      # type's pooled rate of the gene over the target's, and
+      # source_carries_gene marks a ratio of 2 or more, where the
+      # association may be admixture the fit left in the cells. The two
+      # marks are set only on rows whose z reaches flag_z, and caveats
+      # names them in words ("several sources", "source carries the gene").
+      # cell_area, the cells' areas named by cell id (e.g. the cell_area
+      # column of the dataset's controls()), adds a term proportional to
+      # each cell's area, with its own free per-gene scale, beside the own
+      # expectation, which follows the cell's molecule count: expression
+      # that scales with the cell's area rather than with its molecules, as
+      # the bundles' negative-control probes do, then loads on that term
+      # (area_fit, the molecules it explains) and not on the neighbors of
+      # cells whose area follows their neighborhood.
+      kernels <- match.arg(kernels)
+      own <- match.arg(own)
+      comp <- private$.components
+      if (is.null(comp)) stop("the model carries no fitted components")
+      expo <- private$.exposure()
+      both <- kernels == "both"
+      if (both) dens <- private$.range(range_um)
+      counts <- private$.counts
+      pos <- match(colnames(counts), as.character(comp$cell_table$cell_id))
+      genes <- rownames(counts)
+      flagged <- if (nrow(self$induced)) paste(self$induced$source, self$induced$target,
+        self$induced$gene) else character()
+      col_type <- as.character(private$.cell_types[colnames(counts)])
+      types <- expo$types
+      labeled <- types[vapply(types, function(x) any(col_type == x, na.rm = TRUE), logical(1))]
+      sums <- vapply(labeled, function(x) Matrix::rowSums(counts[, which(col_type == x), drop = FALSE]),
+        numeric(length(genes)))
+      sums <- matrix(sums, ncol = length(labeled))
+      type_rates <- sweep(sums, 2, pmax(colSums(sums), 1), "/")
+      colnames(type_rates) <- labeled
+      owner <- labeled[max.col(type_rates, ties.method = "first")]
+      threads <- if (is.null(num_threads)) private$.num_threads else as.integer(num_threads)
+      gene_group <- match(owner, types) - 1L
+      rows <- list()
+      for (t in names(comp$cells_of)) {
+        if (!is.null(target) && t != target) next
+        design <- private$.association_design(t, own = own, kernels = kernels, range_um = range_um,
+          cell_area = cell_area)
+        cols <- design$cols; srcs <- design$sources; C <- design$covariates
+        names_x <- design$names_x; names_k <- design$names_k
+        if (!length(names_x)) next
+        t0 <- Sys.time()
+        fit <- .celladmix_fit_association_terms(design$counts, design$terms, design$fixed, C,
+          covariate_group = match(names_x, types) - 1L, gene_group = gene_group, n_iter = n_iter,
+          num_threads = threads)
+        K <- length(design$terms)
+        if (verbose) {
+          message(sprintf("[detect_responses] %s: %d cells, %d admixed terms, %d neighbor terms, %.0fs",
+            t, length(cols), length(srcs), ncol(C), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+        }
+        b <- fit$coef[K + seq_len(ncol(C)), , drop = FALSE]
+        b_se <- fit$se[K + seq_len(ncol(C)), , drop = FALSE]
+        z <- ifelse(b_se > 0, b / b_se, NA_real_)
+        response <- b * fit$covariate_totals
+        observed <- fit$observed
+        joint_stat <- fit$joint_stat; joint_df <- fit$joint_df; joint_response <- fit$joint_response
+        p_joint <- ifelse(joint_df > 0, stats::pchisq(joint_stat, pmax(joint_df, 1), lower.tail = FALSE), 1)
+        joint_z <- stats::qnorm(pmin(pmax(p_joint, 1e-300), 1), lower.tail = FALSE)
+        joint_called <- joint_df > 0 & joint_z >= z_min & joint_response / pmax(observed, 1e-9) >= min_share
+        # the neighboring types each gene rises with, on either term
+        z_hit <- !is.na(z) & z >= flag_z
+        n_sources <- colSums(rowsum(z_hit * 1, names_x) > 0)
+        for (x in unique(names_x)) {
+          if (!is.null(source) && x != source) next
+          ic <- which(names_x == x & names_k == "contact")
+          ir <- which(names_x == x & names_k == "range")
+          k_adm <- match(x, srcs)
+          exposed <- if (length(ic)) mean(C[, ic] > 0) else NA_real_
+          mean_nb <- if (length(ic)) mean(C[, ic]) else NA_real_
+          r_c <- if (length(ic)) response[ic, ] else rep(0, length(genes))
+          r_r <- if (length(ir)) response[ir, ] else rep(0, length(genes))
+          total <- r_c + r_r
+          share <- total / pmax(observed, 1e-9)
+          z_c <- if (length(ic)) z[ic, ] else rep(NA_real_, length(genes))
+          row <- data.frame(source = x, target = t, gene = genes, observed = observed,
+            own_fit = fit$coef[1, ] * fit$term_totals[1, ],
+            admixed_fit = if (is.na(k_adm)) 0 else fit$coef[1 + k_adm, ] * fit$term_totals[1 + k_adm, ],
+            contact_rate = if (length(ic)) b[ic, ] else 0,
+            contact_se = if (length(ic)) b_se[ic, ] else NA_real_, z = z_c,
+            response_molecules = total, response_share = share,
+            n_cells = length(cols), exposed_fraction = exposed, mean_neighbors = mean_nb,
+            screen_flagged = paste(x, t, genes) %in% flagged, stringsAsFactors = FALSE)
+          if (!is.null(cell_area)) row$area_fit <- fit$coef[K, ] * fit$term_totals[K, ]
+          significant <- !is.na(z_c) & z_c >= z_min
+          if (both) {
+            z_r <- if (length(ir)) z[ir, ] else rep(NA_real_, length(genes))
+            row$range_rate <- if (length(ir)) b[ir, ] else 0
+            row$range_se <- if (length(ir)) b_se[ir, ] else NA_real_
+            row$range_z <- z_r
+            row$range_share <- r_r / pmax(total, 1e-9)
+            row$range_in_um <- range_um[[1]]; row$range_out_um <- range_um[[2]]
+            significant <- significant | (!is.na(z_r) & z_r >= z_min)
+          }
+          row$called <- significant & share >= min_share
+          row$owner <- owner
+          row$joint_z <- joint_z
+          row$joint_called <- joint_called
+          at_flag <- !is.na(z_c) & z_c >= flag_z
+          if (both) at_flag <- at_flag | (!is.na(row$range_z) & row$range_z >= flag_z)
+          ratio <- if (x %in% labeled && t %in% labeled) type_rates[, x] / pmax(type_rates[, t], 1e-12) else
+            rep(NA_real_, length(genes))
+          several <- at_flag & n_sources >= .celladmix_several_sources
+          carries <- at_flag & !is.na(ratio) & ratio >= .celladmix_source_level_ratio
+          row$n_sources <- as.integer(n_sources)
+          row$source_level_ratio <- ratio
+          row$several_sources <- several
+          row$source_carries_gene <- carries
+          row$caveats <- ifelse(several & carries, "several sources; source carries the gene",
+            ifelse(several, "several sources", ifelse(carries, "source carries the gene", "")))
+          rows[[length(rows) + 1]] <- row
+        }
+      }
+      out <- do.call(rbind, rows)
+      rownames(out) <- NULL
+      out
+    },
+
+    retain_responses = function(responses) {
+      # Keep the called responses: for each called neighboring type, target
+      # and gene in responses (a table from detect_responses), the response
+      # molecules in every target cell - the fitted rate per neighbor times
+      # the cell's count of that type among its nearest neighbors (and the
+      # range term likewise) - are taken out of the cell's removal of that
+      # gene, and nothing else changes. Returns a new model whose
+      # corrections carry the retained responses; the removal without
+      # retention is unchanged.
+      called <- if ("called" %in% names(responses)) responses[responses$called, , drop = FALSE] else responses
+      comp <- private$.components
+      counts <- private$.counts
+      removed <- private$.removed
+      position <- counts
+      position@x <- as.numeric(seq_along(counts@x))
+      expo <- private$.exposure()
+      pos <- match(colnames(counts), as.character(comp$cell_table$cell_id))
+      with_range <- "range_rate" %in% names(called)
+      if (nrow(called)) {
+        for (key in unique(paste(called$source, called$target, sep = " -> "))) {
+          rows <- called[paste(called$source, called$target, sep = " -> ") == key, , drop = FALSE]
+          s <- rows$source[[1]]; t <- rows$target[[1]]
+          if (is.null(comp$cells_of[[t]]) || !(s %in% expo$types)) next
+          cols <- comp$cells_of[[t]]
+          contact <- as.numeric(expo$counts[pos[cols], s])
+          if (with_range) {
+            dens <- private$.range(c(rows$range_in_um[[1]], rows$range_out_um[[1]]))
+            at_range <- as.numeric(dens$counts[pos[cols], s])
+          }
+          for (i in seq_len(nrow(rows))) {
+            g <- match(rows$gene[[i]], rownames(counts))
+            if (is.na(g)) next
+            response <- rows$contact_rate[[i]] * contact
+            if (with_range) response <- response + rows$range_rate[[i]] * at_range
+            idx <- as.numeric(position[g, cols])
+            ok <- idx > 0
+            removed[idx[ok]] <- pmax(removed[idx[ok]] - response[ok], 0)
+          }
+        }
+      }
+      model <- CellAdmixGenerativeModel$new(
+        counts = counts, removed = removed,
+        removed_without_retention = private$.removed_strict,
+        pairs = self$pairs, induced = self$induced, composition = private$.composition,
+        n_programs = self$n_programs, whole_cell_profiles = self$whole_cell_profiles,
+        init = self$init, cell_types = private$.cell_types, components = comp,
+        close_types = self$close_types, group_of = private$.group_of, num_threads = private$.num_threads)
+      model$retained_responses <- called
+      model
+    },
+
+    realize = function(fit, name = "generative", seed = 0L, retain_induced = TRUE) {
+      # A molecule-level correction: the model's removal in every cell and
+      # gene, rounded stochastically, drawn at random from the cell's
+      # molecules of that gene and written as a corrected store under the
+      # fit's run (corrected/<name>, the layout of the factor-based cleanup)
+      # by the native writer. fit is the NMF fit the audit was built from.
+      # Within one gene in one cell nothing tells a transferred molecule
+      # from an own one on stacked pairs, and position adds under a point
+      # of precision on lateral ones, so the draw is random.
+      amounts <- .celladmix_removal_amounts(self, retain_induced = retain_induced)
+      name <- .celladmix_clean_name(name, "correction")
+      out_dir <- file.path(fit$run$paths$corrected_dir, name)
+      run <- .celladmix_make_run_object(
+        .celladmix_realize_run(fit$run$path, out_dir, amounts$cell_ids,
+          amounts$genes, amounts$amounts, seed),
+        class = "celladmix_correction_run")
+      CellAdmixCorrection$new(name, fit, NULL, run,
+        params = list(realization = TRUE, seed = seed, retain_induced = retain_induced))
+    },
+
+    removal = function(retain_induced = TRUE) {
+      # The model's removal as a genes x cells matrix (fractional molecules).
+      out <- private$.counts
+      out@x <- if (retain_induced) private$.removed else private$.removed_strict
+      out
+    },
+
+    type_totals = function(retain_induced = TRUE) {
+      # Per cell type (the audit's types) the molecules and the removed
+      # molecules per gene: a list with `molecules` and `removed`, genes x
+      # types matrices; the material of the collection's removed shares and
+      # divergence.
+      ct <- private$.cell_types[colnames(private$.counts)]
+      types <- sort(unique(ct[!is.na(ct)]))
+      removed <- self$removal(retain_induced)
+      mol <- sapply(types, function(t) Matrix::rowSums(private$.counts[, which(!is.na(ct) & ct == t), drop = FALSE]))
+      rem <- sapply(types, function(t) Matrix::rowSums(removed[, which(!is.na(ct) & ct == t), drop = FALSE]))
+      dn <- list(rownames(private$.counts), types)
+      list(molecules = matrix(mol, nrow = nrow(private$.counts), dimnames = dn),
+        removed = matrix(rem, nrow = nrow(private$.counts), dimnames = dn))
+    },
+
+    cell_summary = function(retain_induced = TRUE) {
+      # Molecule removal per cell: cell_id, cell_type (the audit's type),
+      # label (the label the fit used as the target: the finer label when
+      # the fit used program_types, else the type), n_molecules_before,
+      # n_molecules_after, n_removed, fraction_removed, main_source (the
+      # source type to which the fit attributed the largest share of the
+      # cell's molecules) and main_source_fraction (that share). With
+      # retain_induced = FALSE the removal counts the induced share too.
+      # The removed fraction is the quantity to inspect for cells the
+      # correction cannot be relied on: a cell most of whose molecules are
+      # removed is mostly foreign material, whether it is labeled wrongly
+      # or is a correctly labeled cell overrun by its neighbors, and the
+      # fit cannot tell the two apart. Such cells make a second mode at
+      # the high end of a type's distribution (plot_removed_fraction())
+      # and are better excluded from downstream comparisons than relabeled.
+      private$.cell_summary(if (retain_induced) private$.removed else
+        private$.removed_strict)
+    },
+
+    plot_removed_fraction = function(retain_induced = TRUE, ...) {
+      # The distribution of the fraction of molecules removed per cell, one
+      # density per cell type (by = "label" for the fit's finer labels)
+      # with its median and mean; see celladmix_plot_removed_fraction().
+      celladmix_plot_removed_fraction(self$cell_summary(retain_induced), ...)
     },
 
     composition = function(source = NULL, target = NULL) {
@@ -1034,7 +2148,8 @@ CellAdmixGenerativeModel <- R6::R6Class(
         rules = data.frame(source_cell_type = self$pairs$source,
           target_cell_type = self$pairs$target, stringsAsFactors = FALSE),
         retained_induced = retain_induced,
-        cell_types = private$.cell_types)
+        cell_types = private$.cell_types,
+        cell_summary = private$.cell_summary(removed), model = self)
     },
 
     print = function(...) {
@@ -1048,8 +2163,186 @@ CellAdmixGenerativeModel <- R6::R6Class(
     }
   ),
   private = list(.counts = NULL, .removed = NULL, .removed_strict = NULL,
-    .composition = NULL, .cell_types = NULL)
+    .composition = NULL, .cell_types = NULL, .components = NULL, .group_of = NULL,
+    .expectations = NULL, .exposure_cache = NULL, .range_cache = NULL, .owner_labels = NULL,
+    .num_threads = 1L,
+    # The inputs of the association test for one target type: the target
+    # cells' columns and counts (genes x cells), the expectation terms in
+    # low-rank form as list(cell_factors, gene_loadings) with the own term
+    # first and one admixed term per source, the fixed background (ambient
+    # and floor) in the same form, the sources, and the neighbor covariates
+    # with their types and kinds. Multiplied out, the terms equal
+    # expectation()'s matrices, the admixed ones extended to every gene the
+    # pair profile leaves at zero that the source expresses.
+    .association_design = function(t, own = "fitted", kernels = "contact", range_um = c(20, 60),
+                                   cell_area = NULL) {
+      comp <- private$.components
+      expo <- private$.exposure()
+      both <- kernels == "both"
+      if (both) dens <- private$.range(range_um)
+      counts <- private$.counts
+      pos <- match(colnames(counts), as.character(comp$cell_table$cell_id))
+      col_type <- as.character(private$.cell_types[colnames(counts)])
+      types <- expo$types
+      rate <- function(cols) {
+        x <- Matrix::rowSums(counts[, cols, drop = FALSE])
+        x / max(sum(x), 1)
+      }
+      cols <- comp$cells_of[[t]]
+      p <- pos[cols]
+      sub <- counts[, cols, drop = FALSE]
+      totals <- as.numeric(Matrix::colSums(sub))
+      cell_ids <- colnames(counts)[cols]
+      W <- comp$weights[[t]] * totals
+      F <- comp$programs[[t]]
+      terms <- if (own == "fitted") {
+        list(list(cell_factors = W, gene_loadings = F))
+      } else {
+        col <- as.numeric(colSums(W) %*% F)
+        list(list(cell_factors = matrix(as.numeric(W %*% rowSums(F)), ncol = 1),
+          gene_loadings = matrix(col / max(sum(col), 1e-12), nrow = 1)))
+      }
+      t_group <- private$.group_of[[t]] %||% t    # the audit type the target's cells belong to
+      srcs <- character()
+      for (key in names(comp$pair_profile)) {
+        st <- comp$pair_st[[key]]
+        if (st[[2]] != t) next
+        s <- st[[1]]
+        srcs <- c(srcs, s)
+        psi <- comp$pair_profile[[key]]
+        d <- private$.composition[private$.composition$source == s & private$.composition$target == t, , drop = FALSE]
+        alpha <- d$contamination[match(cell_ids, as.character(d$cell_id))]
+        alpha[is.na(alpha)] <- 0
+        loading <- psi
+        s_cols <- which(col_type == s)
+        s_far <- s_cols[expo$counts[pos[s_cols], t_group] == 0]
+        t_far <- cols[expo$counts[p, s] == 0]
+        if (length(s_far) >= 50 && length(t_far) >= 50 && sum(psi) > 0) {
+          r_s <- rate(s_far); r_t <- rate(t_far)
+          shared <- psi <= 0 & r_s > 0 & r_s >= .celladmix_shared_min * r_t
+          if (any(shared)) loading[shared] <- r_s[shared]
+        }
+        terms[[length(terms) + 1]] <- list(cell_factors = matrix(alpha * totals, ncol = 1),
+          gene_loadings = matrix(loading, nrow = 1))
+      }
+      if (!is.null(cell_area)) {
+        # the cell's area times the gene's molecules per unit of area
+        area <- as.numeric(cell_area[cell_ids])
+        if (any(!is.finite(area))) stop(sprintf("cell_area lacks %d of the %s cells", sum(!is.finite(area)), t))
+        terms[[length(terms) + 1]] <- list(cell_factors = matrix(area, ncol = 1),
+          gene_loadings = matrix(as.numeric(Matrix::rowSums(sub)) / max(sum(area), 1e-12), nrow = 1))
+      }
+      n_genes <- nrow(counts)
+      amb <- comp$ambient_profile[[t]]
+      if (is.null(amb)) amb <- rep(0, n_genes)
+      fixed <- list(cell_factors = cbind(comp$ambient_scale[cols] * totals, totals),
+        gene_loadings = rbind(amb, rep(comp$floor_total / n_genes, n_genes)))
+      names_x <- character(); names_k <- character(); C <- list()
+      for (x in setdiff(types, t)) {
+        vals <- list(contact = as.numeric(expo$counts[p, x]))
+        if (both) vals$range <- as.numeric(dens$counts[p, x])
+        for (kind in names(vals)) {
+          if (sum(vals[[kind]]) > 0) {
+            names_x <- c(names_x, x); names_k <- c(names_k, kind)
+            C[[length(C) + 1]] <- vals[[kind]]
+          }
+        }
+      }
+      C <- if (length(C)) do.call(cbind, C) else matrix(0, length(cols), 0)
+      list(cols = cols, counts = sub, terms = terms, fixed = fixed, sources = srcs,
+        names_x = names_x, names_k = names_k, covariates = C)
+    },
+
+    # the per-cell removal summary for one removal vector (aligned with
+    # the nonzero entries of the count matrix)
+    .cell_summary = function(removed) {
+      counts <- private$.counts
+      n_cells <- ncol(counts)
+      cells <- colnames(counts)
+      column <- rep.int(seq_len(n_cells), diff(counts@p))
+      before <- as.numeric(Matrix::colSums(counts))
+      taken <- numeric(n_cells)
+      if (length(column)) {
+        agg <- tapply(as.numeric(removed), column, sum)
+        taken[as.integer(names(agg))] <- as.numeric(agg)
+      }
+      taken <- pmin(pmax(taken, 0), before)
+      cell_type <- as.character(private$.cell_types[cells])
+      label <- cell_type
+      main_source <- rep(NA_character_, n_cells)
+      main_fraction <- rep(NA_real_, n_cells)
+      comp <- private$.composition
+      if (!is.null(comp) && nrow(comp)) {
+        comp_cells <- as.character(comp$cell_id)
+        first <- !duplicated(comp_cells)
+        idx <- match(comp_cells[first], cells)
+        ok <- !is.na(idx)
+        label[idx[ok]] <- as.character(comp$target[first][ok])
+        ord <- order(comp$contamination, decreasing = TRUE)
+        top <- ord[!duplicated(comp_cells[ord])]
+        idx <- match(comp_cells[top], cells)
+        ok <- !is.na(idx)
+        main_source[idx[ok]] <- as.character(comp$source[top][ok])
+        main_fraction[idx[ok]] <- as.numeric(comp$contamination[top][ok])
+      }
+      data.frame(cell_id = cells, cell_type = cell_type, label = label,
+        n_molecules_before = before, n_molecules_after = before - taken,
+        n_removed = taken,
+        fraction_removed = ifelse(before > 0, taken / pmax(before, 1e-12), 0),
+        main_source = main_source, main_source_fraction = main_fraction,
+        stringsAsFactors = FALSE)
+    },
+    # the exposure counts (source cells among the nearest neighbors) per
+    # cell of the cell table, cached
+    .exposure = function() {
+      if (is.null(private$.exposure_cache)) {
+        comp <- private$.components
+        private$.exposure_cache <- .celladmix_source_exposure_counts(
+          comp$cell_table, comp$annotation, comp$neighbor_k)
+      }
+      private$.exposure_cache
+    },
+    # source cells between range_um[1] and range_um[2] micrometers per 1000
+    # square micrometers, per cell of the cell table, cached per range
+    .range = function(range_um) {
+      key <- paste(range_um, collapse = "-")
+      if (is.null(private$.range_cache[[key]])) {
+        comp <- private$.components
+        if (is.null(private$.range_cache)) private$.range_cache <- list()
+        private$.range_cache[[key]] <- .celladmix_source_range_density(
+          comp$cell_table, comp$annotation, range_um[[1]], range_um[[2]])
+      }
+      private$.range_cache[[key]]
+    })
 )
+
+# Per (cell, gene) removal amounts as a list of cell_ids, genes and amounts
+# from a fitted generative model or a list with a genes x cells matrix
+# `removed` (dimnames: genes, cells).
+.celladmix_removal_amounts <- function(source, retain_induced = TRUE) {
+  m <- if (inherits(source, "CellAdmixGenerativeModel")) {
+    source$removal(retain_induced = retain_induced)
+  } else if (is.list(source) && !is.null(source$removed)) {
+    source$removed
+  } else {
+    stop("cap must be a fitted generative model or a list with a matrix `removed`")
+  }
+  m <- methods::as(m, "TsparseMatrix")
+  ok <- m@x > 0
+  list(cell_ids = colnames(m)[m@j[ok] + 1L], genes = rownames(m)[m@i[ok] + 1L],
+    amounts = as.numeric(m@x[ok]))
+}
+
+# Target-owned genes enter a source's admixed expectation in detection when
+# the source expresses them at least at this fraction of the target's rate.
+.celladmix_shared_min <- 0.1
+
+# The caveats of the association test, checked on simulated sections with
+# planted contact, range and regional responses: a gene rising with this
+# many neighboring types or more, and a neighboring type carrying the gene
+# at this multiple of the target's rate or more.
+.celladmix_several_sources <- 3
+.celladmix_source_level_ratio <- 2
 
 #' Generative Admixture Correction
 #'
@@ -1062,18 +2355,41 @@ CellAdmixGenerativeCorrection <- R6::R6Class(
     name = NULL,
     rules = NULL,
     retained_induced = NULL,
+    # the model that made the correction, for its outputs
+    model = NULL,
 
     initialize = function(name, counts, rules, retained_induced,
-                          cell_types = NULL) {
+                          cell_types = NULL, cell_summary = NULL, model = NULL) {
       self$name <- name
       self$rules <- rules
       self$retained_induced <- retained_induced
+      self$model <- model
       private$.counts <- counts
       private$.cell_types <- cell_types
+      private$.cell_summary <- cell_summary
     },
 
     counts = function() {
       private$.counts
+    },
+
+    cell_summary = function() {
+      # Molecule removal per cell, as the model's cell_summary() gives it
+      # for the removal this correction applied.
+      private$.cell_summary
+    },
+
+    to_sce = function(responses = NULL) {
+      # The correction with the model's per-cell and per-gene results as a
+      # SingleCellExperiment; responses (a table from detect_responses()) is
+      # stored with its summary. See celladmix_as_sce().
+      celladmix_as_sce(self, responses)
+    },
+
+    plot_removed_fraction = function(...) {
+      # The fraction of molecules this correction removed per cell, as the
+      # model's plot_removed_fraction() draws it.
+      celladmix_plot_removed_fraction(private$.cell_summary, ...)
     },
 
     cell_state_umap = function(annotation = NULL, cells_max = 5000L,
@@ -1107,5 +2423,5 @@ CellAdmixGenerativeCorrection <- R6::R6Class(
       invisible(self)
     }
   ),
-  private = list(.counts = NULL, .cell_types = NULL)
+  private = list(.counts = NULL, .cell_types = NULL, .cell_summary = NULL)
 )

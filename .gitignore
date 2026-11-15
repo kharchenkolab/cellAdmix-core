@@ -37,3 +37,6 @@ r/vignettes/**/prep.rds
 # Large local datasets copied into examples for development renders.
 examples/cosmx_nsclc_giotto/SMI_Giotto_Object.RData
 examples/cosmx_nsclc_giotto/Lung5_Rep1_tx_file.csv
+
+# Research analyses and evaluations live outside the tool repository
+/analysis/

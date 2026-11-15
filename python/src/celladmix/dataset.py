@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 
 from . import _core
@@ -17,6 +18,11 @@ from .state import clustering_result_to_frame
 
 
 def _default_threads() -> int:
+    """The ``CELLADMIX_NUM_THREADS`` environment variable, or else the core
+    count capped at 10."""
+    env = os.environ.get("CELLADMIX_NUM_THREADS", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return int(env)
     return max(1, min(10, os.cpu_count() or 1))
 
 
@@ -66,8 +72,50 @@ def _fit_param_diff(manifest: dict, requested: dict, annotation_hash: str) -> li
     return diff
 
 
+def _fixed_profile_arguments(profiles, members):
+    """Flatten fixed profiles (a factor x gene frame with gene columns) and
+    an optional list of member frames of the same shape into the binding's
+    row-major vectors; ``None`` when no profiles were given."""
+    if profiles is None:
+        if members is not None:
+            raise ValueError("nmf_fixed_h_members requires nmf_fixed_h")
+        return None
+    frame = pd.DataFrame(profiles)
+    genes = [str(g) for g in frame.columns]
+    out = {
+        "nmf_fixed_h": frame.to_numpy(dtype=float).ravel(order="C").tolist(),
+        "nmf_fixed_h_genes": genes,
+    }
+    if members:
+        flat = []
+        for member in members:
+            member = pd.DataFrame(member)
+            if member.shape[0] != frame.shape[0]:
+                raise ValueError("every nmf_fixed_h_members frame must have as many factors as nmf_fixed_h")
+            missing = [g for g in genes if g not in member.columns]
+            if missing:
+                raise ValueError("nmf_fixed_h_members frames must carry the gene columns of nmf_fixed_h")
+            flat.extend(member[genes].to_numpy(dtype=float).ravel(order="C").tolist())
+        out["nmf_fixed_h_members"] = flat
+    return out
+
+
 class CellAdmix:
-    """A cellAdmix dataset backed by a Xenium bundle and an on-disk cache."""
+    """A cellAdmix dataset backed by a Xenium or Atera bundle and an on-disk cache.
+
+    ``source`` is a Xenium output directory (``experiment.xenium`` with Parquet
+    tables) or an Atera output directory (``experiment.spatial`` with zipped
+    Zarr stores); the Atera stores are converted once into Xenium-layout tables
+    under ``output_dir`` (see :mod:`celladmix.atera`).
+
+    Control features (negative-control probes and codewords, blank and
+    unassigned codewords, genomic controls) are kept out of the gene matrix:
+    their class comes from the bundle's codeword category, the controls its
+    ``gene_panel.json`` lists, or the feature name. ``feature_classes`` maps
+    feature names to a class that takes precedence: ``"gene"`` counts a
+    feature as a gene, any other value sets it aside as a control of that
+    class. :meth:`features` lists every feature with its class.
+    """
 
     def __init__(
         self,
@@ -84,6 +132,7 @@ class CellAdmix:
         min_qv: float = -1.0,
         keep_unassigned: bool = False,
         keep_non_gene: bool = False,
+        feature_classes: Optional[dict] = None,
     ):
         self.source = None if source is None else Path(source)
         self.output_dir = Path(output_dir)
@@ -94,6 +143,7 @@ class CellAdmix:
         self.min_qv = float(min_qv)
         self.keep_unassigned = bool(keep_unassigned)
         self.keep_non_gene = bool(keep_non_gene)
+        self.feature_classes = {str(k): str(v) for k, v in (feature_classes or {}).items()}
         self.annotation = (
             read_annotation(annotation, annotation_col=annotation_col, cell_id_col=cell_id_col)
             if annotation is not None
@@ -177,6 +227,75 @@ class CellAdmix:
         """Cell table (id and position) from the input store."""
         return self._store_counts()[3]
 
+    def controls(self) -> pd.DataFrame:
+        """Per cell of the dataset (``cell_id``), the counts of the bundle's
+        control features by class, ``control_<class>`` (negative control
+        probes and codewords, unassigned and blank codewords, genomic
+        controls: the classes :meth:`features` lists), and the cell's ``cell_area`` and ``nucleus_area``
+        from cells.parquet (NaN when the bundle has none). Control molecules
+        are read under the dataset's cell filter and minimum QV, as the
+        genes are, and never enter the gene matrix."""
+        if getattr(self, "_controls", None) is None:
+            if self.source is None:
+                raise ValueError("controls() reads the source bundle; this dataset has no source path")
+            raw = _core.load_xenium_cell_controls(str(self.xenium_source(verbose=False)),
+                                                  cell_filter=self.cell_filter, min_qv=self.min_qv,
+                                                  feature_classes=self.feature_classes)
+            self._control_features = pd.DataFrame({"feature": raw["feature"], "class": raw["feature_class"],
+                                                   "molecules": raw["feature_molecules"]})
+            table = pd.DataFrame({f"control_{k}": v for k, v in sorted(raw["counts"].items())},
+                                 index=pd.Index(raw["cell_id"], name="cell_id"))
+            table["cell_area"] = raw["cell_area"]
+            table["nucleus_area"] = raw["nucleus_area"]
+            cells = pd.Index([str(c) for c in self.cells()["cell_id"]], name="cell_id")
+            table = table.reindex(cells)
+            counts = [c for c in table.columns if c.startswith("control_")]
+            table[counts] = table[counts].fillna(0).astype(int)
+            self._controls = table.reset_index()
+        return self._controls.copy()
+
+    def _panel_controls(self) -> dict:
+        """The controls the bundle's gene panel lists that the feature names
+        do not reveal, without those the user's ``feature_classes`` decide."""
+        if self.source is None or self.format not in ("xenium", "atera"):
+            return {}
+        panel = _core.xenium_panel_controls(str(self.xenium_source(verbose=False)))
+        return {k: v for k, v in panel.items() if k not in self.feature_classes}
+
+    def features(self) -> pd.DataFrame:
+        """Every feature of the bundle seen in the dataset's cells, with its
+        ``class`` (``"gene"`` or the control class), the rule that set it
+        (``source``: ``"user"`` for ``feature_classes``, ``"gene panel"`` for a
+        control the bundle's gene_panel.json lists under a gene-like name,
+        ``"bundle"`` for the codeword category or the feature name) and its
+        ``molecules`` in the dataset's cells. Genes come first, controls after,
+        by class."""
+        matrix, genes, _ = self.counts()
+        self.controls()
+        panel = self._panel_controls()
+        gene_rows = pd.DataFrame({"feature": genes, "class": "gene",
+                                  "molecules": np.asarray(matrix.sum(axis=1)).ravel().astype(int)})
+        table = pd.concat([gene_rows, self._control_features], ignore_index=True)
+        table["source"] = ["user" if f in self.feature_classes else "gene panel" if f in panel else "bundle"
+                           for f in table["feature"]]
+        table["order"] = (table["class"] != "gene").astype(int)
+        table = table.sort_values(["order", "class", "feature"]).drop(columns="order")
+        return table[["feature", "class", "source", "molecules"]].reset_index(drop=True)
+
+    def plot_annotation_tree(self, annotation=None, *, levels=None, **kwargs):
+        """The labels of the active annotation (or of ``annotation``)
+        arranged by the distance between their pooled expression profiles,
+        with the sets of labels the admixture model cannot tell apart;
+        ``levels`` names coarser annotations of the same cells drawn as
+        strips. See :func:`celladmix.plotting.plot_annotation_tree`."""
+        from .plotting import plot_annotation_tree
+
+        if annotation is None:
+            annotation = self.annotation
+        if annotation is None:
+            raise ValueError("plot_annotation_tree requires a cell annotation")
+        return plot_annotation_tree(self.counts(), annotation, levels=levels, **kwargs)
+
     def audit_admixture(self, **kwargs):
         """The admixture audit straight from the dataset.
 
@@ -203,28 +322,69 @@ class CellAdmix:
         return self
 
     def ensure_store(self, *, force: bool = False, materialize_molecules: bool = True, verbose: bool = True):
-        """Build or reuse the on-disk input store."""
-        if self.format != "xenium":
-            raise NotImplementedError("Python v1 currently implements Xenium stores")
+        """Build or reuse the on-disk input store.
+
+        Stores are built from Xenium and Atera output. A completed store of
+        any other input format (built by the R package, e.g. from a CosMx
+        molecule table) is reused as is.
+        """
+        if self.format not in ("xenium", "atera"):
+            manifest = None
+            if not force and self.store_dir.exists():
+                try:
+                    manifest = _core.read_input_store_manifest(str(self.store_dir))
+                except Exception:
+                    manifest = None
+            if manifest is not None and (manifest.get("has_molecules") or not materialize_molecules):
+                return manifest
+            raise NotImplementedError(
+                f"The Python bindings build input stores from Xenium and Atera output; "
+                f"build the {self.format!r} store with the R package and attach it with "
+                f"CellAdmix.attach_existing()")
         if self.source is None:
             raise ValueError(
                 "Cannot build an input store without a source path. "
                 "Pass source=... or attach to an existing completed run."
             )
+        if verbose and not getattr(self, "_panel_reported", False):
+            panel = self._panel_controls()
+            if panel:
+                print(f"The gene panel lists {len(panel)} controls under gene-like names, set aside as "
+                      f"{', '.join(sorted(set(panel.values())))}: {', '.join(sorted(panel))} "
+                      f"(features() lists every feature's class; feature_classes= overrides it)")
+            self._panel_reported = True
         # The C++ store builder owns parsing and parquet materialization; the
         # Python layer only normalizes user options and paths.
         return _core.build_xenium_store(
-            str(self.source),
+            str(self.xenium_source(verbose=verbose)),
             str(self.store_dir),
             cell_filter=self.cell_filter,
             gene_filter=self.gene_filter,
             min_qv=self.min_qv,
             keep_unassigned=self.keep_unassigned,
             keep_non_gene=self.keep_non_gene,
+            feature_classes=self.feature_classes,
             materialize_molecules=materialize_molecules,
             force=force,
             num_threads=self.num_threads,
         )
+
+    def xenium_source(self, *, force: bool = False, verbose: bool = True) -> Path:
+        """The Xenium bundle the store builder reads for this dataset's source.
+
+        A Xenium source is returned unchanged. An Atera output directory
+        (``experiment.spatial`` with Zarr stores) is converted once into
+        Xenium-layout Parquet tables under ``<output_dir>/atera_xenium``, which
+        are reused while the Atera files are unchanged.
+        """
+        from . import atera
+
+        if not atera.is_atera_bundle(self.source):
+            if self.format == "atera":
+                raise ValueError(f"Not an Atera output directory: {self.source}")
+            return self.source
+        return atera.ensure_xenium_tables(
+            self.source, self.output_dir / atera.CACHE_DIRNAME, force=force, verbose=verbose)
 
     def fit(
         self,
@@ -248,10 +408,23 @@ class CellAdmix:
         10 independent NMF restarts are run (more with higher thread counts),
         so the stability diagnostic and the ensemble correction have a full
         member pool.
+
+        ``nmf_fixed_h`` (a factor-by-gene frame with gene columns) replaces
+        the factorization by a fixed-profile projection: every molecule is
+        labeled against the given profiles in their given order, and
+        ``nmf_fixed_h_members`` (a list of frames of the same shape) becomes
+        the run's ensemble member pool. Multi-sample consensus fits use this
+        step; see :class:`celladmix.CellAdmixCollection`.
         """
         self.ensure_store(force=False)
         threads = int(num_threads or self.num_threads)
         explicit_n_runs = nmf_n_runs
+        fixed = _fixed_profile_arguments(
+            kwargs.pop("nmf_fixed_h", None), kwargs.pop("nmf_fixed_h_members", None))
+        if fixed is not None:
+            # Supplied profiles define the factor count and are labeled
+            # against as given (fixed-profile projection).
+            rank = int(len(fixed["nmf_fixed_h"]) // len(fixed["nmf_fixed_h_genes"]))
         rank = int(rank or recommended_rank(self.annotation, multiplier=rank_multiplier, cap=rank_cap))
         nmf_n_runs = int(nmf_n_runs or max(threads, 10))
         run_id = run_id or f"fit_rank{rank}_{nmf_variant}"
@@ -299,6 +472,7 @@ class CellAdmix:
             training_cell_strata=training_strata,
             annotation_hash=annotation_hash,
             verbose=verbose,
+            **(fixed or {}),
             **kwargs,
         )
         explicit_ncv_k = kwargs.get("ncv_k")

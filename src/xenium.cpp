@@ -7,6 +7,7 @@
 #include <parquet/arrow/reader.h>
 #include <parquet/file_reader.h>
 #include <parquet/statistics.h>
+#include <nlohmann/json.hpp>
 #include <zlib.h>
 
 #include <algorithm>
@@ -684,7 +685,8 @@ std::optional<std::size_t> find_optional_field(
 
 // Detect the common unassigned-cell sentinels used in Xenium output.
 bool is_unassigned_cell_id(const std::string& cell_id) {
-  return cell_id.empty() || cell_id == "UNASSIGNED" || cell_id == "0" || cell_id == "cell_0";
+  return cell_id.empty() || cell_id == "UNASSIGNED" || cell_id == "0" ||
+      cell_id == "-1" || cell_id == "cell_0";
 }
 
 std::optional<std::pair<double, double>> parquet_numeric_minmax(
@@ -890,8 +892,7 @@ void load_xenium_transcripts_csv(
     }
 
     const std::string cell_id = fields[cell_col];
-    if (!options.keep_unassigned &&
-        (cell_id.empty() || cell_id == "UNASSIGNED" || cell_id == "0" || cell_id == "cell_0")) {
+    if (!options.keep_unassigned && is_unassigned_cell_id(cell_id)) {
       continue;
     }
 
@@ -918,7 +919,8 @@ void load_xenium_transcripts_csv(
       continue;
     }
     if (!options.keep_non_gene &&
-        !xenium_is_biological_feature(
+        !xenium_keeps_feature(
+            options,
             gene,
             use_codeword_category_filter && fields.size() > *codeword_category_col
                 ? fields[*codeword_category_col]
@@ -1223,7 +1225,8 @@ void load_xenium_transcripts_parquet(
         continue;
       }
       if (!options.keep_non_gene &&
-          !xenium_is_biological_feature(
+          !xenium_keeps_feature(
+              options,
               gene,
               codeword_category_view.has_value() ? codeword_category_view->value(row) : std::string(),
               is_gene_view.has_value() ? is_gene_view->value(row) : std::string())) {
@@ -1461,13 +1464,52 @@ XeniumManifest read_xenium_manifest(const std::string& path) {
   return manifest;
 }
 
+std::map<std::string, std::string> read_xenium_panel_controls(const std::string& dataset_dir) {
+  std::map<std::string, std::string> out;
+  // a manifest path stands for its bundle directory
+  const std::string dir = std::filesystem::is_directory(dataset_dir) ? dataset_dir : dirname_of(dataset_dir);
+  const std::string path = join_path(dir, "gene_panel.json");
+  if (!file_exists(path)) return out;
+  nlohmann::json json;
+  try {
+    std::ifstream in(path);
+    in >> json;
+  } catch (const std::exception&) {
+    return out;
+  }
+  const auto payload = json.find("payload");
+  if (payload == json.end() || !payload->contains("targets")) return out;
+  for (const auto& target : (*payload)["targets"]) {
+    if (!target.contains("type") || !target["type"].is_object()) continue;
+    const auto& type = target["type"];
+    const std::string descriptor = type.value("descriptor", std::string());
+    if (descriptor.empty() || xenium_category_is_biological_gene(descriptor)) continue;
+    if (!type.contains("data") || !type["data"].is_object()) continue;
+    const std::string name = type["data"].value("name", std::string());
+    if (name.empty() || xenium_feature_name_is_control(name)) continue;
+    // the panels' "negative_control" targets are the negative-control probes
+    std::string cls = descriptor == "negative_control" ? "negative_control_probe" : xenium_lower_ascii(descriptor);
+    for (auto& c : cls) {
+      if (c == ' ' || c == '-') c = '_';
+    }
+    out[name] = cls;
+  }
+  return out;
+}
+
+XeniumLoadOptions with_xenium_panel_controls(XeniumLoadOptions options, const std::string& dataset_dir) {
+  options.panel_feature_classes = read_xenium_panel_controls(dataset_dir);
+  return options;
+}
+
 // Load one Xenium bundle into TranscriptTable and CellTable objects.
 XeniumBundleData load_xenium_bundle(
     const std::string& manifest_path_or_dir,
-    const XeniumLoadOptions& options) {
+    const XeniumLoadOptions& input_options) {
   auto stage_start = std::chrono::steady_clock::now();
   XeniumBundleData data;
   const std::string manifest_path = resolve_manifest_path(manifest_path_or_dir);
+  const XeniumLoadOptions options = with_xenium_panel_controls(input_options, dirname_of(manifest_path));
   data.manifest = read_xenium_manifest(manifest_path);
   emit_load_progress(options, "Read Xenium manifest: " + manifest_path, stage_start);
   const std::string dataset_dir = dirname_of(manifest_path);

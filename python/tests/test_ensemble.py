@@ -180,6 +180,14 @@ class EnsembleTests(unittest.TestCase):
         self.assertTrue(((correction.rules["support"] >= 0) & (correction.rules["support"] <= 1)).all())
         single = score.correct(detected, p_thresh=0.9, name="ens_single", ensemble=1)
         self.assertEqual(single.ensemble()["members"], 1)
+        # the correction as an AnnData object in the shared output layout
+        from output_checks import check_output_layout
+        adata = correction.to_anndata()
+        check_output_layout(self, adata, "factor")
+        self.assertIn("celladmix_factors", adata.obsm)
+        summary = correction.cell_summary().set_index("cell_id").reindex(adata.obs_names)
+        np.testing.assert_allclose(adata.obs["n_removed"].to_numpy(dtype=float),
+                                   summary["n_removed"].to_numpy(dtype=float), atol=1e-6)
 
 
 if __name__ == "__main__":

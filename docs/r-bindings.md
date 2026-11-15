@@ -33,6 +33,7 @@ The main objects are:
 | `CellAdmixFit` | NMF factors, molecule assignments, smoothed labels, cell-level factor fractions, and plotting helpers. |
 | `CellAdmixScore` | Source/target/factor admixture evidence from bridge, membrane, or coherence scoring. |
 | `CellAdmixCorrection` | Rule-based molecule removal results and corrected sparse counts. |
+| `CellAdmixCollection` | Several per-sample datasets processed as one analysis; see [multisample.md](multisample.md). |
 
 ## Input Sources
 
@@ -47,11 +48,21 @@ bundle and stores encoded molecules, cells, genes, and reusable intermediate
 artifacts in `output_dir`.
 
 By default, Xenium control/codeword/non-gene features are excluded while
-building the input store. Use `keep_non_gene = TRUE` only when explicitly
-diagnosing control features.
+building the input store. `ds$features()` lists each feature's class and the
+rule that set it, `feature_classes = c(feature = "class")` overrides the
+class of named features, and `ds$controls()` counts the controls per cell and
+class, with each cell's area and nucleus area, under the dataset's crops, cell
+filter and minimum QV ([inputs.md](inputs.md)); `keep_non_gene = TRUE` would
+instead put them into the gene matrix.
 
-See [inputs.md](inputs.md) for supported Xenium files, stain-image discovery,
-and cropping/filtering options.
+10x Atera output directories (with `experiment.spatial` and zipped Zarr
+stores) are passed the same way. Their stores are written once as
+Xenium-layout tables under `output_dir/atera_xenium` by the Python command
+`python -m celladmix.atera`, which R runs with the interpreter set by
+`options(cellAdmix.python = ...)` or `CELLADMIX_PYTHON`.
+
+See [inputs.md](inputs.md) for supported Xenium and Atera files, stain-image
+discovery, and cropping/filtering options.
 
 ### Tabular Molecule Tables
 
@@ -141,6 +152,14 @@ parameters match — useful after package upgrades, which are reported in the
 reuse message but do not trigger refits on their own. Scores and corrections
 are recomputed on every call and never go stale.
 
+A fit can also be made against given gene profiles instead of a
+factorization: `ds$fit(nmf_fixed_h = profiles)` labels every molecule
+against the supplied factor-by-gene matrix (gene names as column names) in
+its given order, and `nmf_fixed_h_members` supplies a list of matrices of
+the same shape as the run's ensemble member pool. This is the projection
+step of the multi-sample consensus factorization
+([multisample.md](multisample.md)).
+
 Useful fit diagnostics:
 
 ```r
@@ -228,6 +247,8 @@ audit$plot_map()                   # admixture-rate map (% of target-type molecu
 audit$plot_exposure()              # pooled excess-exposure profile, 95% intervals
 audit$plot_exposure("Exocrine epithelial", "Endothelial", correction = correction)
 audit$plot_remaining(list(membrane = correction))  # admixture left per correction
+audit$exposure(correction = correction)            # per-bin table behind plot_exposure()
+audit$remaining(list(membrane = correction))       # table behind plot_remaining()
 ```
 
 The audit can also correct the admixture it measures, through the
@@ -236,7 +257,8 @@ cell's counts are decomposed into the cell's own expression, contamination
 from each detected source type, ambient background, and
 neighborhood-induced expression; the contamination and ambient shares are
 removed while the induced ones are retained. The fit runs in the C++ core
-(seconds to a few minutes depending on dataset size) and returns a
+(seconds to a few minutes on panels of a few hundred to 5,000 genes, hours on
+larger panels and whole-transcriptome datasets) and returns a
 correction object that `evaluate()` accepts, together with the model's
 per-cell decomposition:
 
@@ -249,13 +271,31 @@ model$composition("Exocrine epithelial", "Ductal/tumor epithelial")
 correction <- model$correct()      # corrected counts, induced expression kept
 model$correct(retain_induced = FALSE)  # ... or removed along with contamination
 audit$evaluate(correction)         # verified like any other correction
+model$expectation("Ductal/tumor epithelial")  # the fitted components per cell and gene
+model$detect_responses()           # neighbor-type associations, per type and gene
+model$retain_responses(responses)  # ... kept in the correction
+celladmix_influence_summary(responses)        # one row per neighboring type and target
+celladmix_plot_influence_overview(responses)  # the standard overview, two panels
+model$realize(nmf_fit)             # a molecule-level corrected store: the
+                                   # removal drawn at random per cell and gene
 ```
+
+The factor-based cleanup takes the model's removal as a limit per cell
+and gene, `nmf_fit$correct(score, cap = model)`: the vote still chooses
+which molecules go, and where it removes more of a gene from a cell than
+`cap_scale` times the model's amount the surplus is restored, the
+molecules with the fewest votes first (see
+[python-bindings.md](python-bindings.md) for the measured trade-off).
 
 The `init` argument selects the expression-program initialization: an
 NMF fit's factor-labeled molecules (the recommended configuration, and
 the default for a fit-derived audit), `"clusters"` (the default for a
 dataset-derived audit), `"pseudobulk"`, or a named list of explicit
-profile matrices.
+profile matrices. `verbose = TRUE` prints timestamped `[INFO ...]`
+progress lines while the fit runs — its stages, and per target type the
+dose prior, each expectation-maximization pass with its log-likelihood,
+and the molecules attributed to contamination — which is useful for
+long fits on large datasets.
 `audit$correct_generative()` remains as the one-call convenience.
 
 Neither the audit nor the generative model requires a factorization:
@@ -269,9 +309,26 @@ correction <- audit$fit_generative()$correct()
 audit$evaluate(correction)
 ```
 
+The model takes each label's pooled expression profile as what its
+cells express, so two labels whose profiles are nearly the same are
+one type to it. `ds$plot_annotation_tree()` draws the labels of the
+active annotation (`audit$plot_annotation_tree(labels)` any labeling of
+the audit's cells) arranged by the total-variation distance between
+their profiles, every branch under 0.15 colored as a set the model
+cannot tell apart, with coarser annotation levels as strips beside the
+labels (`levels = list(L1 = ..., L2 = ...)`, from the coarsest to the
+finest) and the sampling noise of a distance as a gray band. A set is
+either two names for one population, to be given one label or one
+source type, or a population made largely of another's material, which
+keeps its label; a set whose strip shows two values of the level used
+as the fit's types is a population the grouping splits.
+
 `audit$evaluate(correction)` verifies a correction against the same
 measurements: per-pair cleanup sensitivity, the own-marker false-removal
-rate per cell type (removal of near-surely-genuine molecules), a warning
+rate per cell type (removal of near-surely-genuine molecules), the excess
+yardstick (per cell type, the share of the shed genes' content above the
+level in the type's reference cells against the share removed; see
+[audit.md](audit.md)), a warning
 for any detected pair whose molecules the correction measurably failed to
 remove (based on the corrected counts themselves, since ensemble members
 can remove molecules for pairs absent from the primary rule list and rules
@@ -281,7 +338,9 @@ type loses more than 25% of its own-marker molecules.
 ```r
 report <- audit$evaluate(correction)
 report$summary()
+report$yardstick()
 report$plot_cleanup()
+report$plot_map()                  # admixture maps before and after the correction
 ```
 
 The reported rates and molecule counts include the contamination present
@@ -349,6 +408,83 @@ single-fit correction with a message.
 molecules — usually a sign that the factorization has no native factor for
 that type; the minimum-molecule gate for the warning is
 `options(celladmix.overremoval_min_molecules = )`.
+
+### Saving the corrected data
+
+Every correction, factor-based or generative, single-sample or
+collection, becomes one `SingleCellExperiment` with `$to_sce()` (or
+`celladmix_as_sce(correction)`): the corrected counts as the assay
+`corrected` and the original counts as `counts`, the removal per cell in
+`colData`, the coordinates and per-cell matrices in `reducedDims`, the
+removed share per gene in `rowData`, and the correction's tables in
+`metadata(sce)$celladmix`. The layout is the one the Python package
+writes to AnnData, described in [outputs.md](outputs.md).
+`celladmix_add_to_sce()` and `celladmix_add_to_seurat()` add the same
+content to an object you already have, matching cells by name.
+
+```r
+sce <- correction$to_sce()
+saveRDS(sce, "corrected.rds")
+seu <- celladmix_add_to_seurat(seu, correction = correction)   # assay "cellAdmix" and metadata
+```
+
+## Multi-Sample Processing
+
+Samples that share one annotation scheme can be processed with one shared
+factor space and one pooled rule set, so that replicates are treated by the
+same procedure:
+
+```r
+collection <- cellAdmixCollection(list(rep1 = ds1, rep2 = ds2))
+consensus <- collection$fit_consensus()
+score <- consensus$score_bridge()
+rules <- score$rules()            # pooled evidence, sample_support per rule
+correction <- score$correct(rules = rules)
+correction$counts(sample = "rep1")
+score$correct(rules = rules, apply_rules = "where_present")  # cohorts: skip rules on programs a sample lacks
+```
+
+The consensus factorization pools the factors of every restart of every
+sample, clusters them into programs, takes the per-gene median
+of each program as its shared profile, and projects every sample onto the
+shared profiles; scoring pools the per-sample evidence into one rule set
+with per-sample support; correction votes with one ensemble of restarts
+shared by all samples, applying every rule in every sample unless
+`apply_rules = "where_present"` confines each rule to the samples whose
+own restarts carry its program; the audit runs per sample. Per-factor recurrence and stability
+tables and a loss-gap table show how well the shared space represents each
+sample. The generative model is fitted on every sample alike through the
+collection's audit: `audits <- collection$audit_admixture()` makes one
+audit per sample, `audits$fit_generative()` fits each sample on its own,
+pools the decisions of those fits (the pairs with their gene sets, the
+gene ownership with the genes the samples' own fits assign to different
+owners contested and untouchable in both, the genes the screens
+selected; `model$decisions`, `summary(model$decisions)`,
+`celladmix_contested_genes(model$decisions)`, `model$decision_support()`)
+and fits each
+sample again with them, and once more with one set of expression programs
+per type held fixed (`model$shared_programs`), and
+`model$correct()` returns the per-sample corrections
+(`counts(sample = "rep1")`, `summary()`); the amounts stay each sample's
+own, the source profiles included unless `profiles = TRUE` asks for one
+profile per pair averaged over the samples. `groups` marks groups of
+replicates, within which the decisions and programs are shared;
+`decisions_over` and `programs_over` set each to be shared within the
+groups (`"group"`, the default), over the whole collection
+(`"collection"`) or not at all (`"sample"`); `detect_over`, with the same
+choices, sets the samples whose summed evidence is tested for the pairs
+none of them detects alone, a pair found so being fitted in all of them.
+`celladmix_pool_decisions(models)` makes the pooled set from any models,
+`celladmix_share_programs(models)` the shared programs, and
+`audit$fit_generative(decisions = ...)` fits one sample with them. See
+[multisample.md](multisample.md) for the method and the diagnostics, and
+the [two-replicate example](../examples/xenium_breast_replicates/breast_replicates_multisample.md)
+for a rendered walkthrough with every diagnostic explained, and the
+[CosMx replicate example](../examples/cosmx_lung_replicates/generative_multisample.md)
+for the generative model on three serial sections of one patient, and
+the [CosMx cohort example](../examples/cosmx_lung_cohort/generative_cohort.md)
+for eight sections of five patients grouped by patient, with the
+overview of influences and a comparison between patients.
 
 ## Clustering and Annotation
 

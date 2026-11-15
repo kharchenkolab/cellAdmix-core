@@ -59,12 +59,14 @@ class CellAdmixCorrection:
         matrix = sparse.csc_matrix((data, indices, indptr), shape=(len(genes), len(cells)))
         return matrix, pd.Index(genes, name="gene"), pd.Index(cells, name="cell_id")
 
-    def to_anndata(self):
-        """Return corrected counts as an AnnData object with cells x genes orientation."""
-        import anndata as ad
+    def to_anndata(self, responses=None):
+        """The correction as an AnnData object: the corrected counts in
+        ``X``, the original counts in ``layers["counts"]``, the per-cell
+        removal, coordinates and factor composition, and the rules in
+        ``uns["celladmix"]``. See :func:`celladmix.to_anndata`."""
+        from .outputs import to_anndata
 
-        matrix, genes, cells = self.counts()
-        return ad.AnnData(X=matrix.T.tocsr(), obs=pd.DataFrame(index=cells), var=pd.DataFrame(index=genes))
+        return to_anndata(self, responses)
 
     def cell_state_umap(
         self,
@@ -149,3 +151,45 @@ def _compact_correction_summary(summary: pd.DataFrame) -> pd.DataFrame:
     for cell_type, group in data.groupby("cell_type", sort=True):
         rows.append(summarize(group, str(cell_type)))
     return pd.DataFrame(rows)
+
+
+# ---- molecule-level removal from count-level amounts ------------------------
+
+def removal_amounts(source, retain_induced=True):
+    """Per (cell, gene) removal amounts as three lists (cell identifiers,
+    gene names, fractional molecule counts) from a fitted generative model
+    (its removal, with or without the induced share retained) or from a
+    ``(removed_matrix, genes, cell_ids)`` triple with the matrix in genes x
+    cells orientation."""
+    from scipy import sparse
+
+    if hasattr(source, "_removed") and hasattr(source, "_matrix"):
+        values = source._removed if retain_induced else source._removed_strict
+        matrix = sparse.csc_matrix(
+            (np.asarray(values, dtype=float), source._matrix.indices, source._matrix.indptr),
+            shape=source._matrix.shape)
+        genes, cell_ids = source._genes, source._cells
+    else:
+        matrix, genes, cell_ids = source
+        matrix = sparse.csc_matrix(matrix, dtype=float)
+    coo = matrix.tocoo()
+    ok = coo.data > 0
+    genes = np.asarray([str(g) for g in genes])
+    cell_ids = np.asarray([str(c) for c in cell_ids])
+    return (cell_ids[coo.col[ok]].tolist(), genes[coo.row[ok]].tolist(),
+            coo.data[ok].astype(float).tolist())
+
+
+def realize_correction(fit, model, *, name="generative", seed=0, retain_induced=True):
+    """A molecule-level correction from a fitted generative model: in every
+    cell and gene the number of molecules the model removes (its fractional
+    amount, rounded stochastically with ``seed``) is drawn at random from
+    the cell's molecules of that gene, and the corrected store is written
+    under the run as ``corrected/<name>`` by the native writer, in the
+    layout of the factor-based cleanup. With ``retain_induced=False`` the
+    induced share is removed as well."""
+    cell_ids, genes, amounts = removal_amounts(model, retain_induced=retain_induced)
+    out_dir = Path(fit.run_path) / "corrected" / name
+    result = _core.realize_run(str(fit.run_path), str(out_dir), cell_ids, genes, amounts, int(seed))
+    result["realization"]["retained_induced"] = bool(retain_induced)
+    return CellAdmixCorrection(str(out_dir), result, rules=None)

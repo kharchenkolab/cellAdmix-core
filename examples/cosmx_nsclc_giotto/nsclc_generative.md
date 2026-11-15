@@ -1,16 +1,6 @@
 Generative Admixture Correction on CosMx NSCLC
 ================
 
--   <a href="#the-admixture-pattern-between-cell-types"
-    id="toc-the-admixture-pattern-between-cell-types">The admixture pattern
-    between cell types</a>
--   <a href="#correcting-with-the-generative-model"
-    id="toc-correcting-with-the-generative-model">Correcting with the
-    generative model</a>
--   <a href="#the-induction-pattern" id="toc-the-induction-pattern">The
-    induction pattern</a>
--   <a href="#verification" id="toc-verification">Verification</a>
-
 The generative model corrects admixture by decomposing each cell’s
 counts into the cell’s own expression, contamination from each
 neighboring cell type, ambient background, and expression the cell
@@ -18,9 +8,9 @@ switched on in response to its neighborhood; the contamination and
 ambient shares are removed, the induced expression retained
 ([docs/generative.md](../../docs/generative.md)). This page runs it on
 the CosMx NSCLC dataset and characterizes both sides of the separation:
-the pattern of material moving between cell types, and the induced
-programs the correction preserves. One platform note applies throughout:
-this CosMx export carries no nucleus-overlap flag, so the model uses
+the pattern of admixture between cell types, and the induced programs
+the correction preserves. One platform note applies throughout: this
+CosMx export carries no nucleus-overlap flag, so the model uses
 whole-cell rather than cytoplasmic source profiles.
 
 ``` r
@@ -100,46 +90,31 @@ model
     ## cellAdmix generative model
     ##   pairs: 27 
     ##   induced genes retained: 88 
-    ##   removed molecules (expected): 2,645,086 
+    ##   removed molecules (expected): 4,036,320 
     ##   initialization: nmf_factors
 
 ``` r
 correction <- model$correct()
 ```
 
-The per-cell contamination fractions for the largest pair, by exposure
-and in space:
+The per-cell decomposition of the largest pair’s target type, averaged
+by exposure to the source, and the pair’s contamination fraction in
+space (the figure helpers are those of the model documentation, in
+[examples/generative\_plots/generative\_plots.R](../generative_plots/generative_plots.R)):
 
 ``` r
 top_pair <- pairs[order(-pairs$admixed_molecules), ][1, ]
-comp <- model$composition(top_pair$source, top_pair$target)
 cells_xy <- ds$cells()
-expo <- setNames(
-  cellAdmixCore:::.celladmix_source_exposure_counts(
-    cells_xy, cell_annotation, 15L)$counts[, top_pair$source],
-  as.character(cells_xy$cell_id))
-comp$exposure <- pmin(expo[comp$cell_id], 4)
-ggplot(comp, aes(factor(exposure), contamination)) +
-  geom_boxplot(outlier.size = 0.3, fill = "#f4a582") +
-  labs(x = sprintf("%s cells among 15 nearest neighbors", top_pair$source),
-    y = sprintf("fraction of the %s cell's molecules\nattributed to %s contamination",
-      top_pair$target, top_pair$source)) +
-  theme_classic(base_size = 11)
+expo <- generative_exposure(cells_xy, cell_annotation, top_pair$source)
+generative_plot_composition(model, top_pair$target, expo,
+  sprintf("%s cells among 15 nearest neighbors", top_pair$source))
 ```
 
 <img src="nsclc_generative_files/figure-gfm/composition-1.png" alt="" width="576" style="display: block; margin: auto;" />
 
 ``` r
-xy <- cells_xy[match(comp$cell_id, as.character(cells_xy$cell_id)), ]
-ggplot(cbind(comp, x = xy$x, y = xy$y), aes(x, y,
-    color = pmin(contamination, 0.5))) +
-  geom_point(size = 0.2) +
-  scale_color_viridis_c(option = "inferno",
-    name = sprintf("%s share\nof %s content",
-      top_pair$source, top_pair$target)) +
-  coord_equal() +
-  labs(x = NULL, y = NULL) +
-  theme_void(base_size = 11)
+generative_plot_composition_map(model, top_pair$source, top_pair$target,
+  cells_xy, cap = 0.5)
 ```
 
 <img src="nsclc_generative_files/figure-gfm/composition-map-1.png" alt="" width="720" style="display: block; margin: auto;" />
@@ -156,59 +131,62 @@ head(induced[order(-induced$excess),
 ```
 
     ##         source       target   gene    excess     fold         z
-    ## 36 endothelial immune other HSPA1A 10822.071 4.115105 17.490821
-    ## 37 endothelial immune other HSPA1B  9197.786 4.069366 16.709907
-    ## 43  macrophage immune other   GLUL  7484.991 2.531702  9.664467
-    ## 46  macrophage immune other   SRGN  7152.531 5.427598 20.806512
-    ## 41  macrophage immune other   NPPC  6637.024 2.434140  8.265147
-    ## 84  macrophage    malignant  DUSP5  5885.255 7.805123 24.148229
-    ## 20 endothelial   fibroblast COL4A2  5441.595 4.089343 15.346516
-    ## 5   macrophage  endothelial  DUSP5  5257.256 6.922895 16.729088
-    ## 28  macrophage   fibroblast  DUSP5  5209.542 3.296002 10.064301
-    ## 16 endothelial   fibroblast COL4A1  4278.497 3.739423 14.421736
+    ## 36 endothelial immune other HSPA1A 10822.071 4.115171 17.491108
+    ## 37 endothelial immune other HSPA1B  9197.786 4.069436 16.710196
+    ## 43  macrophage immune other   GLUL  7484.991 2.531707  9.664497
+    ## 46  macrophage immune other   SRGN  7152.531 5.427596 20.806507
+    ## 41  macrophage immune other   NPPC  6637.024 2.434149  8.265193
+    ## 84  macrophage    malignant  DUSP5  5885.255 7.805135 24.148246
+    ## 20 endothelial   fibroblast COL4A2  5441.595 4.089372 15.346613
+    ## 5   macrophage  endothelial  DUSP5  5257.256 6.922913 16.729102
+    ## 28  macrophage   fibroblast  DUSP5  5209.542 3.296008 10.064315
+    ## 16 endothelial   fibroblast COL4A1  4278.497 3.739438 14.421793
 
-The contrast between a transferred and an induced gene, for the pair
-with the strongest induced signal — the observed rise of the transferred
-gene is flattened to the unexposed level, while the induced gene keeps
-its gradient:
+The contrast between an admixed and an induced gene, for the pair with
+the strongest induced signal — the observed rise of the admixed gene is
+flattened to the unexposed level, while the induced gene keeps its
+gradient:
 
 ``` r
 ind_top <- induced[order(-induced$excess), ][1, ]
 mk <- audit$markers(ind_top$source, ind_top$target)
-transfer_gene <- setdiff(mk$pool, induced$gene)[1]
+admixed_gene <- setdiff(mk$pool, induced$gene)[1]
 before <- ds$counts()
 after <- correction$counts()
 t_cells <- model$composition(ind_top$source, ind_top$target)$cell_id
-expo_t <- setNames(
-  cellAdmixCore:::.celladmix_source_exposure_counts(
-    cells_xy, cell_annotation, 15L)$counts[, ind_top$source],
-  as.character(cells_xy$cell_id))[t_cells]
-tot <- Matrix::colSums(before[, t_cells])
-bins <- pmin(expo_t, 3)
-rate_by_bin <- function(m, gene) {
-  tapply(m[gene, t_cells], bins, sum) / tapply(tot, bins, sum) * 1e3
-}
-df <- do.call(rbind, lapply(c(transfer_gene, ind_top$gene), function(g) {
-  rbind(
-    data.frame(gene = g, counts = "observed", bin = 0:3,
-      rate = as.numeric(rate_by_bin(before, g))),
-    data.frame(gene = g, counts = "corrected", bin = 0:3,
-      rate = as.numeric(rate_by_bin(after, g))))
-}))
-df$gene <- factor(df$gene, levels = c(transfer_gene, ind_top$gene),
-  labels = c(sprintf("%s (transferred)", transfer_gene),
-    sprintf("%s (induced)", ind_top$gene)))
-ggplot(df, aes(bin, rate, color = counts)) +
-  geom_line() + geom_point() +
-  facet_wrap(~gene, scales = "free_y") +
-  scale_color_manual(values = c(observed = "#c0392b",
-    corrected = "#2980b9")) +
-  labs(x = sprintf("%s cells among 15 nearest neighbors", ind_top$source),
-    y = sprintf("rate in %s cells (per 1,000 molecules)", ind_top$target)) +
-  theme_classic(base_size = 11)
+expo_t <- generative_exposure(cells_xy, cell_annotation, ind_top$source)
+generative_plot_gene_contrast(before, after, t_cells, expo_t,
+  c(admixed_gene, ind_top$gene),
+  sprintf("%s cells among 15 nearest neighbors", ind_top$source),
+  sprintf("rate in %s cells (per 1,000 molecules)", ind_top$target))
 ```
 
 <img src="nsclc_generative_files/figure-gfm/gene-contrast-1.png" alt="" width="816" style="display: block; margin: auto;" />
+
+Beyond the genes the model retains by its own screen, the corrected
+counts support the general question of which genes — of any ownership,
+in either direction — change in the target cells with the source’s
+proximity, tested jointly across all sources
+([docs/generative.md](../../docs/generative.md), Figure 5). The same
+test on the observed counts shows what the correction changes. A change
+is reported at six standard errors (dotted line) and at least a 4%
+change per neighboring cell; reported genes are colored by direction,
+and genes not reported are small grey dots. Filled circles are genes
+with essentially none of their content removed as admixture and no
+meaningful share of the source’s admixture profile; filled squares are
+genes partly removed as admixture, whose change after correction rests
+on the model’s estimate of the admixed part. On the left (observed
+counts), hollow circles are associations reported before correction but
+not after: the admixture accounts for them. The most significant
+reported genes are named in each panel:
+
+``` r
+changes <- generative_induced_changes(before, after, model, cells_xy,
+  cell_annotation, ind_top$target)
+generative_plot_volcano_pair(changes, ind_top$source)
+```
+
+<img src="nsclc_generative_files/figure-gfm/volcano-1.png" alt="" width="1056" style="display: block; margin: auto;" />
 
 ## Verification
 
@@ -224,16 +202,25 @@ report$summary()
     ## [1] 4381180
     ## 
     ## $leakage_removed_overall
-    ## [1] 0.7833605
+    ## [1] 0.9926342
     ## 
     ## $median_pair_sensitivity
-    ## [1] 0.928304
+    ## [1] 1
     ## 
     ## $own_marker_false_removal
     ## [1] 0
     ## 
     ## $worst_false_removal
     ## [1] "endothelial"
+    ## 
+    ## $yardstick_excess_share
+    ## [1] 0.1338335
+    ## 
+    ## $yardstick_removed_share
+    ## [1] 0.1387287
+    ## 
+    ## $yardstick_deviation
+    ## [1] 0.1526104
 
 ``` r
 report$plot_cleanup()
@@ -243,5 +230,5 @@ report$plot_cleanup()
 
 The model never removes a target type’s own marker genes, and induced
 expression is only recognizable when disproportionate to the source’s
-transfer profile — see the identifiability limit in
+admixture profile — see the identifiability limit in
 [docs/generative.md](../../docs/generative.md).

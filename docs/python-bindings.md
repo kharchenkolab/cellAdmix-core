@@ -2,8 +2,8 @@
 
 The Python package exposes the same C++ analysis store and persisted run
 artifacts used by the R package. The current implementation is focused on
-Xenium bundles and the scverse ecosystem; tabular and other input adapters can
-reuse the same store abstraction later.
+10x Xenium and Atera bundles and the scverse ecosystem; tabular and other input
+adapters can reuse the same store abstraction later.
 
 ## Install
 
@@ -37,6 +37,11 @@ counts, genes, cells = correction.counts()
 `CellAdmix()` validates configuration and owns an on-disk output/cache
 directory. The full molecule table is not loaded into Python memory. Fitting,
 scoring, and correction call the C++ core through pybind11.
+
+An Atera output directory is passed in place of the Xenium bundle. Its Zarr
+stores are written once as Xenium-layout tables under `out/atera_xenium`
+(`ds.xenium_source()` returns that directory); the conversion needs the
+`atera` extra (see [inputs.md](inputs.md#atera)).
 
 Fitted runs are cached on disk by run id and reused only when the requested
 parameters match the cached run: `fit()` compares the requested parameters
@@ -73,6 +78,29 @@ correction computes and caches per-member molecule labelings in the run
 directory; runs fitted with `nmf_n_runs=1` (or cached runs whose stores lack
 a restart member pool) fall back to the single-fit correction with a message.
 
+The vote removes whole factors' molecules from a cell type, so where a
+factor carries part of the type's own expression it removes own
+molecules too. `score.correct(..., cap=model)` limits the removal in every
+cell and gene to the amount a fitted generative model
+(`audit.fit_generative()`, see [generative.md](generative.md)) attributes
+to admixture there, times `cap_scale` (default 1), rounded stochastically
+(`cap_seed`): the vote still chooses which molecules go, and where it
+removes more of a gene from a cell than that amount the surplus is
+restored, the molecules with the fewest votes first. `cap` also accepts a
+`(removed_matrix, genes, cell_ids)` triple in genes × cells orientation
+for any other count-level removal. The cap is applied in the core before
+the corrected store is written (the R bindings take the same `cap`
+argument in `fit$correct()`), and `correction.manifest["cap"]` records
+the amount, the rounded cap and the number of molecules restored. The cap
+trades recall for specificity: on a simulated pancreas section with a
+known origin per molecule the ten-member vote recalls 0.79 of the
+admixed molecules at 9.9% own-molecule loss and 3.3% own-marker removal,
+and capped at the generative amount 0.73 at 3.5% and none, the precision
+of the removal rising from 0.82 to 0.92 (the own-marker removal stays at
+none at a larger `cap_scale` too, since the model's profiles are zero on
+the genes a target type owns); the vote and the model place their removal in
+different cells, and a strict cap only ever cuts.
+
 `correct()` warns when a rule set removes more than 60% of a cell type's
 molecules — usually a sign that the factorization has no native factor for
 that type; the minimum-molecule gate for the warning is
@@ -84,7 +112,102 @@ Default behavior mirrors the R API:
 - Molecule node potentials: gene-loading based scoring.
 - Rank: `ceil(1.2 * number_of_annotation_labels)`, capped at 30.
 - Xenium control/codeword/non-gene features are excluded during input-store
-  construction. Pass `keep_non_gene=True` only for control-feature diagnostics.
+  construction. `ds.features()` lists each feature's class and the rule that
+  set it, `feature_classes={"feature": "class"}` overrides the class of named
+  features, and `ds.controls()` counts the controls per cell and class, with
+  each cell's area and nucleus area, under the dataset's cell filter and
+  minimum QV ([inputs.md](inputs.md)); `keep_non_gene=True` would instead put
+  them into the gene matrix.
+- NMF restarts: at least 10 by default (more on higher thread counts), with
+  every restart's loadings kept as the ensemble member pool.
+
+### Loading Existing Runs
+
+Persisted runs can be reattached without refitting or manually globbing the
+private run directory layout:
+
+```python
+fit = ca.CellAdmixFit.load("out/runs/fit_rank8_ls_nmf",
+                          source="data",
+                          annotation=cell_annotation)
+```
+
+or, when working from an output directory:
+
+```python
+ds = ca.CellAdmix.attach_existing("out", source="data", annotation=cell_annotation)
+fit = ds.load_fit("fit_rank8_ls_nmf")
+```
+
+The `source` argument is optional when the input-store manifest records a usable
+source path. It is required for methods that need original bundle-side files,
+such as membrane image discovery or cell-boundary plotting, if the path cannot
+be inferred.
+
+### Factor Indexing
+
+The Python public API uses one-based factors throughout:
+
+- integer factor ids are in `1..K` and are stored in a `factor` column;
+- display labels are strings such as `F1`, `F2`, ... in `factor_label`;
+- cell-level columns remain `factor_1_fraction`, `factor_2_fraction`, ...
+  and `dominant_factor` is one-based.
+
+The on-disk `molecules.parquet` file stores the implementation label as a
+zero-based integer. This is an internal detail. Use `fit.molecules(raw=True)`
+only when debugging the persisted parquet representation directly.
+
+### Scoring Additional Molecules
+
+Small same-fit or synthetic molecule tables can be scored against the learned
+factor loadings without refitting:
+
+```python
+scored = fit.score_molecules(
+    new_molecules,              # columns include at least "gene"
+    return_scores=True,
+)
+```
+
+The returned table includes `factor`, `factor_label`, and `factor_margin`.
+With `return_scores=True`, it also includes pre-smoothing soft scores in
+columns `F1..FK`. These scores are the gene-loading molecule potentials used by
+the default pipeline.
+
+This helper only scores the molecule rows supplied by the caller. Molecules
+removed during input-store construction, for example by a strict QV threshold
+or by excluding unassigned molecules, are not recoverable from a completed run
+unless they are supplied separately or the store was built with permissive
+filters.
+
+To also apply the same within-cell hard smoothing used by the fit pipeline:
+
+```python
+scored = fit.score_molecules(new_molecules, smooth=True)
+```
+
+`smooth=True` requires `cell_id`, `x`, and `y` columns. The smoothing step is
+iterative hard-label ICM, not marginal-probability CRF inference, so the
+`F1..FK` columns, when requested, remain the pre-smoothing soft potentials.
+
+Cell-level `factor_K_fraction` values are fractions of molecules assigned to
+each hard factor label after smoothing. They are not soft cell probabilities.
+
+`correct()` warns when a rule set removes more than 60% of a cell type's
+molecules — usually a sign that the factorization has no native factor for
+that type; the minimum-molecule gate for the warning is
+`celladmix.fit.OVERREMOVAL_MIN_MOLECULES`.
+
+Default behavior mirrors the R API:
+
+- NMF method: `ls_nmf`.
+- Molecule node potentials: gene-loading based scoring.
+- Rank: `ceil(1.2 * number_of_annotation_labels)`, capped at 30.
+- Xenium control/codeword/non-gene features are excluded during input-store
+  construction. `ds.controls()` counts them per cell and class, with each
+  cell's area and nucleus area, under the dataset's cell filter and minimum
+  QV ([inputs.md](inputs.md)); `keep_non_gene=True` would instead put them into
+  the gene matrix.
 - NMF restarts: at least 10 by default (more on higher thread counts), with
   every restart's loadings kept as the ensemble member pool.
 
@@ -195,11 +318,14 @@ audit.pairs()                       # per-pair admixture rates and molecule esti
 audit.plot_map()                    # admixture-rate map (% of target-type molecules)
 audit.plot_exposure()               # pooled excess-exposure profile, 95% intervals
 audit.plot_remaining({"membrane": correction})
+audit.exposure(correction=correction)   # per-bin table behind plot_exposure()
+audit.remaining({"membrane": correction})  # table behind plot_remaining()
 
 report = audit.evaluate(correction) # per-pair sensitivity, false removal,
-report.summary()                    # warnings for pairs left largely
-report.plot_cleanup()               # uncorrected and for severe own-marker
-                                    # over-removal (>25%)
+report.summary()                    # the excess yardstick; warnings for
+report.yardstick()                  # pairs left largely uncorrected and
+report.plot_cleanup()               # for severe own-marker over-removal
+report.plot_map()                   # admixture maps before and after the correction
 ```
 
 The audit can also correct the admixture it measures, through the
@@ -208,7 +334,8 @@ cell's counts are decomposed into the cell's own expression, contamination
 from each detected source type, ambient background, and
 neighborhood-induced expression; the contamination and ambient shares are
 removed while the induced ones are retained. The fit runs in the C++ core
-(seconds to a few minutes depending on dataset size) and returns a
+(seconds to a few minutes on panels of a few hundred to 5,000 genes, hours on
+larger panels and whole-transcriptome datasets) and returns a
 correction object that `evaluate()` accepts, together with the model's
 per-cell decomposition:
 
@@ -221,13 +348,22 @@ model.composition("Exocrine epithelial", "Ductal/tumor epithelial")
 correction = model.correct()       # corrected counts, induced expression kept
 model.correct(retain_induced=False)  # ... or removed along with contamination
 audit.evaluate(correction)         # verified like any other correction
+model.realize(nmf_fit)             # a molecule-level corrected store: the
+                                   # removal drawn at random per cell and gene
+model.expectation("Ductal/tumor epithelial")  # the fitted components per cell and gene
+model.detect_responses()           # neighbor-type associations, per type and gene
+model.retain_responses(responses)  # ... kept in the correction
 ```
 
 The `init` argument selects the expression-program initialization: an
 NMF fit's factor-labeled molecules (the recommended configuration, and
 the default for a fit-derived audit), `"clusters"` (the default for a
 dataset-derived audit), `"pseudobulk"`, or a dict of explicit profile
-matrices.
+matrices. With `verbose=True` (the default) the fit prints timestamped
+`[INFO ...]` progress lines to standard output: its stages, and per target
+type the dose prior, each expectation-maximization pass with its
+log-likelihood, and the molecules attributed to contamination
+([generative.md](generative.md) lists them); `verbose=False` silences them.
 `audit.correct_generative()` remains as the one-call convenience.
 
 Neither the audit nor the generative model requires a factorization:
@@ -250,6 +386,111 @@ transcriptome by the markers' share of the source expression profile, kept
 as the `coverage` column of `audit.pairs()`. Pair detection itself remains
 based on the rise of exposed cells over unexposed ones, which no reference
 choice can inflate.
+
+## Saving the Corrected Data
+
+Every correction, factor-based or generative, single-sample or collection,
+becomes one AnnData object with `to_anndata()` (or
+`celladmix.to_anndata(correction)`): the corrected counts in `X` and the
+original counts in `layers["counts"]`, the removal per cell in `obs`, the
+coordinates and per-cell matrices in `obsm`, the removed share per gene in
+`var`, and the correction's tables in `uns["celladmix"]`. The layout is the
+one the R package writes to a SingleCellExperiment, described in
+[outputs.md](outputs.md). `celladmix.add_to_anndata()` adds the same content
+to an object you already have, matching cells by name.
+
+```python
+adata = correction.to_anndata()
+adata.write_h5ad("corrected.h5ad")
+ca.add_to_anndata(existing, correction)       # layer "celladmix_corrected" and obs columns
+```
+
+## Multi-Sample Processing
+
+Samples that share one annotation scheme can be processed with one shared
+factor space and one pooled rule set, so that replicates are treated by the
+same procedure:
+
+```python
+collection = ca.CellAdmixCollection({"rep1": ds1, "rep2": ds2})
+consensus = collection.fit_consensus()
+score = consensus.score_bridge()
+rules = score.rules()             # pooled evidence, sample_support per rule
+correction = score.correct(rules=rules)
+counts, genes, cells = correction.counts(sample="rep1")
+score.correct(rules=rules, apply_rules="where_present")  # cohorts: skip rules on programs a sample lacks
+```
+
+The consensus factorization pools the factors of every restart of every
+sample, clusters them into programs, takes the per-gene median
+of each program as its shared profile, and projects every sample onto the
+shared profiles; scoring pools the per-sample evidence into one rule set
+with per-sample support; correction votes with one ensemble of restarts
+shared by all samples, applying every rule in every sample unless
+`apply_rules="where_present"` confines each rule to the samples whose own
+restarts carry its program; the audit runs per sample. Per-factor recurrence and stability
+tables and a loss-gap table show how well the shared space represents each
+sample. A single
+dataset can be fitted against given profiles with
+`ds.fit(nmf_fixed_h=profiles, nmf_fixed_h_members=members)`, where
+`profiles` is a factor-by-gene frame with gene columns. See
+[multisample.md](multisample.md) for the method and the diagnostics, and
+the [two-replicate example](../examples/xenium_breast_replicates/breast_replicates_multisample.md)
+for a rendered walkthrough with every diagnostic explained.
+
+The generative model ([generative.md](generative.md)) runs across the
+collection by the same principle: each sample is fitted on its own, the
+decisions of those fits (the source and target pairs with their gene sets,
+the gene ownership, the genes the induced-expression screen selected) are
+pooled, and each sample is fitted again with the pooled decisions and
+once more with one set of expression programs per type held fixed
+(`model.shared_programs`), while the amounts, the
+source profiles and every cell's admixed fraction stay the sample's own. A
+gene the samples' fits assign to different owners is contested and left
+untouched in both types. `groups` marks groups of replicates (the sections
+of one patient), within which the decisions and programs are shared and
+across which they are not, for a cohort whose same-type profiles differ
+between patients; `decisions_over` and `programs_over` set each to be
+shared within the groups (`"group"`, the default), over the whole
+collection (`"collection"`) or not at all (`"sample"`); `detect_over`, with
+the same choices, sets the samples whose summed evidence is tested for the
+pairs none of them detects alone, a pair found so being fitted in all of
+them.
+
+```python
+collection.fit()                                     # one factorization per sample
+audits = collection.audit_admixture()                # one audit per sample
+audits.plot_annotation_tree()                        # which samples' types are alike
+audits.annotation_agreement(groups=patient)          # per sample and type: counterparts vs nearest other type
+audits.sample_distances()                            # same-type profile distance per pair of samples
+model = audits.fit_generative(groups={"rep1": "patient A", "rep2": "patient A", "s3": "patient B"})
+model.decisions.summary()                            # pooled pairs, owners, screened genes
+model.decision_support()                             # the samples supporting each decision
+model.decisions.contested()                          # genes owned by two groups
+model.divergence()                                   # distance between samples' corrected profiles
+correction = model.correct()                         # per-sample corrections under the pooled decisions
+correction.summary()                                 # removal per cell type per sample
+counts, genes, cells = correction.counts(sample="rep1")
+report = audits.evaluate(correction)                 # per-sample cleanup verification
+resp = model.responses(targets=["malignant"])        # the association test alike in every sample
+model.influence_table(resp)                          # the rate per neighbor, samples as columns
+ca.influence_summary(resp)                           # per sample and neighboring type: genes, molecule fraction, effect
+ca.plot_influence_overview(resp, columns="sample", target="malignant")   # the standard overview
+```
+
+`responses()` runs the association test of `detect_responses()` in every
+sample under one design, with the type's pooled own profile as each
+cell's own expectation (`own="type"`), and returns per sample, target
+type, neighboring type and gene the rate per neighbor with its standard
+error and z, the dose and the removal; `influence_table()` aligns one of
+these values by sample, `influence_summary()` condenses the table to one
+row per sample, target and neighboring type (the genes that passed, the
+molecule fraction and the effect size over one gene set across the
+samples) and `plot_influence_overview()` draws it, as for a single sample
+([generative.md](generative.md)). See [multisample.md](multisample.md) for what a
+comparison across patients needs, and the
+[CosMx lung example](../examples/cosmx_lung_replicates/generative_multisample.ipynb)
+for a rendered walkthrough on three serial sections.
 
 ## SpatialData API
 
@@ -296,6 +537,15 @@ streaming reads and membrane-image discovery.
 - [Standalone Xenium breast 5K workflow](../examples/xenium_breast_membrane_5k_full/breast_5k_python_standalone.ipynb) -
   the same core workflow on a full 5K-panel dataset (82.1M molecules,
   688K cells after QC).
+- [Generative correction on CosMx NSCLC](../examples/cosmx_nsclc_giotto/nsclc_generative.ipynb) -
+  fits the generative admixture model, maps the admixture between cell
+  types, and compares the volcano of neighborhood-associated expression
+  changes before and after correction; the Python counterpart of the R page
+  [nsclc_generative.md](../examples/cosmx_nsclc_giotto/nsclc_generative.md).
+  It attaches to the input store the R page builds from the CosMx molecule
+  table.
+- [Generative correction on Xenium breast 5K](../examples/xenium_breast_membrane_5k_full/breast_5k_generative.ipynb) -
+  the same characterization on the 5K-panel dataset.
 
 These notebooks are intended as starting templates. The SpatialData notebook
 needs a Python 3.11+ environment with `spatialdata`, `spatialdata-io`, and

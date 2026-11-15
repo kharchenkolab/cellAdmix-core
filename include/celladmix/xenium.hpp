@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cctype>
 #include <functional>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "celladmix/types.hpp"
@@ -42,6 +44,14 @@ struct XeniumLoadOptions {
   double min_qv = -1.0;
   bool keep_unassigned = false;
   bool keep_non_gene = false;
+  // The class of named features, before the bundle's own: "gene" counts a
+  // feature as a gene, any other value sets it aside as a control of that
+  // class.
+  std::map<std::string, std::string> feature_classes;
+  // The controls the bundle's gene_panel.json lists that the feature names
+  // do not reveal (e.g. the antisense negative-control probes of the 2022
+  // panels); filled by the loaders from the bundle, after feature_classes.
+  std::map<std::string, std::string> panel_feature_classes;
   bool read_cells = true;
   bool prefer_parquet = true;
   std::function<void(const std::string&, double)> progress;
@@ -124,6 +134,44 @@ inline bool xenium_category_is_biological_gene(const std::string& codeword_categ
          lower == "gene expression";
 }
 
+// The control class of a feature that is not a gene, empty for a gene: the
+// bundle's codeword category when it gives one (lower case, words joined by
+// "_"), otherwise read from the feature's name.
+inline std::string xenium_control_class(
+    const std::string& feature_name,
+    const std::string& codeword_category = {},
+    const std::string& is_gene = {}) {
+  if (!codeword_category.empty()) {
+    if (xenium_category_is_biological_gene(codeword_category)) {
+      return {};
+    }
+    std::string out = xenium_lower_ascii(codeword_category);
+    for (auto& c : out) {
+      if (c == ' ' || c == '-') c = '_';
+    }
+    return out;
+  }
+  static const std::vector<std::pair<const char*, const char*>> by_name = {
+      {"NegControlCodeword", "negative_control_codeword"},
+      {"NegControlProbe", "negative_control_probe"},
+      {"NegControl", "negative_control_probe"},
+      {"NegativeControl", "negative_control_probe"},
+      {"Negative_Control", "negative_control_probe"},
+      {"UnassignedCodeword", "unassigned_codeword"},
+      {"DeprecatedCodeword", "deprecated_codeword"},
+      {"Blank", "blank_codeword"},
+      {"GenomicControl", "genomic_control"},
+      {"Genomic_Control", "genomic_control"},
+      {"Intergenic_Region", "genomic_control"}};
+  for (const auto& [prefix, name] : by_name) {
+    if (xenium_ascii_starts_with(feature_name, prefix)) return name;
+  }
+  if (!is_gene.empty() && !xenium_parse_bool(is_gene, true)) {
+    return "other_control";
+  }
+  return {};
+}
+
 inline bool xenium_is_biological_feature(
     const std::string& feature_name,
     const std::string& codeword_category = {},
@@ -139,5 +187,47 @@ inline bool xenium_is_biological_feature(
   }
   return !xenium_feature_name_is_control(feature_name);
 }
+
+// The class of a feature under the load options: the user's feature_classes,
+// then the gene panel's controls, then the bundle (codeword category, feature
+// name, is_gene). Empty for a gene.
+inline std::string xenium_feature_class(
+    const XeniumLoadOptions& options,
+    const std::string& feature_name,
+    const std::string& codeword_category = {},
+    const std::string& is_gene = {}) {
+  for (const auto* classes : {&options.feature_classes, &options.panel_feature_classes}) {
+    if (classes->empty()) continue;
+    const auto it = classes->find(feature_name);
+    if (it != classes->end()) return it->second == "gene" ? std::string() : it->second;
+  }
+  std::string out = xenium_control_class(feature_name, codeword_category, is_gene);
+  if (out.empty() && !xenium_is_biological_feature(feature_name, codeword_category, is_gene)) {
+    out = "other_control";
+  }
+  return out;
+}
+
+// Whether a feature enters the gene matrix under the load options.
+inline bool xenium_keeps_feature(
+    const XeniumLoadOptions& options,
+    const std::string& feature_name,
+    const std::string& codeword_category = {},
+    const std::string& is_gene = {}) {
+  for (const auto* classes : {&options.feature_classes, &options.panel_feature_classes}) {
+    if (classes->empty()) continue;
+    const auto it = classes->find(feature_name);
+    if (it != classes->end()) return it->second == "gene";
+  }
+  return xenium_is_biological_feature(feature_name, codeword_category, is_gene);
+}
+
+// The controls a bundle's gene_panel.json lists (targets whose type is not
+// "gene") that the feature names do not already mark, by class; empty when
+// the bundle (directory or manifest path) has no panel file.
+std::map<std::string, std::string> read_xenium_panel_controls(const std::string& dataset_dir);
+
+// The load options with panel_feature_classes filled from the bundle.
+XeniumLoadOptions with_xenium_panel_controls(XeniumLoadOptions options, const std::string& dataset_dir);
 
 }  // namespace celladmix
