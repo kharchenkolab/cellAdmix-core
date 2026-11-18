@@ -540,6 +540,17 @@ class ProfileCompartmentTests(unittest.TestCase):
         with self.assertRaises(Exception):
             audit.fit_generative(num_threads=2, profile_update="always")
 
+    def test_a_state_named_like_its_type_does_not_hide_the_other_states(self):
+        audit = self.audits["cytoplasm"]
+        cells = np.asarray(audit._cells).astype(str)
+        is_b = np.array([audit._ctypes.get(c) == "B" for c in cells])
+        half = np.random.default_rng(1).random(len(cells)) < 0.5
+        # the unsplit B cells keep the type's own name as their state label
+        fine = pd.Series(np.where(is_b, np.where(half, "B", "B 2"), "A"), index=cells)
+        split = audit.fit_generative(num_threads=2, program_types=fine)
+        self.assertEqual(sorted(set(split.pairs.target)), ["B", "B 2"])
+        self.assertEqual(sorted(split.n_programs.index), ["A", "B", "B 2"])
+
     def test_a_finer_target_annotation_under_the_audit_types_keeps_the_correction(self):
         audit = self.audits["cytoplasm"]
         cells = np.asarray(audit._cells).astype(str)

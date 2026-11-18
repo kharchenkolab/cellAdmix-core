@@ -1107,9 +1107,12 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
             continue
         if program_types is not None:
             src = source_names.index(d["source"])
-            targets = sorted(types_of_group.get(d["target"], []))
-            if d["target"] in type_of:      # a pair named at the finer level
-                targets = [d["target"]]
+            if decisions is None or d["target"] not in type_of:
+                # the audit's pair, named at the type level: every state of the type,
+                # also when one state carries the type's own name
+                targets = sorted(types_of_group.get(d["target"], []))
+            else:
+                targets = [d["target"]]       # a pair the decisions name at the finer level
             for lab in targets:
                 spec = dict(source_type=src, target_type=type_of[lab], pool=d["pool"], strict=d["strict"])
                 if (d["source"], lab) in grants:
