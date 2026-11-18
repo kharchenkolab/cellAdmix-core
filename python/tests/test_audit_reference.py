@@ -71,7 +71,8 @@ class ScreenPanelTests(unittest.TestCase):
         rows.append(rng.poisson(np.full(n_cells, 500.0)))
         matrix = sparse.csc_matrix(np.vstack(rows).astype(float))
         kwargs = {} if profile_cv is None else dict(profile_cv=profile_cv)
-        return _screen_panel(matrix, [11, 10] + list(range(10)),
+        totals = np.asarray(matrix.sum(axis=0)).ravel()
+        return _screen_panel(matrix.tocsr(), totals, [11, 10] + list(range(10)),
             np.flatnonzero(expo > 0), np.flatnonzero(expo == 0), psi,
             n_pool=11, **kwargs)
 
@@ -106,7 +107,8 @@ class ScreenPanelTests(unittest.TestCase):
                 for g in range(len(psi))]
         rows.append(rng.poisson(np.full(n_cells, 100.0)))
         matrix = sparse.csc_matrix(np.vstack(rows).astype(float))
-        _, induced, _ = _screen_panel(matrix, list(range(len(psi))),
+        totals = np.asarray(matrix.sum(axis=0)).ravel()
+        _, induced, _ = _screen_panel(matrix.tocsr(), totals, list(range(len(psi))),
             np.flatnonzero(exposed), np.flatnonzero(~exposed), psi, n_pool=20)
         self.assertEqual(sorted(set(induced.tolist()) & {0, 1, 2}), [])
 

@@ -39,6 +39,15 @@ def _pseudobulk(matrix, cell_index, cells, scale=1e6):
     return sums / max(sums.sum(), 1) * scale
 
 
+def _row_block_sum(rows_matrix, rows, cols, axis):
+    """Sum of the ``rows`` x ``cols`` block of a matrix compressed by row,
+    along ``axis``. Taking the rows first costs the rows' nonzeros alone;
+    the same block taken from a matrix compressed by column costs a pass
+    over every nonzero of the matrix."""
+    block = rows_matrix[np.asarray(rows, dtype=int)]
+    return np.asarray(block[:, cols].sum(axis=axis)).ravel()
+
+
 def _marker_pool(profiles, types, source, baseline, n_pool=20, min_source_cpm=50.0,
                  baseline_floor=20.0):
     top = np.array(types)[np.argmax(profiles, axis=1)]
@@ -182,7 +191,7 @@ def _interface_profile(matrix, s_cols, dist_T, radii=(30.0, 100.0, np.inf),
     return cnt / max(cnt.sum(), 1.0)
 
 
-def _screen_panel(matrix, candidates, cols_exposed, cols_unexposed,
+def _screen_panel(rows_matrix, totals, candidates, cols_exposed, cols_unexposed,
                   source_profile, n_pool=20, z_min=8.0,
                   excess_min=50.0, profile_cv=0.15):
     """Exclude likely induced genes from the marker panel.
@@ -203,13 +212,13 @@ def _screen_panel(matrix, candidates, cols_exposed, cols_unexposed,
     empty_stats = pd.DataFrame(columns=["gene", "excess", "expected",
                                         "fold", "z"])
     gset = np.asarray(list(candidates), dtype=int)
-    t_exp = float(matrix[:, cols_exposed].sum())
-    t_un = float(matrix[:, cols_unexposed].sum())
+    t_exp = float(totals[cols_exposed].sum())
+    t_un = float(totals[cols_unexposed].sum())
     if t_exp <= 0 or t_un <= 0 or not len(gset):
         return (np.asarray(candidates[:n_pool]), np.array([], dtype=int),
                 empty_stats)
-    m_exp = np.asarray(matrix[gset][:, cols_exposed].sum(axis=1)).ravel()
-    m_un = np.asarray(matrix[gset][:, cols_unexposed].sum(axis=1)).ravel()
+    m_exp = _row_block_sum(rows_matrix, gset, cols_exposed, axis=1)
+    m_un = _row_block_sum(rows_matrix, gset, cols_unexposed, axis=1)
     excess = m_exp - m_un / t_un * t_exp
     var_count = m_exp + (t_exp / t_un) ** 2 * m_un + 1
     psi = np.maximum(source_profile[gset], 0.0)
@@ -255,6 +264,9 @@ class CellAdmixAudit:
         self._genes = pd.Index(genes)
         self._cells = pd.Index([str(c) for c in cell_ids])
         self._totals = np.asarray(matrix.sum(axis=0)).ravel()
+        # the same counts compressed by row, for the per-pair gene blocks
+        # (not kept: the audit is pickled with the models it serves)
+        rows_matrix = self._matrix.tocsr()
         exp_counts, types = source_exposure_counts(cells, annotation,
             neighbor_k=neighbor_k)
         exp_df = pd.DataFrame(exp_counts, columns=types,
@@ -319,8 +331,8 @@ class CellAdmixAudit:
                 psi_interface = _interface_profile(self._matrix,
                     self._cells.get_indexer(S_cells),
                     near_df.loc[S_cells, target].to_numpy())
-                pool, induced, induced_stats = _screen_panel(self._matrix,
-                    list(candidates), cols[expo > 0], cols[expo == 0],
+                pool, induced, induced_stats = _screen_panel(rows_matrix,
+                    self._totals, list(candidates), cols[expo > 0], cols[expo == 0],
                     psi_interface, n_pool=n_pool)
                 if len(pool) < 3:
                     self._skip(source, target, "fewer than 3 markers", len(T_cells),
@@ -328,8 +340,7 @@ class CellAdmixAudit:
                     continue
                 strict = pool[np.nan_to_num(baseline)[pool] <
                     0.05 * profiles[pool, s_idx]]
-                mk_by_cell = np.asarray(
-                    self._matrix[pool][:, cols].sum(axis=0)).ravel()
+                mk_by_cell = _row_block_sum(rows_matrix, pool, cols, axis=0)
                 rates = _bin_rates(mk_by_cell, tot, bins)
                 excess_gradient, p = _excess(rates)
                 # The reported leakage is measured against the ambient
@@ -349,7 +360,7 @@ class CellAdmixAudit:
                     totals=[float(tot[z].sum()) for z in zero_by_K.values()]))
                 excess = _excess_vs_ref(rates, ref_rate)
                 if len(strict) >= 2:
-                    mks = np.asarray(self._matrix[strict][:, cols].sum(axis=0)).ravel()
+                    mks = _row_block_sum(rows_matrix, strict, cols, axis=0)
                     rates_strict = _bin_rates(mks, tot, bins)
                     ref_s, _, _, _ = _reference_rate(mks, tot, zero_by_K)
                     excess_strict = _excess_vs_ref(rates_strict, ref_s)
@@ -370,6 +381,7 @@ class CellAdmixAudit:
                     reference_rate_unexposed=ref_unexposed,
                     excess_strict=excess_strict, coverage=coverage,
                     target_molecules=float(tot.sum()))
+        del rows_matrix
         pvals = np.array([d["p"] for d in self._pairs.values()])
         if len(pvals):
             order = np.argsort(pvals)
@@ -753,6 +765,8 @@ class CellAdmixAudit:
         after, genes, cells = correction.counts()
         after = _align_counts(after, pd.Index(genes),
             pd.Index([str(c) for c in cells]), self._genes, self._cells)
+        rows_after = after.tocsr()
+        rows_before = self._matrix.tocsr()
         extra = set() if extra_pairs is None else set(zip(extra_pairs["source"], extra_pairs["target"]))
         rows = []
         for d in self._pairs.values():
@@ -767,7 +781,7 @@ class CellAdmixAudit:
                     float(tot[mask].sum()), 1.0)
 
             def power_vs_ref(genes, rates_before, ref_before):
-                mk = np.asarray(after[genes][:, cols].sum(axis=0)).ravel()
+                mk = _row_block_sum(rows_after, genes, cols, axis=0)
                 rates_a = _bin_rates(mk, tot, d["bins"])
                 eb = _excess_vs_ref(rates_before, ref_before)
                 ea = _excess_vs_ref(rates_a, min(ref_of(mk), ref_before))
@@ -776,8 +790,7 @@ class CellAdmixAudit:
             sens = power_vs_ref(d["pool"], d["rates"], d["reference_rate"])
             sens_strict = np.nan
             if d["rates_strict"] is not None:
-                mks_b = np.asarray(
-                    self._matrix[d["strict"]][:, cols].sum(axis=0)).ravel()
+                mks_b = _row_block_sum(rows_before, d["strict"], cols, axis=0)
                 sens_strict = power_vs_ref(d["strict"], d["rates_strict"],
                     ref_of(mks_b))
             rows.append(dict(source=d["source"], target=d["target"],
@@ -794,8 +807,8 @@ class CellAdmixAudit:
             tc = self._ctypes.index[self._ctypes == t]
             cols = self._cells.get_indexer(tc)
             cols = cols[cols >= 0]
-            before = float(self._matrix[gene_idx][:, cols].sum())
-            post = float(after[gene_idx][:, cols].sum())
+            before = float(_row_block_sum(rows_before, gene_idx, cols, axis=0).sum())
+            post = float(_row_block_sum(rows_after, gene_idx, cols, axis=0).sum())
             fr_rows.append(dict(cell_type=t, own_marker_molecules=before,
                 false_removal=1 - post / max(before, 1)))
         false_removal = pd.DataFrame(fr_rows)
@@ -890,15 +903,16 @@ def _align_counts(matrix, genes, cells, ref_genes, ref_cells):
     """Reindex a counts matrix onto the audit's gene/cell order."""
     from scipy import sparse
 
-    matrix = matrix.tocsc()
+    cells = pd.Index([str(c) for c in cells])
+    if pd.Index(genes).equals(ref_genes) and cells.equals(ref_cells):
+        return matrix.tocsc()
     gi = ref_genes.get_indexer(genes)
-    ci = ref_cells.get_indexer([str(c) for c in cells])
-    out = sparse.lil_matrix((len(ref_genes), len(ref_cells)))
-    gmask = gi >= 0
-    cmask = ci >= 0
-    sub = matrix[np.flatnonzero(gmask)][:, np.flatnonzero(cmask)]
-    out[np.ix_(gi[gmask], ci[cmask])] = sub.todense()
-    return out.tocsc()
+    ci = ref_cells.get_indexer(cells)
+    g_keep = np.flatnonzero(gi >= 0)
+    c_keep = np.flatnonzero(ci >= 0)
+    sub = matrix.tocsc()[:, c_keep].tocsr()[g_keep].tocoo()
+    return sparse.csc_matrix((sub.data, (gi[g_keep][sub.row], ci[c_keep][sub.col])),
+                             shape=(len(ref_genes), len(ref_cells)))
 
 
 def _draw_exposure(ax, df: pd.DataFrame, pooled: bool, source=None, target=None):
