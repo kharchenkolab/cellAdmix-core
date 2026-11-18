@@ -157,6 +157,21 @@ class AteraConversionTests(unittest.TestCase):
         self.assertAlmostEqual(first["qv"], 30.0)
         self.assertEqual(first["overlaps_nucleus"], 1)
 
+    def test_tiles_convert_in_chunks(self):
+        # A tile larger than the chunk is written chunk by chunk with the same rows and ids.
+        chunked = Path(self.tmp.name) / "chunked"
+        original = self.atera.TILE_ROWS_PER_CHUNK
+        self.atera.TILE_ROWS_PER_CHUNK = 7
+        try:
+            self.atera.write_xenium_tables(self.bundle, chunked, verbose=False)
+        finally:
+            self.atera.TILE_ROWS_PER_CHUNK = original
+        tx = pd.read_parquet(chunked / "transcripts.parquet")
+        pd.testing.assert_frame_equal(tx, self.tx)
+        import pyarrow.parquet as pq
+        self.assertGreater(pq.ParquetFile(chunked / "transcripts.parquet").num_row_groups,
+                           pq.ParquetFile(self.out / "transcripts.parquet").num_row_groups)
+
     def test_cells_and_boundaries(self):
         cells = self.cells.set_index("cell_id")
         for cell_id, (cx, cy) in zip(CELL_IDS, CENTROIDS):

@@ -131,8 +131,9 @@ stores are written once as Xenium-layout tables under
 `experiment.xenium` manifest), and the rest of the workflow reads that
 directory as a Xenium bundle. The tables are reused as long as the Atera
 manifest and Zarr stores keep the sizes and modification times recorded at
-conversion. The conversion reads the transcript store one spatial grid tile
-at a time, so its memory use is bounded by the largest tile.
+conversion. The conversion reads the transcript store in chunks of eight
+million molecules, so its memory use is bounded by the chunk, not by the
+section.
 
 The conversion is done by the Python module `celladmix.atera`, which needs
 the `zarr` package (version 3 or later; `pip install "celladmix[atera]"`).

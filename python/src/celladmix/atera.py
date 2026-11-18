@@ -48,6 +48,9 @@ XENIUM_TABLES = ("transcripts.parquet", "cells.parquet", "cell_boundaries.parque
 SOURCE_RECORD = "atera_source.json"
 # Subdirectory of a cellAdmix output directory that holds the converted tables.
 CACHE_DIRNAME = "atera_xenium"
+# Molecules of a tile converted at a time: one row group each, so memory is bounded by the chunk
+# and every string column stays under Arrow's 2 GB offset limit (a tile can hold over 100 million molecules).
+TILE_ROWS_PER_CHUNK = 8_000_000
 
 _LETTERS = np.frombuffer(b"abcdefghijklmnop", dtype=np.uint8)
 _UNASSIGNED = np.uint32(0xFFFFFFFF)
@@ -152,25 +155,29 @@ def _transcript_schema():
     ])
 
 
-def _tile_table(tile, first_id: int, codeword_gene: np.ndarray, gene_names: list, gene_types: np.ndarray):
-    """One grid tile of the transcript store as a Xenium-layout Arrow table."""
+def _tile_table(tile, first_id: int, codeword_gene: np.ndarray, gene_names: list, gene_types: np.ndarray,
+                start: int = 0, stop: int | None = None):
+    """Rows ``start`` to ``stop`` of one grid tile of the transcript store (the whole tile by
+    default) as a Xenium-layout Arrow table, with transcript ids from ``first_id``."""
     import pyarrow as pa
 
-    n = tile["location"].shape[0]
-    location = tile["location"][:]
-    codeword = tile["codeword_identity"][:].ravel()
+    n_tile = tile["location"].shape[0]
+    stop = n_tile if stop is None else min(stop, n_tile)
+    n = stop - start
+    location = tile["location"][start:stop]
+    codeword = tile["codeword_identity"][start:stop].ravel()
     gene = codeword_gene[codeword]
     # Convert each distinct cell id once rather than once per molecule.
-    ids, inverse = np.unique(tile["cell_id"][:], axis=0, return_inverse=True)
+    ids, inverse = np.unique(tile["cell_id"][start:stop], axis=0, return_inverse=True)
     columns = [
         pa.array(np.arange(first_id, first_id + n, dtype=np.uint64)),
         _dictionary_strings(inverse.ravel(), xenium_cell_ids(ids)),
-        pa.array(tile["overlaps_nucleus"][:].ravel().astype(np.uint8)),
+        pa.array(tile["overlaps_nucleus"][start:stop].ravel().astype(np.uint8)),
         _dictionary_strings(gene, gene_names),
         pa.array(location[:, 0].astype(np.float32)),
         pa.array(location[:, 1].astype(np.float32)),
         pa.array(location[:, 2].astype(np.float32)),
-        pa.array(tile["quality_score"][:].ravel().astype(np.float32)),
+        pa.array(tile["quality_score"][start:stop].ravel().astype(np.float32)),
         pa.array(codeword.astype(np.int32)),
         _dictionary_strings(gene, gene_types),
         pa.array(gene_types[gene] == "Gene Expression"),
@@ -194,11 +201,15 @@ def _write_transcripts(src: Path, out: Path, verbose: bool) -> int:
         for key in dict(grid.attrs)["grid_keys"]:
             if key not in grid or grid[key]["location"].shape[0] == 0:
                 continue
-            table = _tile_table(grid[key], n_written, codeword_gene, gene_names, gene_types)
-            writer.write_table(table, row_group_size=8_000_000)
-            n_written += table.num_rows
+            n_tile = 0
+            for first in range(0, grid[key]["location"].shape[0], TILE_ROWS_PER_CHUNK):
+                table = _tile_table(grid[key], n_written, codeword_gene, gene_names, gene_types,
+                                    first, first + TILE_ROWS_PER_CHUNK)
+                writer.write_table(table, row_group_size=TILE_ROWS_PER_CHUNK)
+                n_written += table.num_rows
+                n_tile += table.num_rows
             if verbose:
-                print(f"  tile {key}: {table.num_rows:,} molecules "
+                print(f"  tile {key}: {n_tile:,} molecules "
                       f"({n_written:,} so far, {time.time() - start:.0f} s)", flush=True)
     finally:
         writer.close()
