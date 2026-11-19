@@ -1867,7 +1867,7 @@ double training_loss_under_profiles(
 
   if (is_weighted_ls_variant(opts.nmf_variant)) {
     const auto column_weights = default_column_weights(x);
-    const DenseMatrix w = weighted_ls_usages_fixed_h(x, h, column_weights);
+    const DenseMatrix w = weighted_ls_usages_fixed_h(x, h, column_weights, 100, 1e-10, threads);
     DenseMatrix reconstruction(x.rows(), x.cols(), 0.0);
     for (int i = 0; i < x.rows(); ++i) {
       for (int a = 0; a < rank; ++a) {
