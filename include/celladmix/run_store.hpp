@@ -217,6 +217,67 @@ RunManifest write_corrected_run(
     const RunData& run_data,
     const std::vector<bool>& keep_mask);
 
+// Removal rules and options for correcting a persisted run (correct_run).
+struct RunCorrectionOptions {
+  // One entry per rule: the zero-based factor, the target cell type, and the
+  // ensemble member whose labeling the rule uses (-1, or rule_members empty,
+  // for the run's own labels). A molecule is removed by a member when its
+  // label under that member and its cell's type match one of the member's
+  // rules; it is removed from the corrected run when at least min_votes
+  // members remove it.
+  std::vector<int> factors;
+  std::vector<std::string> target_cell_types;
+  std::vector<int> rule_members;
+  int min_votes = 1;
+
+  // Optional annotation (cell identifier, cell type) replacing the stored
+  // cell types; pairs with an empty identifier or label are skipped and the
+  // first label of a repeated identifier is used. Cells absent from a
+  // non-empty annotation have the empty cell type. When
+  // annotation_sets_molecule_types is false, the per-cell rows of
+  // correction_summary.parquet whose annotated type is empty take the
+  // stored type of the cell instead.
+  std::vector<std::string> annotation_cell_ids;
+  std::vector<std::string> annotation_labels;
+  bool annotation_sets_molecule_types = true;
+
+  // Optional limit per cell and gene (see limit_removal in count_removal.hpp).
+  bool limit = false;
+  std::vector<std::string> limit_cell_ids;
+  std::vector<std::string> limit_genes;
+  std::vector<double> limit_amounts;
+  double limit_scale = 1.0;
+  unsigned int limit_seed = 0U;
+
+  // Molecules held in memory at once while rows are put into the tile order
+  // of molecules.parquet; larger runs are written in several passes over
+  // the parent's molecules.
+  std::size_t max_buffered_molecules = std::size_t(1) << 27;
+};
+
+struct RunCorrectionResult {
+  RunManifest manifest;
+  std::int64_t n_molecules = 0;
+  std::int64_t n_removed = 0;
+  int n_members = 0;
+  int min_votes = 1;
+  // Molecules removed by exactly k + 1 members, k = 0 .. n_members - 1.
+  std::vector<std::int64_t> vote_histogram;
+  bool limited = false;
+  double limit_amount_molecules = 0.0;
+  std::int64_t limit_cap_molecules = 0;
+  std::int64_t limit_restored = 0;
+};
+
+// Apply removal rules to a persisted run and write the corrected child run
+// (same files as write_corrected_run). Molecules are read from the parent's
+// molecules.parquet in row groups; per molecule only a keep bit is held,
+// plus a bounded buffer of output rows.
+RunCorrectionResult correct_run(
+    const std::string& run_path_or_dir,
+    const std::string& out_dir,
+    const RunCorrectionOptions& options);
+
 // --- Ensemble member pool (per-restart factorizations and labelings) ---
 
 // Path of the persisted restart-H pool inside a run directory.

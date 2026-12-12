@@ -5617,7 +5617,6 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     SEXP min_votes_sexp,
     SEXP limit_sexp) {
   try {
-    auto run_data = celladmix::load_run_data(as<std::string>(path_sexp));
     const DataFrame rules = as<DataFrame>(rules_sexp);
     if (!rules.containsElementNamed("factor") || !rules.containsElementNamed("target_cell_type")) {
       stop("rules must contain factor and target_cell_type columns");
@@ -5644,7 +5643,9 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
         ? 1
         : std::max(1, as<int>(min_votes_sexp));
 
-    std::unordered_map<std::string, std::string> cell_type_override;
+    // The annotation (cell identifier -> cell type) replaces the stored cell
+    // types of cells and rules; entries with NA or empty values are skipped.
+    celladmix::RunCorrectionOptions options;
     if (!Rf_isNull(cell_types_sexp)) {
       const CharacterVector labels(cell_types_sexp);
       const SEXP names_sexp = Rf_getAttrib(cell_types_sexp, R_NamesSymbol);
@@ -5655,163 +5656,78 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
       if (names.size() != labels.size()) {
         stop("cell_types override names must match labels");
       }
-      cell_type_override.reserve(static_cast<std::size_t>(labels.size()));
       for (R_xlen_t i = 0; i < labels.size(); ++i) {
         if (CharacterVector::is_na(names[i]) || CharacterVector::is_na(labels[i])) {
           continue;
         }
-        const std::string cell = as<std::string>(names[i]);
-        const std::string label = as<std::string>(labels[i]);
-        if (!cell.empty() && !label.empty()) {
-          cell_type_override.emplace(cell, label);
-        }
+        options.annotation_cell_ids.push_back(as<std::string>(names[i]));
+        options.annotation_labels.push_back(as<std::string>(labels[i]));
       }
     }
-
-    std::vector<std::string> transcript_cell_types;
-    if (!cell_type_override.empty()) {
-      transcript_cell_types.assign(run_data.transcripts.size(), "");
-      for (std::size_t i = 0; i < run_data.transcripts.size(); ++i) {
-        std::string cell = run_data.transcripts.orig_cell_id[i];
-        if (!run_data.transcripts.cell_index.empty() &&
-            run_data.transcripts.cell_index[i] >= 0 &&
-            static_cast<std::size_t>(run_data.transcripts.cell_index[i]) <
-                run_data.transcripts.cells.size()) {
-          cell = run_data.transcripts.cells[
-              static_cast<std::size_t>(run_data.transcripts.cell_index[i])];
-        }
-        const auto found = cell_type_override.find(cell);
-        if (found != cell_type_override.end()) {
-          transcript_cell_types[i] = found->second;
-        }
-      }
-
-      if (!run_data.cells.cell_ids.empty()) {
-        run_data.cells.cell_types.assign(run_data.cells.cell_ids.size(), "");
-        for (std::size_t i = 0; i < run_data.cells.cell_ids.size(); ++i) {
-          const auto found = cell_type_override.find(run_data.cells.cell_ids[i]);
-          if (found != cell_type_override.end()) {
-            run_data.cells.cell_types[i] = found->second;
-          }
-        }
-      }
-    }
-
-    if (run_data.labels.size() != run_data.transcripts.size()) {
-      stop("labels length must match TranscriptTable size");
-    }
-    std::map<int, std::vector<std::size_t>> rules_by_member;
-    for (std::size_t rule = 0; rule < factor.size(); ++rule) {
-      rules_by_member[rule_member[rule]].push_back(rule);
-    }
-
-    auto mark_rule_removed = [&](
-        const std::vector<int>& labels,
-        std::size_t rule,
-        std::vector<bool>& removed) {
-      if (!transcript_cell_types.empty()) {
-        for (std::size_t i = 0; i < run_data.transcripts.size(); ++i) {
-          if (labels[i] == factor[rule] - 1 &&
-              transcript_cell_types[i] == target_cell_type[rule]) {
-            removed[i] = true;
-          }
-        }
-      } else {
-        const auto rule_keep = celladmix::apply_removal_rule(
-            run_data.transcripts,
-            labels,
-            factor[rule] - 1,
-            target_cell_type[rule]);
-        for (std::size_t i = 0; i < rule_keep.size(); ++i) {
-          if (!rule_keep[i]) {
-            removed[i] = true;
-          }
-        }
-      }
-    };
-
-    std::vector<int> votes(run_data.transcripts.size(), 0);
-    for (const auto& [member, rule_ids] : rules_by_member) {
-      std::vector<int> member_label_vec;
-      const std::vector<int>* labels_ptr = &run_data.labels;
-      if (member >= 0) {
-        const auto member_labels = celladmix::load_ensemble_member_labels(
-            as<std::string>(path_sexp), member);
-        member_label_vec.resize(run_data.transcripts.size());
-        for (std::size_t i = 0; i < run_data.transcripts.size(); ++i) {
-          member_label_vec[i] = member_labels.label_for(run_data.obs_ids[i]);
-        }
-        labels_ptr = &member_label_vec;
-      }
-      std::vector<bool> removed(run_data.transcripts.size(), false);
-      for (const auto rule : rule_ids) {
-        mark_rule_removed(*labels_ptr, rule, removed);
-      }
-      for (std::size_t i = 0; i < removed.size(); ++i) {
-        if (removed[i]) {
-          votes[i] += 1;
-        }
-      }
-    }
-
-    // min_votes is interpreted against the caller's intended member count:
-    // members that contributed no rules simply never vote, so a threshold
-    // above the voting-member count removes nothing.
-    const int n_members = static_cast<int>(rules_by_member.size());
-    std::vector<bool> keep_mask(run_data.transcripts.size(), true);
-    for (std::size_t i = 0; i < keep_mask.size(); ++i) {
-      keep_mask[i] = votes[i] < min_votes;
-    }
+    options.annotation_sets_molecule_types = false;
+    options.factors.reserve(factor.size());
+    for (const int f : factor) options.factors.push_back(f - 1);
+    options.target_cell_types = target_cell_type;
+    options.rule_members = rule_member;
+    options.min_votes = min_votes;
 
     // Optional limit per cell and gene (a count-level removal amount, a
     // list with cell_ids, genes, amounts, scale, seed): molecules removed
     // beyond it are restored, fewest votes first.
-    List limit_info;
     const bool limited = !Rf_isNull(limit_sexp);
+    unsigned int limit_seed = 0U;
     if (limited) {
       const List lim(limit_sexp);
-      const celladmix::CountRemoval amounts{
-          as<std::vector<std::string>>(lim["cell_ids"]),
-          as<std::vector<std::string>>(lim["genes"]),
-          as<std::vector<double>>(lim["amounts"])};
-      const double scale = as<double>(lim["scale"]);
-      const unsigned int seed = static_cast<unsigned int>(as<double>(lim["seed"]));
-      auto limit = celladmix::limit_removal(run_data.transcripts, votes, keep_mask,
-                                            amounts, scale, seed);
-      keep_mask = std::move(limit.keep_mask);
-      limit_info = List::create(
-          Named("amount_molecules") = limit.amount_molecules,
-          Named("cap_molecules") = static_cast<double>(limit.limit_molecules),
-          Named("restored") = static_cast<double>(limit.restored),
-          Named("seed") = static_cast<double>(seed),
-          Named("scale") = scale);
+      options.limit = true;
+      options.limit_cell_ids = as<std::vector<std::string>>(lim["cell_ids"]);
+      options.limit_genes = as<std::vector<std::string>>(lim["genes"]);
+      options.limit_amounts = as<std::vector<double>>(lim["amounts"]);
+      options.limit_scale = as<double>(lim["scale"]);
+      limit_seed = static_cast<unsigned int>(as<double>(lim["seed"]));
+      options.limit_seed = limit_seed;
     }
 
-    const auto manifest = celladmix::write_corrected_run(
-        as<std::string>(out_dir_sexp),
+    const auto result = celladmix::correct_run(
         as<std::string>(path_sexp),
-        run_data,
-        keep_mask);
-    int kept = 0;
-    for (bool keep : keep_mask) {
-      kept += keep ? 1 : 0;
-    }
-    IntegerVector vote_histogram(n_members);
-    for (std::size_t i = 0; i < votes.size(); ++i) {
-      if (votes[i] > 0 && votes[i] <= n_members) {
-        vote_histogram[votes[i] - 1] += 1;
+        as<std::string>(out_dir_sexp),
+        options);
+    const auto& manifest = result.manifest;
+    // Members that contributed no rules never vote, so a threshold above
+    // the voting-member count removes nothing.
+    SEXP vote_histogram;
+    const bool fits_int = std::all_of(
+        result.vote_histogram.begin(), result.vote_histogram.end(),
+        [](std::int64_t v) { return v <= std::numeric_limits<int>::max(); });
+    if (fits_int) {
+      IntegerVector counts(result.n_members);
+      for (int k = 0; k < result.n_members; ++k) {
+        counts[k] = static_cast<int>(result.vote_histogram[static_cast<std::size_t>(k)]);
       }
+      vote_histogram = counts;
+    } else {
+      NumericVector counts(result.n_members);
+      for (int k = 0; k < result.n_members; ++k) {
+        counts[k] = static_cast<double>(result.vote_histogram[static_cast<std::size_t>(k)]);
+      }
+      vote_histogram = counts;
     }
     auto out = run_manifest_to_r(manifest);
     out["h"] = load_factor_matrix_from_run(manifest);
     out["genes"] = manifest.genes;
-    out["n_removed"] = static_cast<double>(keep_mask.size() - kept);
-    out["n_members"] = n_members;
-    out["min_votes"] = min_votes;
+    out["n_removed"] = static_cast<double>(result.n_removed);
+    out["n_members"] = result.n_members;
+    out["min_votes"] = result.min_votes;
     out["vote_histogram"] = vote_histogram;
     out["correction_summary"] =
         parquet_table_to_df(celladmix::correction_summary_parquet_path(manifest.paths.root_dir));
-    if (limited) out["cap"] = limit_info;
+    if (limited) {
+      out["cap"] = List::create(
+          Named("amount_molecules") = result.limit_amount_molecules,
+          Named("cap_molecules") = static_cast<double>(result.limit_cap_molecules),
+          Named("restored") = static_cast<double>(result.limit_restored),
+          Named("seed") = static_cast<double>(limit_seed),
+          Named("scale") = options.limit_scale);
+    }
     return out;
   } catch (std::exception& ex) {
     forward_exception_to_r(ex);

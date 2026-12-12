@@ -1438,121 +1438,51 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<double>& limit_amounts,
          double limit_scale,
          unsigned int limit_seed) {
-        if (factors.size() != target_cell_types.size()) {
-          throw std::runtime_error("factors and target_cell_types must have the same length");
-        }
-        if (!rule_members.empty() && rule_members.size() != factors.size()) {
-          throw std::runtime_error("rule_members must match the rule count");
-        }
-        auto run_data = celladmix::load_run_data(run_path);
-        apply_annotation_override(run_data, annotation_cell_ids, annotation_labels);
-
         // Ensemble voting: each rule belongs to one member labeling (-1 =
         // the run's own labels); a molecule is removed when at least
         // min_votes member labelings remove it. Correction rules are
-        // Python-facing one-based factors; the core label vector is
-        // zero-based.
-        min_votes = std::max(1, min_votes);
-        std::map<int, std::vector<std::size_t>> rules_by_member;
-        for (std::size_t rule = 0; rule < factors.size(); ++rule) {
-          const int member = rule_members.empty() ? -1 : rule_members[rule];
-          rules_by_member[member].push_back(rule);
-        }
-
-        auto mark_rule_removed = [&](
-            const std::vector<int>& labels,
-            std::size_t rule,
-            std::vector<bool>& removed) {
-          const int zero_based_factor = factors[rule] - 1;
-          if (run_data.transcripts.cell_types.size() == run_data.transcripts.size()) {
-            for (std::size_t i = 0; i < run_data.transcripts.size(); ++i) {
-              if (labels[i] == zero_based_factor &&
-                  run_data.transcripts.cell_types[i] == target_cell_types[rule]) {
-                removed[i] = true;
-              }
-            }
-          } else {
-            const auto rule_keep = celladmix::apply_removal_rule(
-                run_data.transcripts,
-                labels,
-                zero_based_factor,
-                target_cell_types[rule]);
-            for (std::size_t i = 0; i < rule_keep.size(); ++i) {
-              if (!rule_keep[i]) {
-                removed[i] = true;
-              }
-            }
-          }
-        };
-
-        std::vector<int> votes(run_data.transcripts.size(), 0);
-        for (const auto& [member, rule_ids] : rules_by_member) {
-          std::vector<int> member_label_vec;
-          const std::vector<int>* labels_ptr = &run_data.labels;
-          if (member >= 0) {
-            const auto member_labels =
-                celladmix::load_ensemble_member_labels(run_path, member);
-            member_label_vec.resize(run_data.transcripts.size());
-            for (std::size_t i = 0; i < run_data.transcripts.size(); ++i) {
-              member_label_vec[i] = member_labels.label_for(run_data.obs_ids[i]);
-            }
-            labels_ptr = &member_label_vec;
-          }
-          std::vector<bool> removed(run_data.transcripts.size(), false);
-          for (const auto rule : rule_ids) {
-            mark_rule_removed(*labels_ptr, rule, removed);
-          }
-          for (std::size_t i = 0; i < removed.size(); ++i) {
-            if (removed[i]) {
-              votes[i] += 1;
-            }
-          }
-        }
-
-        const int n_members = static_cast<int>(rules_by_member.size());
-        std::vector<bool> keep_mask(run_data.transcripts.size(), true);
-        for (std::size_t i = 0; i < keep_mask.size(); ++i) {
-          keep_mask[i] = votes[i] < min_votes;
-        }
-
+        // Python-facing one-based factors; the core uses zero-based labels.
+        celladmix::RunCorrectionOptions options;
+        options.factors.reserve(factors.size());
+        for (const int factor : factors) options.factors.push_back(factor - 1);
+        options.target_cell_types = target_cell_types;
+        options.rule_members = rule_members;
+        options.min_votes = min_votes;
+        options.annotation_cell_ids = annotation_cell_ids;
+        options.annotation_labels = annotation_labels;
+        options.annotation_sets_molecule_types = true;
         // Optional limit per cell and gene (a count-level removal amount):
         // molecules removed beyond it are restored, fewest votes first.
-        py::dict limit_info;
-        const bool limited = !limit_amounts.empty();
-        if (limited) {
-          const celladmix::CountRemoval amounts{limit_cell_ids, limit_genes, limit_amounts};
-          auto limit = celladmix::limit_removal(run_data.transcripts, votes, keep_mask,
-                                                amounts, limit_scale, limit_seed);
-          keep_mask = std::move(limit.keep_mask);
-          limit_info["amount_molecules"] = limit.amount_molecules;
-          limit_info["cap_molecules"] = limit.limit_molecules;
-          limit_info["restored"] = limit.restored;
+        options.limit = !limit_amounts.empty();
+        options.limit_cell_ids = limit_cell_ids;
+        options.limit_genes = limit_genes;
+        options.limit_amounts = limit_amounts;
+        options.limit_scale = limit_scale;
+        options.limit_seed = limit_seed;
+
+        celladmix::RunCorrectionResult result;
+        {
+          // Reading the parent molecules and writing the corrected run can
+          // be slow on large runs.
+          py::gil_scoped_release release;
+          result = celladmix::correct_run(run_path, out_dir, options);
+        }
+        auto out = manifest_to_dict(result.manifest);
+        out["n_removed"] = result.n_removed;
+        out["n_members"] = result.n_members;
+        out["min_votes"] = result.min_votes;
+        out["vote_histogram"] = result.vote_histogram;
+        out["correction_summary_parquet"] =
+            celladmix::correction_summary_parquet_path(result.manifest.paths.root_dir);
+        if (result.limited) {
+          py::dict limit_info;
+          limit_info["amount_molecules"] = result.limit_amount_molecules;
+          limit_info["cap_molecules"] = result.limit_cap_molecules;
+          limit_info["restored"] = result.limit_restored;
           limit_info["seed"] = limit_seed;
           limit_info["scale"] = limit_scale;
+          out["cap"] = limit_info;
         }
-
-        celladmix::RunManifest manifest;
-        {
-          // Writing corrected parquet files can be slow on large runs.
-          py::gil_scoped_release release;
-          manifest = celladmix::write_corrected_run(out_dir, run_path, run_data, keep_mask);
-        }
-        int kept = 0;
-        for (const bool keep : keep_mask) kept += keep ? 1 : 0;
-        std::vector<int> vote_histogram(static_cast<std::size_t>(std::max(n_members, 0)), 0);
-        for (std::size_t i = 0; i < votes.size(); ++i) {
-          if (votes[i] > 0 && votes[i] <= n_members) {
-            vote_histogram[static_cast<std::size_t>(votes[i] - 1)] += 1;
-          }
-        }
-        auto out = manifest_to_dict(manifest);
-        out["n_removed"] = static_cast<int>(keep_mask.size()) - kept;
-        out["n_members"] = n_members;
-        out["min_votes"] = min_votes;
-        out["vote_histogram"] = vote_histogram;
-        out["correction_summary_parquet"] =
-            celladmix::correction_summary_parquet_path(manifest.paths.root_dir);
-        if (limited) out["cap"] = limit_info;
         return out;
       },
       py::arg("run_path"),
