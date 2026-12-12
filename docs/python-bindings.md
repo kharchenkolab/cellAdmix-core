@@ -121,6 +121,44 @@ Default behavior mirrors the R API:
 - NMF restarts: at least 10 by default (more on higher thread counts), with
   every restart's loadings kept as the ensemble member pool.
 
+### Adjusting the Removal Calls by Hand
+
+The rule table is an ordinary data frame and `correct()` applies the table it
+is given, so the calls of a scoring method can be inspected and changed before
+any molecule is removed. A factor that a score calls as admixture may be a
+program of the target cells themselves, for example transcripts of one
+subcellular compartment; its leading genes usually show this.
+
+```python
+score = fit.score_membrane()
+rules = score.rules()
+rules[["factor", "source_cell_type", "target_cell_type", "p_value", "keep", "native_check"]]
+
+# what a called factor consists of
+fit.factor_loadings()["F7"].nlargest(15)
+
+# drop every call that rests on one factor
+rules = rules[rules.factor != 7]
+# drop one source and target pair
+rules = rules[~((rules.source_cell_type == "T cell") & (rules.target_cell_type == "Tumor"))]
+# restore a call that the native-factor check rejected
+rules.loc[(rules.factor == 3) & (rules.target_cell_type == "Fibroblast"), "keep"] = True
+
+correction = score.correct(rules=rules, ensemble=1)
+audit.evaluate(correction).summary()
+```
+
+With `ensemble=1` the edited table is applied exactly, rule by rule, to the
+labels of the selected restart; a rule can also be added by hand as a row with
+`factor`, `source_cell_type` and `target_cell_type`. In the ensemble
+correction the selected restart uses the edited table, and every other member
+derives and checks its own rules, because factors are not numbered alike
+across restarts; of those, only the rules for source and target pairs present
+in the table are applied. Removing a pair from the table therefore removes it
+from every member, while removing one of several factors of a pair, or
+restoring a rejected call, changes the vote of the selected restart only.
+The audit shows what an edited table removed and what it left.
+
 ### Loading Existing Runs
 
 Persisted runs can be reattached without refitting or manually globbing the

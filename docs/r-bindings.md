@@ -211,6 +211,42 @@ removal call whose every rule the check rejects is marked `(*)` instead of
 present a vetoed factor/target combination as an admixture example.
 Explicitly requested example cells are unaffected.
 
+### Adjusting the removal calls by hand
+
+The rule table is an ordinary data frame and `score$correct()` applies the
+table it is given, so the calls of a scoring method can be inspected and
+changed before any molecule is removed. A factor that a score calls as
+admixture may be a program of the target cells themselves, for example
+transcripts of one subcellular compartment; `fit$plot_loadings()` shows the
+leading genes of every factor.
+
+```r
+score <- fit$score_membrane()
+rules <- score$rules()
+rules[, c("factor", "source_cell_type", "target_cell_type", "p_value", "keep", "native_check")]
+
+# drop every call that rests on one factor
+rules <- rules[rules$factor != 7, ]
+# drop one source and target pair
+rules <- rules[!(rules$source_cell_type == "T cell" & rules$target_cell_type == "Tumor"), ]
+# restore a call that the native-factor check rejected
+rules$keep[rules$factor == 3 & rules$target_cell_type == "Fibroblast"] <- TRUE
+
+correction <- score$correct(rules = rules, ensemble = 1)
+audit$evaluate(correction)$summary()
+```
+
+With `ensemble = 1` the edited table is applied exactly, rule by rule, to the
+labels of the selected restart; a rule can also be added by hand as a row with
+`factor`, `source_cell_type` and `target_cell_type`. In the ensemble
+correction the selected restart uses the edited table, and every other member
+derives and checks its own rules, because factors are not numbered alike
+across restarts; of those, only the rules for source and target pairs present
+in the table are applied. Removing a pair from the table therefore removes it
+from every member, while removing one of several factors of a pair, or
+restoring a rejected call, changes the vote of the selected restart only.
+The audit shows what an edited table removed and what it left.
+
 ## Auditing Admixture and Verifying Cleanup
 
 Independently of factorization and scoring, the amount of admixture in a
