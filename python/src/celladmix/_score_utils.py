@@ -340,6 +340,128 @@ def apply_native_check(
     return rules
 
 
+
+def factor_position_stats(fit, *, member: int = -1, annotation=None) -> pd.DataFrame:
+    """Positions of factor molecules within the cells of each type.
+
+    One row per cell type and factor (one-based) under the run's own labels
+    (``member=-1``) or one ensemble member's labels: ``n_molecules``, the
+    share of them over the nucleus (``nuclear_fraction``), the same share
+    over all molecules of the type (``type_nuclear_fraction``, with
+    ``type_n_molecules``), and ``relative_distance``, the mean over the
+    factor's molecules of the distance from the cell centroid divided by
+    the mean distance of all molecules of the same cell. The nuclear
+    shares are missing when the run has no nucleus-overlap flags. The table
+    is cached in the run's ``scores`` directory per labeling and cell-type
+    assignment.
+    """
+    from . import _core
+    from .io import annotation_vectors
+
+    if annotation is None:
+        annotation = getattr(getattr(fit, "dataset", None), "annotation", None)
+    cell_ids, labels = annotation_vectors(annotation)
+    raw = _core.factor_position_stats(
+        str(fit.run_path),
+        ensemble_member=int(member),
+        annotation_cell_ids=cell_ids,
+        annotation_labels=labels,
+    )
+    has_nucleus = bool(raw.pop("has_overlaps_nucleus"))
+    raw.pop("from_cache", None)
+    frame = pd.DataFrame(raw)
+    frame.attrs["has_overlaps_nucleus"] = has_nucleus
+    return frame
+
+
+def apply_position_check(
+    rules: pd.DataFrame,
+    fit,
+    *,
+    max_nuclear_ratio: float = 0.9,
+    min_relative_distance: float = 1.0,
+    min_molecules: int = 2000,
+    member: int = -1,
+    stats: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Flag rules whose factor molecules lie over the nucleus or toward the
+    centroid of the target cells.
+
+    Admixed molecules enter a cell across its boundary, so in the target
+    type they are depleted over the nucleus and lie farther from the
+    centroid than the cell's other molecules; transcripts of an
+    intracellular compartment (for example transcripts retained in the
+    nucleus) show the opposite. For each rule (factor f, target T), with
+    the statistics of :func:`factor_position_stats` for the factor's
+    molecules in cells of type T, the rule is flagged ``keep=False`` with
+    the reason in ``position_check`` when
+
+    - ``too_few_molecules``: fewer than ``min_molecules`` molecules of f
+      lie in cells of type T (the position cannot be verified);
+    - ``over_nucleus``: their share over the nucleus is at least
+      ``max_nuclear_ratio`` times the share of all molecules of type T
+      (applied only when the run has nucleus-overlap flags);
+    - ``not_at_edge``: their mean distance from the cell centroid, relative
+      to the mean distance of all molecules of the same cell, is at most
+      ``min_relative_distance``.
+
+    Passing rules read ``pass``. The check combines with an existing
+    ``keep`` column (from the native-factor check): a rule is kept only
+    when both checks keep it.
+    """
+    rules = rules.copy()
+    columns = {
+        "position_check": [], "position_n_molecules": [],
+        "position_nuclear_fraction": [], "position_type_nuclear_fraction": [],
+        "position_nuclear_ratio": [], "position_relative_distance": [],
+    }
+    if rules.empty:
+        if "keep" not in rules.columns:
+            rules["keep"] = []
+        for key, values in columns.items():
+            rules[key] = values
+        return rules
+    if stats is None:
+        stats = factor_position_stats(fit, member=member)
+    has_nucleus = bool(stats.attrs.get("has_overlaps_nucleus", stats["nuclear_fraction"].notna().any()))
+    lookup = {
+        (str(row.cell_type), int(row.factor)): row
+        for row in stats.itertuples(index=False)
+    }
+    passed = []
+    for _, rule in rules.iterrows():
+        row = lookup.get((str(rule["target_cell_type"]), int(rule["factor"])))
+        n = int(row.n_molecules) if row is not None else 0
+        nf = float(row.nuclear_fraction) if row is not None else np.nan
+        tnf = float(row.type_nuclear_fraction) if row is not None else np.nan
+        ratio = nf / tnf if has_nucleus and np.isfinite(nf) and np.isfinite(tnf) and tnf > 0 else np.nan
+        distance = float(row.relative_distance) if row is not None else np.nan
+        if n < min_molecules:
+            reason = "too_few_molecules"
+        elif np.isfinite(ratio) and ratio >= max_nuclear_ratio:
+            reason = "over_nucleus"
+        elif not (distance > min_relative_distance):
+            reason = "not_at_edge"
+        else:
+            reason = "pass"
+        passed.append(reason == "pass")
+        columns["position_check"].append(reason)
+        columns["position_n_molecules"].append(n)
+        columns["position_nuclear_fraction"].append(nf)
+        columns["position_type_nuclear_fraction"].append(tnf)
+        columns["position_nuclear_ratio"].append(ratio)
+        columns["position_relative_distance"].append(distance)
+    passed = np.asarray(passed, dtype=bool)
+    if "keep" in rules.columns:
+        prior = rules["keep"].fillna(True).astype(bool).to_numpy()
+        rules["keep"] = prior & passed
+    else:
+        rules["keep"] = passed
+    for key, values in columns.items():
+        rules[key] = values
+    return rules
+
+
 def vetoed_calls_from_rules(rules: pd.DataFrame | None):
     """Removal calls rejected by the native-factor check, as a set of
     ``(factor, target_cell_type)`` pairs (the heatmap's ``remove_calls``

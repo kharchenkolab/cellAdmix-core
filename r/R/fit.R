@@ -191,7 +191,10 @@ CellAdmixFit <- R6::R6Class(
 
     correct = function(score, name = NULL, p_thresh = 0.1, adjust_p = FALSE,
                        targets = NULL, rules = NULL, ensemble = NULL,
-                       vote = 0.3, cap = NULL, cap_scale = 1, cap_seed = 0L, ...) {
+                       vote = 0.3, cap = NULL, cap_scale = 1, cap_seed = 0L,
+                       position_check = FALSE, position_max_nuclear_ratio = 0.9,
+                       position_min_relative_distance = 1.0,
+                       position_min_molecules = 2000L, ...) {
       # cap limits the removal in every cell and gene to a count-level
       # amount: a fitted generative model (audit$fit_generative()) or a list
       # with a genes x cells matrix `removed`. The vote still decides which
@@ -205,12 +208,28 @@ CellAdmixFit <- R6::R6Class(
       } else {
         stop("score must be a CellAdmixScore or registered score name")
       }
+      # position_check vets the rules (of the score and of every ensemble
+      # member, each with its own labels) by the position of the factor's
+      # molecules in the target cells; see CellAdmixScore.
+      position <- if (isTRUE(position_check)) list(
+        max_nuclear_ratio = position_max_nuclear_ratio,
+        min_relative_distance = position_min_relative_distance,
+        min_molecules = position_min_molecules) else NULL
       user_rules <- !is.null(rules)
       if (is.null(rules)) {
-        rules <- score_obj$rules(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets)
+        rules <- if (is.null(position)) {
+          score_obj$rules(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets)
+        } else {
+          score_obj$rules(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets,
+            position_check = TRUE,
+            position_max_nuclear_ratio = position$max_nuclear_ratio,
+            position_min_relative_distance = position$min_relative_distance,
+            position_min_molecules = position$min_molecules)
+        }
       }
       if (!is.null(rules) && "keep" %in% names(rules)) {
-        # Rules flagged by the native-factor check are excluded from correction.
+        # Rules flagged by the native-factor or position check are excluded
+        # from correction.
         rules <- rules[is.na(rules$keep) | rules$keep, , drop = FALSE]
       }
       name <- .celladmix_clean_name(name %||% paste0(score_obj$name, "_clean"), "correction")
@@ -242,7 +261,8 @@ CellAdmixFit <- R6::R6Class(
               unique(rules[, c("source_cell_type", "target_cell_type"), drop = FALSE])
             } else {
               NULL
-            })
+            },
+            position = position)
         }
       }
 
@@ -278,6 +298,10 @@ CellAdmixFit <- R6::R6Class(
       correction <- CellAdmixCorrection$new(name, self, score_obj, corrected,
         params = c(list(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets,
           ensemble = max(1L, length(members)), vote = if (length(members) > 1L) vote else NA_real_),
+          if (is.null(position)) list() else list(position_check = TRUE,
+            position_max_nuclear_ratio = position$max_nuclear_ratio,
+            position_min_relative_distance = position$min_relative_distance,
+            position_min_molecules = position$min_molecules),
           list(...)),
         rules = rules)
       # Over-removal guard: a rule set whose factors jointly cover a cell

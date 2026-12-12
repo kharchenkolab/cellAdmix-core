@@ -121,6 +121,7 @@ if (CELLADMIX_BUILD_TESTS)
     tests/test_count_removal.cpp
     tests/test_generative.cpp
     tests/test_main.cpp
+    tests/test_position_stats.cpp
     tests/test_bridge.cpp
     tests/test_graph.cpp
     tests/test_membrane.cpp

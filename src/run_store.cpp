@@ -3242,6 +3242,348 @@ RunCorrectionResult correct_run(
   return result;
 }
 
+// --- Positions of factor molecules within their cells ---
+
+namespace {
+
+constexpr const char* kPositionStatsFormat = "factor_position_stats/1";
+
+// FNV-1a over a sequence of strings, each terminated by a zero byte.
+std::uint64_t fnv1a_strings(const std::vector<std::string>& values) {
+  std::uint64_t h = 1469598103934665603ULL;
+  for (const auto& value : values) {
+    for (const unsigned char c : value) {
+      h ^= c;
+      h *= 1099511628211ULL;
+    }
+    h ^= 0U;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+// Size and modification time of a file, as text, for cache keys.
+std::string file_identity(const std::string& path) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec) return "missing";
+  const auto time = std::filesystem::last_write_time(path, ec);
+  if (ec) return std::to_string(size);
+  return std::to_string(size) + ":" +
+      std::to_string(static_cast<long long>(time.time_since_epoch().count()));
+}
+
+std::optional<FactorPositionStats> read_position_stats_cache(
+    const std::string& path,
+    const std::string& key) {
+  if (!std::filesystem::exists(path)) return std::nullopt;
+  try {
+    auto reader = open_parquet_file_reader(path);
+    const auto metadata = reader->parquet_reader()->metadata()->key_value_metadata();
+    if (!metadata) return std::nullopt;
+    const auto stored_key = metadata->Get("celladmix_cache_key");
+    if (!stored_key.ok() || *stored_key != key) return std::nullopt;
+    const auto has_nucleus = metadata->Get("has_overlaps_nucleus");
+    std::shared_ptr<arrow::Table> table;
+    arrow_check(reader->ReadTable(&table), "Read position statistics");
+    FactorPositionStats out;
+    out.has_overlaps_nucleus = has_nucleus.ok() && *has_nucleus == "1";
+    out.cell_type = extract_string_column(table, "cell_type");
+    out.factor = extract_int32_column(table, "factor");
+    const auto n = extract_double_column(table, "n_molecules");
+    const auto type_n = extract_double_column(table, "type_n_molecules");
+    out.nuclear_fraction = extract_double_column(table, "nuclear_fraction");
+    out.type_nuclear_fraction = extract_double_column(table, "type_nuclear_fraction");
+    out.relative_distance = extract_double_column(table, "relative_distance");
+    for (const double v : n) out.n_molecules.push_back(static_cast<std::int64_t>(v));
+    for (const double v : type_n) out.type_n_molecules.push_back(static_cast<std::int64_t>(v));
+    out.from_cache = true;
+    return out;
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+void write_position_stats_cache(
+    const std::string& path,
+    const std::string& key,
+    const FactorPositionStats& stats,
+    int row_group_size) {
+  std::vector<double> n(stats.n_molecules.begin(), stats.n_molecules.end());
+  std::vector<double> type_n(stats.type_n_molecules.begin(), stats.type_n_molecules.end());
+  auto metadata = std::make_shared<arrow::KeyValueMetadata>();
+  metadata->Append("celladmix_cache_key", key);
+  metadata->Append("has_overlaps_nucleus", stats.has_overlaps_nucleus ? "1" : "0");
+  const auto schema = arrow::schema(
+      {
+          arrow::field("cell_type", arrow::utf8()),
+          arrow::field("factor", arrow::int32()),
+          arrow::field("n_molecules", arrow::float64()),
+          arrow::field("nuclear_fraction", arrow::float64()),
+          arrow::field("type_n_molecules", arrow::float64()),
+          arrow::field("type_nuclear_fraction", arrow::float64()),
+          arrow::field("relative_distance", arrow::float64()),
+      },
+      metadata);
+  const auto table = arrow::Table::Make(
+      schema,
+      {
+          build_string_array(stats.cell_type),
+          build_int32_array(stats.factor),
+          build_double_array(n),
+          build_double_array(stats.nuclear_fraction),
+          build_double_array(type_n),
+          build_double_array(stats.type_nuclear_fraction),
+          build_double_array(stats.relative_distance),
+      });
+  // Written under a temporary name and renamed, so that a concurrent reader
+  // never sees a partial file; a run directory that cannot be written to
+  // only loses the cache.
+  try {
+    const std::string tmp = path + ".tmp" + std::to_string(std::random_device{}());
+    write_parquet_table(table, tmp, row_group_size);
+    std::filesystem::rename(tmp, path);
+  } catch (const std::exception&) {
+  }
+}
+
+}  // namespace
+
+std::string factor_position_stats_cache_path(
+    const std::string& run_path_or_dir,
+    int ensemble_member) {
+  const std::string stem = ensemble_member < 0
+      ? std::string("own")
+      : "m" + std::to_string(ensemble_member);
+  return (std::filesystem::path(make_run_paths(resolve_run_dir(run_path_or_dir).string()).scores_dir) /
+          ("position_stats_" + stem + ".parquet")).string();
+}
+
+FactorPositionStats factor_position_stats(
+    const std::string& run_path_or_dir,
+    const FactorPositionOptions& options) {
+  if (options.annotation_cell_ids.size() != options.annotation_labels.size()) {
+    throw std::runtime_error("annotation cell_ids and labels must have the same length");
+  }
+  const RunManifest manifest = read_run_manifest(run_path_or_dir);
+  CellTable cells = load_run_cells(run_path_or_dir);
+  const std::size_t n_cells = cells.cell_ids.size();
+
+  // Cell types as in correct_run: the stored ones, replaced by the
+  // annotation when one is given (cells absent from it have no type).
+  std::unordered_map<std::string, std::string> annotation;
+  annotation.reserve(options.annotation_cell_ids.size());
+  for (std::size_t i = 0; i < options.annotation_cell_ids.size(); ++i) {
+    if (!options.annotation_cell_ids[i].empty() && !options.annotation_labels[i].empty()) {
+      annotation.emplace(options.annotation_cell_ids[i], options.annotation_labels[i]);
+    }
+  }
+  std::vector<std::string> types = cells.cell_types;
+  if (!annotation.empty()) {
+    types.assign(n_cells, "");
+    for (std::size_t i = 0; i < n_cells; ++i) {
+      const auto found = annotation.find(cells.cell_ids[i]);
+      if (found != annotation.end()) types[i] = found->second;
+    }
+  }
+  if (types.size() != n_cells) {
+    throw std::runtime_error("factor_position_stats needs cell types: the run has none and no annotation was given");
+  }
+  std::map<std::string, int> type_code_of;
+  for (const auto& type : types) {
+    if (!type.empty()) type_code_of.emplace(type, 0);
+  }
+  std::vector<std::string> type_names;
+  for (auto& [name, code] : type_code_of) {
+    code = static_cast<int>(type_names.size());
+    type_names.push_back(name);
+  }
+  std::vector<int> cell_code(n_cells, -1);
+  for (std::size_t i = 0; i < n_cells; ++i) {
+    if (!types[i].empty()) cell_code[i] = type_code_of.at(types[i]);
+  }
+
+  // Cache: one file per labeling, valid for the same cell types and the same
+  // molecule and label files.
+  const bool member = options.ensemble_member >= 0;
+  const std::string label_path = member
+      ? ensemble_labels_parquet_path(run_path_or_dir, options.ensemble_member)
+      : manifest.paths.molecules_parquet;
+  if (member && !std::filesystem::exists(label_path)) {
+    throw std::runtime_error(
+        "ensemble member " + std::to_string(options.ensemble_member) +
+        " has no persisted labels; run ensure_ensemble_labels first");
+  }
+  std::vector<std::string> key_parts = cells.cell_ids;
+  key_parts.insert(key_parts.end(), types.begin(), types.end());
+  const std::string key = std::string(kPositionStatsFormat) + "|member=" +
+      std::to_string(options.ensemble_member) + "|types=" +
+      std::to_string(fnv1a_strings(key_parts)) + "|molecules=" +
+      file_identity(manifest.paths.molecules_parquet) + "|cells=" +
+      file_identity(manifest.paths.cells_parquet) + "|labels=" + file_identity(label_path);
+  const std::string cache_path =
+      factor_position_stats_cache_path(run_path_or_dir, options.ensemble_member);
+  if (options.use_cache) {
+    if (auto cached = read_position_stats_cache(cache_path, key)) return *cached;
+  }
+
+  auto reader = open_parquet_file_reader(manifest.paths.molecules_parquet);
+  reader->set_use_threads(true);
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Get molecules schema");
+  const int n_row_groups = reader->num_row_groups();
+  const std::int64_t n_rows = reader->parquet_reader()->metadata()->num_rows();
+  const bool has_nucleus = has_column(schema, "overlaps_nucleus");
+
+  // Pass 1: each cell's mean distance of its molecules from its centroid, and
+  // each type's share of molecules over the nucleus.
+  std::vector<double> cell_distance_sum(n_cells, 0.0);
+  std::vector<std::int64_t> cell_n(n_cells, 0);
+  const std::size_t n_types = type_names.size();
+  std::vector<std::int64_t> type_n(n_types, 0);
+  std::vector<std::int64_t> type_nuclear(n_types, 0);
+  std::vector<int> projected = {
+      find_column_index(schema, "cell_idx"),
+      find_column_index(schema, "x"),
+      find_column_index(schema, "y"),
+  };
+  if (has_nucleus) projected.push_back(find_column_index(schema, "overlaps_nucleus"));
+  auto distance = [&](int cell, double x, double y) {
+    const double dx = x - cells.centroid_x[static_cast<std::size_t>(cell)];
+    const double dy = y - cells.centroid_y[static_cast<std::size_t>(cell)];
+    return std::sqrt(dx * dx + dy * dy);
+  };
+  auto check_cell = [&](int cell) {
+    if (cell < 0 || cell >= static_cast<int>(n_cells)) {
+      throw std::runtime_error("cell_idx out of range in molecules.parquet");
+    }
+  };
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    auto batches = arrow_unwrap(
+        reader->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
+      if (!batch) break;
+      NumericArrayView cell_view(batch->column(0));
+      NumericArrayView x_view(batch->column(1));
+      NumericArrayView y_view(batch->column(2));
+      std::shared_ptr<arrow::Array> nucleus_array;
+      if (has_nucleus) nucleus_array = batch->column(3);
+      NumericArrayView nucleus_view(nucleus_array);
+      for (std::int64_t i = 0; i < batch->num_rows(); ++i) {
+        const int cell = cell_view.int_value(i);
+        check_cell(cell);
+        cell_distance_sum[static_cast<std::size_t>(cell)] += distance(cell, x_view.value(i), y_view.value(i));
+        cell_n[static_cast<std::size_t>(cell)] += 1;
+        const int code = cell_code[static_cast<std::size_t>(cell)];
+        if (code < 0) continue;
+        type_n[static_cast<std::size_t>(code)] += 1;
+        if (has_nucleus && nucleus_view.int_value(i) > 0) type_nuclear[static_cast<std::size_t>(code)] += 1;
+      }
+    }
+  }
+  std::vector<double> cell_mean_distance(n_cells, 0.0);
+  for (std::size_t c = 0; c < n_cells; ++c) {
+    if (cell_n[c] > 0) cell_mean_distance[c] = cell_distance_sum[c] / static_cast<double>(cell_n[c]);
+  }
+  cell_distance_sum = {};
+  cell_n = {};
+
+  // Pass 2: per (type, factor label) the molecule count, the count over the
+  // nucleus, and the sum of distances relative to the cell's mean distance.
+  struct Accumulator {
+    std::int64_t n = 0;
+    std::int64_t nuclear = 0;
+    std::int64_t n_relative = 0;
+    double relative_sum = 0.0;
+  };
+  std::vector<std::vector<Accumulator>> acc(n_types);
+  std::unique_ptr<IntColumnStream> label_stream;
+  projected = {
+      find_column_index(schema, "cell_idx"),
+      find_column_index(schema, "x"),
+      find_column_index(schema, "y"),
+  };
+  if (has_nucleus) projected.push_back(find_column_index(schema, "overlaps_nucleus"));
+  int label_col = -1;
+  if (member) {
+    label_stream = std::make_unique<IntColumnStream>(label_path, "label");
+    if (label_stream->num_rows() != n_rows) {
+      throw std::runtime_error("ensemble member labels do not match molecules.parquet row count");
+    }
+  } else {
+    label_col = static_cast<int>(projected.size());
+    projected.push_back(find_column_index(schema, "factor_label"));
+  }
+  std::vector<int> member_labels;
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    auto batches = arrow_unwrap(
+        reader->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
+      if (!batch) break;
+      const std::int64_t n = batch->num_rows();
+      NumericArrayView cell_view(batch->column(0));
+      NumericArrayView x_view(batch->column(1));
+      NumericArrayView y_view(batch->column(2));
+      std::shared_ptr<arrow::Array> nucleus_array;
+      std::shared_ptr<arrow::Array> label_array;
+      if (has_nucleus) nucleus_array = batch->column(3);
+      if (label_col >= 0) label_array = batch->column(label_col);
+      NumericArrayView nucleus_view(nucleus_array);
+      NumericArrayView label_view(label_array);
+      if (label_stream) label_stream->read(n, member_labels);
+      for (std::int64_t i = 0; i < n; ++i) {
+        const int cell = cell_view.int_value(i);
+        const int code = cell_code[static_cast<std::size_t>(cell)];
+        if (code < 0) continue;
+        const int label = label_stream ? member_labels[static_cast<std::size_t>(i)] : label_view.int_value(i);
+        if (label < 0) continue;
+        auto& row = acc[static_cast<std::size_t>(code)];
+        if (static_cast<std::size_t>(label) >= row.size()) row.resize(static_cast<std::size_t>(label) + 1);
+        auto& a = row[static_cast<std::size_t>(label)];
+        a.n += 1;
+        if (has_nucleus && nucleus_view.int_value(i) > 0) a.nuclear += 1;
+        const double mean = cell_mean_distance[static_cast<std::size_t>(cell)];
+        if (mean > 0.0) {
+          a.relative_sum += distance(cell, x_view.value(i), y_view.value(i)) / mean;
+          a.n_relative += 1;
+        }
+      }
+    }
+  }
+
+  FactorPositionStats out;
+  out.has_overlaps_nucleus = has_nucleus;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (std::size_t t = 0; t < n_types; ++t) {
+    for (std::size_t f = 0; f < acc[t].size(); ++f) {
+      const auto& a = acc[t][f];
+      if (a.n == 0) continue;
+      out.cell_type.push_back(type_names[t]);
+      out.factor.push_back(static_cast<int>(f));
+      out.n_molecules.push_back(a.n);
+      out.nuclear_fraction.push_back(
+          has_nucleus ? static_cast<double>(a.nuclear) / static_cast<double>(a.n) : nan);
+      out.type_n_molecules.push_back(type_n[t]);
+      out.type_nuclear_fraction.push_back(
+          has_nucleus && type_n[t] > 0
+              ? static_cast<double>(type_nuclear[t]) / static_cast<double>(type_n[t])
+              : nan);
+      out.relative_distance.push_back(
+          a.n_relative > 0 ? a.relative_sum / static_cast<double>(a.n_relative) : nan);
+    }
+  }
+  if (options.use_cache) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(cache_path).parent_path(), ec);
+    write_position_stats_cache(cache_path, key, out, manifest.storage_options.parquet_row_group_size);
+  }
+  return out;
+}
+
 // --- Ensemble member pool (per-restart factorizations and labelings) ---
 
 namespace {

@@ -41,12 +41,22 @@ A false-positive control for rules whose factor is genuinely expressed by the ta
 
 Evidence columns: `native_distant_n`, `native_exposed_n`, `native_distant_median`, `native_exposure_gradient`, `native_distant_expr_frac`. Flagged rules stay in the table; `correct()` drops them; heatmaps mark the call `(*)`; example selection skips them. `native_check = FALSE` disables the check. The same cell-neighborhood construction (`cell_neighbor_type_counts` in `src/clustering.cpp`) serves the audit's exposure bins.
 
+## Position check
+
+An optional second veto (`position_check = TRUE` / `position_check=True` in `rules()` and `correct()`, off by default) for samples with rich intracellular structure, such as whole-transcriptome panels, where factors of intracellular compartments (transcripts retained in the nucleus, nuclear parts of cell-type programs) are called as admixture and pass the native-factor check in types where they are rare. Admixed molecules lie toward the edge of the target cell and are depleted over its nucleus; compartment factors show the opposite. For the molecules of factor f in cells of type T (`factor_position_stats` in `src/run_store.cpp`, streamed per labeling and cached as `scores/position_stats_own.parquet` / `position_stats_m<k>.parquet`, keyed by the cell-type assignment and the molecule and label files), a rule is flagged `keep = FALSE` with the reason in `position_check`:
+
+- `too_few_molecules`: fewer than `position_min_molecules` (2000) factor molecules in T; unverifiable.
+- `over_nucleus`: share over the nucleus (`overlaps_nucleus`) at least `position_max_nuclear_ratio` (0.9) times the share of all molecules of T; skipped when the run has no nucleus flags.
+- `not_at_edge`: mean of (distance from the cell centroid / mean distance of all molecules of the same cell) at most `position_min_relative_distance` (1.0).
+
+Evidence columns: `position_n_molecules`, `position_nuclear_fraction`, `position_type_nuclear_fraction`, `position_nuclear_ratio`, `position_relative_distance`. The two checks veto independently (`keep` is the conjunction; `native_check` is unchanged). Code: `.celladmix_apply_position_check` (`r/R/score.R`), `apply_position_check` and `factor_position_stats` (`python/src/celladmix/_score_utils.py`). The multi-sample collection's pooled rules do not offer it.
+
 ## Molecule-vote ensemble correction
 
 `score$correct(rules = NULL, ensemble = NULL, vote = 0.3, name = NULL, ...)`:
 
 1. Members are the fit's NMF restarts (the `ensemble_h.parquet` pool), the selected restart first, up to `ensemble` (default 10). Each member's molecule labels are computed once by projection and within-cell smoothing and cached as `ensemble_labels_m<k>.parquet` (`ensure_ensemble_labels` in the core).
-2. Each member is scored with the same method and parameters (`ensemble_member = k`), its rules derived at the same `p_thresh`, and vetted by its own native-factor check on its own cell factor fractions. When `rules` is passed explicitly, every member is restricted to those source/target pairs.
+2. Each member is scored with the same method and parameters (`ensemble_member = k`), its rules derived at the same `p_thresh`, and vetted by its own native-factor check on its own cell factor fractions (and, with `position_check`, by the position check on its own labels). When `rules` is passed explicitly, every member is restricted to those source/target pairs.
 3. A molecule is removed when at least `min_votes = ceil(vote * n_members)` members remove it (default 3 of 10). `ensemble = 1`, a single-restart fit, or a run without a stored pool gives the single-fit correction with a message.
 4. The returned rules carry `support`, the fraction of members that kept each source/target pair; `correction$ensemble()` reports `members`, `min_votes`, `n_removed`, and the vote histogram.
 

@@ -1562,6 +1562,46 @@ PYBIND11_MODULE(_core, m) {
       py::arg("member"));
 
   m.def(
+      "factor_position_stats",
+      [](const std::string& run_path,
+         int ensemble_member,
+         const std::vector<std::string>& annotation_cell_ids,
+         const std::vector<std::string>& annotation_labels,
+         bool use_cache) {
+        // Positions of factor molecules per (cell type, factor) under one
+        // labeling; factors are reported one-based, as in the rule tables.
+        celladmix::FactorPositionOptions options;
+        options.ensemble_member = ensemble_member;
+        options.annotation_cell_ids = annotation_cell_ids;
+        options.annotation_labels = annotation_labels;
+        options.use_cache = use_cache;
+        celladmix::FactorPositionStats stats;
+        {
+          py::gil_scoped_release release;
+          stats = celladmix::factor_position_stats(run_path, options);
+        }
+        std::vector<int> factor;
+        factor.reserve(stats.factor.size());
+        for (const int f : stats.factor) factor.push_back(f + 1);
+        py::dict out;
+        out["cell_type"] = stats.cell_type;
+        out["factor"] = factor;
+        out["n_molecules"] = stats.n_molecules;
+        out["nuclear_fraction"] = stats.nuclear_fraction;
+        out["type_n_molecules"] = stats.type_n_molecules;
+        out["type_nuclear_fraction"] = stats.type_nuclear_fraction;
+        out["relative_distance"] = stats.relative_distance;
+        out["has_overlaps_nucleus"] = stats.has_overlaps_nucleus;
+        out["from_cache"] = stats.from_cache;
+        return out;
+      },
+      py::arg("run_path"),
+      py::arg("ensemble_member") = -1,
+      py::arg("annotation_cell_ids") = std::vector<std::string>{},
+      py::arg("annotation_labels") = std::vector<std::string>{},
+      py::arg("use_cache") = true);
+
+  m.def(
       "collect_counts",
       [](const std::string& run_path) {
         celladmix::CellCountMatrix counts;

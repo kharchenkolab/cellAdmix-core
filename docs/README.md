@@ -10,7 +10,8 @@ This folder contains user-facing documentation for `cellAdmix-core`.
   processing, and example notebooks.
 - [Inputs](inputs.md): supported input formats and input-specific options.
 - [Scoring methods](scoring_methods.md): bridge, membrane, and coherence
-  scoring definitions.
+  scoring definitions, and the native-factor and position checks on
+  removal rules.
 - [NMF restart stability](nmf_stability.md): the per-factor stability
   diagnostic, restart recipe, and how to use it for factor trust and rank
   selection.

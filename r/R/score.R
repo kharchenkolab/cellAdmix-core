@@ -1,4 +1,20 @@
 #' High-Level cellAdmix Score
+#'
+#' @details
+#' `rules()` derives removal rules from the score and vets them with the
+#' native-factor check (`native_check = TRUE`). With `position_check = TRUE`
+#' it also vets them by the position of the factor's molecules in the target
+#' cells: a rule is flagged `keep = FALSE`, with the reason in the
+#' `position_check` column, when fewer than `position_min_molecules` (2000)
+#' molecules of the factor lie in cells of the target type
+#' (`too_few_molecules`), when their share over the nucleus is at least
+#' `position_max_nuclear_ratio` (0.9) times the share of all molecules of
+#' the type (`over_nucleus`; only for runs with nucleus-overlap flags), or
+#' when their mean distance from the cell centroid, relative to the mean
+#' distance of all molecules of the same cell, is at most
+#' `position_min_relative_distance` (1.0; `not_at_edge`). `correct()` takes
+#' the same options and applies the check to every ensemble member with
+#' that member's own labels.
 #' @export
 CellAdmixScore <- R6::R6Class(
   "CellAdmixScore",
@@ -62,7 +78,10 @@ CellAdmixScore <- R6::R6Class(
     rules = function(p_thresh = 0.1, adjust_p = FALSE, targets = NULL,
                      native_check = TRUE, native_median_thresh = 0.1,
                      native_expr_thresh = 0.05, native_outlier_min_frac = 0.1,
-                     neighbor_k = 15L, ...) {
+                     neighbor_k = 15L, position_check = FALSE,
+                     position_max_nuclear_ratio = 0.9,
+                     position_min_relative_distance = 1.0,
+                     position_min_molecules = 2000L, ...) {
       rules <- if (identical(self$method, "membrane")) {
         celladmix_membrane_rules(self$result, p_thresh = p_thresh,
           adjust_p = adjust_p, target_cell_types = targets)
@@ -79,6 +98,13 @@ CellAdmixScore <- R6::R6Class(
           expr_thresh = native_expr_thresh,
           outlier_min_frac = native_outlier_min_frac,
           neighbor_k = neighbor_k)
+      }
+      if (isTRUE(position_check)) {
+        rules <- .celladmix_apply_position_check(rules, fit = self$fit,
+          annotation = self$annotation_vector(),
+          max_nuclear_ratio = position_max_nuclear_ratio,
+          min_relative_distance = position_min_relative_distance,
+          min_molecules = position_min_molecules)
       }
       rules
     },
@@ -159,7 +185,10 @@ CellAdmixScore <- R6::R6Class(
 
     correct = function(name = NULL, p_thresh = 0.1, adjust_p = FALSE,
                        targets = NULL, rules = NULL, ensemble = NULL,
-                       vote = 0.3, ...) {
+                       vote = 0.3, position_check = FALSE,
+                       position_max_nuclear_ratio = 0.9,
+                       position_min_relative_distance = 1.0,
+                       position_min_molecules = 2000L, ...) {
       self$fit$correct(
         self,
         name = name,
@@ -169,6 +198,10 @@ CellAdmixScore <- R6::R6Class(
         rules = rules,
         ensemble = ensemble,
         vote = vote,
+        position_check = position_check,
+        position_max_nuclear_ratio = position_max_nuclear_ratio,
+        position_min_relative_distance = position_min_relative_distance,
+        position_min_molecules = position_min_molecules,
         ...
       )
     }
@@ -356,6 +389,102 @@ CellAdmixScore <- R6::R6Class(
   rules
 }
 
+#' Positions of factor molecules within the cells of each type
+#'
+#' One row per cell type and factor (one-based) under the run's own labels
+#' (`member = -1`) or one ensemble member's labels: `n_molecules`, the share
+#' of them over the nucleus (`nuclear_fraction`), the same share over all
+#' molecules of the type (`type_nuclear_fraction`, with `type_n_molecules`),
+#' and `relative_distance`, the mean over the factor's molecules of the
+#' distance from the cell centroid divided by the mean distance of all
+#' molecules of the same cell. The nuclear shares are `NA` when the run has
+#' no nucleus-overlap flags. The table is cached in the run's `scores`
+#' directory per labeling and cell-type assignment.
+#' @keywords internal
+#' @noRd
+.celladmix_position_stats <- function(fit, annotation, member = -1L) {
+  annotation <- annotation[!is.na(annotation)]
+  raw <- .celladmix_factor_position_stats(fit$run$path, member,
+    as.character(names(annotation)), as.character(annotation))
+  stats <- as.data.frame(raw$stats, stringsAsFactors = FALSE)
+  attr(stats, "has_overlaps_nucleus") <- isTRUE(raw$has_overlaps_nucleus)
+  stats
+}
+
+#' Flag rules whose factor molecules lie over the nucleus or toward the
+#' centroid of the target cells
+#'
+#' For each rule (factor f, target T), with the position statistics of the
+#' factor's molecules in cells of type T, the rule is flagged `keep = FALSE`
+#' with the reason in `position_check` when fewer than `min_molecules`
+#' molecules are available (`too_few_molecules`), when their share over the
+#' nucleus is at least `max_nuclear_ratio` times the share of all molecules
+#' of T (`over_nucleus`; only with nucleus-overlap flags), or when their
+#' mean relative distance from the cell centroid is at most
+#' `min_relative_distance` (`not_at_edge`). An existing `keep` column (from
+#' the native-factor check) is combined: a rule is kept only when both
+#' checks keep it.
+#' @keywords internal
+#' @noRd
+.celladmix_apply_position_check <- function(
+    rules, fit, annotation = NULL,
+    max_nuclear_ratio = 0.9,
+    min_relative_distance = 1.0,
+    min_molecules = 2000L,
+    member = -1L,
+    stats = NULL
+  ) {
+  if (is.null(rules)) {
+    return(rules)
+  }
+  n <- nrow(rules)
+  if (!n) {
+    if (!("keep" %in% names(rules))) rules$keep <- logical(0)
+    rules$position_check <- character(0)
+    rules$position_n_molecules <- numeric(0)
+    rules$position_nuclear_fraction <- numeric(0)
+    rules$position_type_nuclear_fraction <- numeric(0)
+    rules$position_nuclear_ratio <- numeric(0)
+    rules$position_relative_distance <- numeric(0)
+    return(rules)
+  }
+  if (is.null(stats)) {
+    annotation <- annotation %||% tryCatch(
+      fit$dataset$annotation(fit$annotation_name, as_vector = TRUE),
+      error = function(e) NULL)
+    if (is.null(annotation)) {
+      stop("position_check requires an annotation")
+    }
+    stats <- .celladmix_position_stats(fit, annotation, member = member)
+  }
+  has_nucleus <- isTRUE(attr(stats, "has_overlaps_nucleus"))
+  idx <- match(
+    paste(as.character(rules$target_cell_type), as.integer(rules$factor), sep = "\r"),
+    paste(as.character(stats$cell_type), as.integer(stats$factor), sep = "\r"))
+  n_mol <- ifelse(is.na(idx), 0, as.numeric(stats$n_molecules[idx]))
+  nf <- as.numeric(stats$nuclear_fraction[idx])
+  tnf <- as.numeric(stats$type_nuclear_fraction[idx])
+  ratio <- if (has_nucleus) nf / tnf else rep(NA_real_, n)
+  ratio[!is.finite(ratio)] <- NA_real_
+  distance <- as.numeric(stats$relative_distance[idx])
+  reason <- ifelse(n_mol < min_molecules, "too_few_molecules",
+    ifelse(!is.na(ratio) & ratio >= max_nuclear_ratio, "over_nucleus",
+      ifelse(is.na(distance) | distance <= min_relative_distance, "not_at_edge", "pass")))
+  passed <- reason == "pass"
+  rules$keep <- if ("keep" %in% names(rules)) {
+    (is.na(rules$keep) | rules$keep) & passed
+  } else {
+    passed
+  }
+  rules$position_check <- reason
+  rules$position_n_molecules <- n_mol
+  rules$position_nuclear_fraction <- nf
+  rules$position_type_nuclear_fraction <- tnf
+  rules$position_nuclear_ratio <- ratio
+  rules$position_relative_distance <- distance
+  rules
+}
+
 #' Score one ensemble member with the same method and parameters
 #' @noRd
 .celladmix_score_member <- function(fit, score_obj, member) {
@@ -387,14 +516,16 @@ CellAdmixScore <- R6::R6Class(
 #'
 #' Each member's rules are derived exactly like the primary member's: score
 #' with the member's labeling, threshold, and vet with the native-factor
-#' check computed on the member's own cell factor fractions. Returns the
+#' check computed on the member's own cell factor fractions, and, when
+#' `position` (a list of the position-check thresholds) is given, by the
+#' position check on the member's own labels. Returns the
 #' stacked rule rows, their member indices, and the kept source->target
 #' pair set per member (for the support diagnostic).
 #' @noRd
 .celladmix_ensemble_member_rules <- function(
     fit, score_obj, members, selected, primary_rules,
     p_thresh = 0.1, adjust_p = FALSE, targets = NULL,
-    restrict_pairs = NULL) {
+    restrict_pairs = NULL, position = NULL) {
   pair_key <- function(df) paste(df$source_cell_type, df$target_cell_type, sep = "\r")
   cache_key <- function(r) paste(r, p_thresh, adjust_p,
     paste(targets %||% "", collapse = ","), sep = "|")
@@ -444,6 +575,18 @@ CellAdmixScore <- R6::R6Class(
         saveRDS(list(key = disk_key(r), rules = rules_r), disk_path(r))
         rules_r
       }
+    }
+    # The position check (when requested) vets each member's rules with the
+    # positions of that member's own labels; the cached rules are those
+    # kept by the native-factor check, so the check is applied after them.
+    if (!is.null(position) && r != selected && nrow(rr)) {
+      rr <- .celladmix_apply_position_check(rr, fit = fit,
+        annotation = score_obj$annotation_vector(),
+        max_nuclear_ratio = position$max_nuclear_ratio,
+        min_relative_distance = position$min_relative_distance,
+        min_molecules = position$min_molecules,
+        member = r)
+      rr <- rr[is.na(rr$keep) | rr$keep, , drop = FALSE]
     }
     if (!is.null(restrict_pairs) && nrow(rr)) {
       rr <- rr[pair_key(rr) %in% pair_key(restrict_pairs), , drop = FALSE]

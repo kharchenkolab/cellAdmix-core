@@ -5808,6 +5808,58 @@ extern "C" SEXP _cellAdmixCore_celladmix_ensemble_member_fractions(
   return R_NilValue;
 }
 
+extern "C" SEXP _cellAdmixCore_celladmix_factor_position_stats(
+    SEXP path_sexp,
+    SEXP member_sexp,
+    SEXP cell_ids_sexp,
+    SEXP labels_sexp,
+    SEXP use_cache_sexp) {
+  try {
+    // Positions of factor molecules per (cell type, factor) under one
+    // labeling; factors are reported one-based, as in the rule tables.
+    celladmix::FactorPositionOptions options;
+    options.ensemble_member = as<int>(member_sexp);
+    options.annotation_cell_ids = as<std::vector<std::string>>(cell_ids_sexp);
+    options.annotation_labels = as<std::vector<std::string>>(labels_sexp);
+    options.use_cache = as<bool>(use_cache_sexp);
+    const auto stats = celladmix::factor_position_stats(as<std::string>(path_sexp), options);
+    const std::size_t n = stats.cell_type.size();
+    IntegerVector factor(n);
+    NumericVector n_molecules(n);
+    NumericVector type_n_molecules(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      factor[i] = stats.factor[i] + 1;
+      n_molecules[i] = static_cast<double>(stats.n_molecules[i]);
+      type_n_molecules[i] = static_cast<double>(stats.type_n_molecules[i]);
+    }
+    auto na_vector = [](const std::vector<double>& values) {
+      NumericVector out(values.size());
+      for (std::size_t i = 0; i < values.size(); ++i) {
+        out[i] = std::isnan(values[i]) ? NA_REAL : values[i];
+      }
+      return out;
+    };
+    DataFrame table = DataFrame::create(
+        _["cell_type"] = stats.cell_type,
+        _["factor"] = factor,
+        _["n_molecules"] = n_molecules,
+        _["nuclear_fraction"] = na_vector(stats.nuclear_fraction),
+        _["type_n_molecules"] = type_n_molecules,
+        _["type_nuclear_fraction"] = na_vector(stats.type_nuclear_fraction),
+        _["relative_distance"] = na_vector(stats.relative_distance),
+        _["stringsAsFactors"] = false);
+    return List::create(
+        _["stats"] = table,
+        _["has_overlaps_nucleus"] = stats.has_overlaps_nucleus,
+        _["from_cache"] = stats.from_cache);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_factor_position_stats: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_simulate_nsclc(
     SEXP transcripts_per_cell_sexp,
     SEXP admixture_per_target_cell_sexp,

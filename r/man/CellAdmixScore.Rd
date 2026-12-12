@@ -6,3 +6,19 @@
 \description{
 High-Level cellAdmix Score
 }
+\details{
+\code{rules()} derives removal rules from the score and vets them with the
+native-factor check (\code{native_check = TRUE}). With \code{position_check = TRUE}
+it also vets them by the position of the factor's molecules in the target
+cells: a rule is flagged \code{keep = FALSE}, with the reason in the
+\code{position_check} column, when fewer than \code{position_min_molecules} (2000)
+molecules of the factor lie in cells of the target type
+(\code{too_few_molecules}), when their share over the nucleus is at least
+\code{position_max_nuclear_ratio} (0.9) times the share of all molecules of
+the type (\code{over_nucleus}; only for runs with nucleus-overlap flags), or
+when their mean distance from the cell centroid, relative to the mean
+distance of all molecules of the same cell, is at most
+\code{position_min_relative_distance} (1.0; \code{not_at_edge}). \code{correct()} takes
+the same options and applies the check to every ensemble member with
+that member's own labels.
+}

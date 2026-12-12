@@ -63,9 +63,31 @@ instead of `*` when every one of its rules is rejected, and
 `score.examples()` does not present vetoed factor/target combinations
 as admixture examples.
 
+On samples with rich intracellular structure, such as whole-transcriptome
+panels, factors of intracellular compartments (for example transcripts
+retained in the nucleus) can be called as admixture. `position_check=True`
+in `score.rules()` and `score.correct()` adds a second veto based on where
+the factor's molecules lie in the target cells: a rule is flagged
+`keep=False` when they are over the nucleus at `position_max_nuclear_ratio`
+(default 0.9) times the rate of all molecules of the type or more, when
+their mean distance from the cell centroid relative to the cell's other
+molecules is at most `position_min_relative_distance` (default 1.0), or
+when fewer than `position_min_molecules` (default 2000) are available. The
+reason is in the `position_check` column, next to the supporting values;
+in the ensemble correction every member is vetted with its own labels. See
+the Position Check section in [docs/scoring_methods.md](scoring_methods.md).
+
+```python
+rules = score.rules(position_check=True)
+rules[["factor", "target_cell_type", "keep", "native_check", "position_check",
+       "position_nuclear_ratio", "position_relative_distance"]]
+correction = score.correct(position_check=True)
+```
+
 `score.correct()` applies the correction as a molecule-vote ensemble by
 default: up to `ensemble` (default 10) of the fit's NMF restarts are scored
-and vetted independently (each with its own native-factor check), and a
+and vetted independently (each with its own native-factor check and, with
+`position_check=True`, its own position check), and a
 molecule is removed when at least `vote` (default 0.3) of the members remove
 it. The
 vote stabilizes the seed-dependence of single-fit corrections and acts as a

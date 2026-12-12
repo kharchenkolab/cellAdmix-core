@@ -279,6 +279,57 @@ RunCorrectionResult correct_run(
     const std::string& out_dir,
     const RunCorrectionOptions& options);
 
+// --- Positions of factor molecules within their cells ---
+
+// One labeling of a run (the run's own labels, or an ensemble member's) and
+// the cell types to group by.
+struct FactorPositionOptions {
+  // -1 for the run's own labels, otherwise the ensemble member whose
+  // persisted labels (ensure_ensemble_labels) are used.
+  int ensemble_member = -1;
+  // Optional annotation (cell identifier, cell type) replacing the stored
+  // cell types, as in RunCorrectionOptions; cells absent from a non-empty
+  // annotation are left out.
+  std::vector<std::string> annotation_cell_ids;
+  std::vector<std::string> annotation_labels;
+  // Reuse and write the table cached in the run's scores directory.
+  bool use_cache = true;
+};
+
+// Per (cell type, factor) statistics of the molecules labeled with the
+// factor in cells of the type: their number, the share of them flagged
+// overlaps_nucleus, the same share for all molecules of the type, and their
+// mean relative distance from the cell centroid (the molecule's distance
+// from its cell's centroid in x and y divided by the mean distance of all
+// molecules of the same cell; cells whose molecules all sit at the centroid
+// are left out of the mean). Rows are sorted by cell type and factor and
+// cover the pairs with at least one molecule. Nuclear shares are NaN when
+// molecules.parquet has no overlaps_nucleus column.
+struct FactorPositionStats {
+  bool has_overlaps_nucleus = false;
+  bool from_cache = false;
+  std::vector<std::string> cell_type;
+  std::vector<int> factor;  // zero-based label
+  std::vector<std::int64_t> n_molecules;
+  std::vector<double> nuclear_fraction;
+  std::vector<std::int64_t> type_n_molecules;
+  std::vector<double> type_nuclear_fraction;
+  std::vector<double> relative_distance;
+};
+
+// Compute the statistics by streaming molecules.parquet (and the member's
+// label file) in row groups; cell centroids are those of cells.parquet. The
+// table is cached per labeling under the run's scores directory with a key
+// built from the cell types in use and the molecule, cell and label files.
+FactorPositionStats factor_position_stats(
+    const std::string& run_path_or_dir,
+    const FactorPositionOptions& options = {});
+
+// Path of the cached statistics of one labeling (-1: the run's own labels).
+std::string factor_position_stats_cache_path(
+    const std::string& run_path_or_dir,
+    int ensemble_member);
+
 // --- Ensemble member pool (per-restart factorizations and labelings) ---
 
 // Path of the persisted restart-H pool inside a run directory.

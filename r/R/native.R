@@ -730,6 +730,19 @@
   )
 }
 
+.celladmix_factor_position_stats <- function(path, member = -1L, cell_ids = character(0),
+                                             labels = character(0), use_cache = TRUE) {
+  .Call(
+    "_cellAdmixCore_celladmix_factor_position_stats",
+    path,
+    as.integer(member),
+    as.character(cell_ids),
+    as.character(labels),
+    isTRUE(use_cache),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
 .celladmix_collect_correction_summary <- function(path) {
   .Call(
     "_cellAdmixCore_celladmix_collect_correction_summary",

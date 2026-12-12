@@ -211,6 +211,27 @@ removal call whose every rule the check rejects is marked `(*)` instead of
 present a vetoed factor/target combination as an admixture example.
 Explicitly requested example cells are unaffected.
 
+On samples with rich intracellular structure, such as whole-transcriptome
+panels, factors of intracellular compartments (for example transcripts
+retained in the nucleus) can be called as admixture. `position_check = TRUE`
+in `score$rules()` and `score$correct()` adds a second veto based on where
+the factor's molecules lie in the target cells: a rule is flagged
+`keep = FALSE` when they are over the nucleus at `position_max_nuclear_ratio`
+(default 0.9) times the rate of all molecules of the type or more, when
+their mean distance from the cell centroid relative to the cell's other
+molecules is at most `position_min_relative_distance` (default 1.0), or when
+fewer than `position_min_molecules` (default 2000) are available. The reason
+is in the `position_check` column, next to the supporting values; in the
+ensemble correction every member is vetted with its own labels. See the
+Position Check section in [scoring_methods.md](scoring_methods.md).
+
+```r
+rules <- score$rules(position_check = TRUE)
+rules[, c("factor", "target_cell_type", "keep", "native_check", "position_check",
+  "position_nuclear_ratio", "position_relative_distance")]
+correction <- score$correct(position_check = TRUE)
+```
+
 ### Adjusting the removal calls by hand
 
 The rule table is an ordinary data frame and `score$correct()` applies the
@@ -417,7 +438,7 @@ their target cell types and returns sparse corrected counts.
 By default the correction is a molecule-vote ensemble over the fit's NMF
 restarts: each restart's factorization labels every molecule, is scored with
 the same method and parameters, and is vetted by its own native-factor
-check; a molecule is removed when at least `vote` (default 0.3) of the
+check (and, with `position_check = TRUE`, its own position check); a molecule is removed when at least `vote` (default 0.3) of the
 members remove it. Single-fit corrections are highly seed-dependent, and the
 vote both stabilizes them and consistently reaches the upper range of the
 individual restarts on the cleanup benchmark (see

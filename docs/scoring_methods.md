@@ -688,6 +688,74 @@ heatmaps mark a removal call `(*)` instead of `*` when every one of the
 combination's rules is rejected, and example-cell selection does not
 present vetoed factor/target combinations as admixture examples.
 
+## Position Check
+
+The native-factor check asks whether the target type carries a factor
+without source contact; it does not ask where the factor's molecules lie
+inside the target cells. On samples with rich intracellular structure,
+such as whole-transcriptome panels, the factorization also produces
+factors of intracellular compartments: transcripts retained in the
+nucleus, or the nuclear part of a cell-type program. Such a factor can
+score as admixture and still pass the native-factor check in target types
+where it is rare. The optional position check (`position_check = TRUE` in
+`rules()` and `correct()`, off by default) tests the location of the
+factor's molecules in the target cells instead.
+
+Molecules that entered a cell from a neighbor cross its boundary, so in
+the target cells they lie toward the edge and are depleted over the
+nucleus. Molecules of an intracellular compartment show the opposite:
+they lie toward the centroid and, for nuclear transcripts, over the
+nucleus. For a rule removing factor $f$ from target type $T$, let
+$M_{Tf}$ be the molecules labeled $f$ in cells of type $T$ and $M_T$ all
+molecules in cells of type $T$. Three quantities are computed:
+
+- the share of $M_{Tf}$ over the nucleus (molecules with
+  `overlaps_nucleus` set) divided by the same share for $M_T$, the
+  **nuclear ratio**;
+- the **relative distance**: for each molecule $i \in M_{Tf}$ in cell $a$,
+  its distance from the cell centroid $d_i$ (in $x$, $y$) divided by the
+  mean of $d$ over all molecules of cell $a$, averaged over $M_{Tf}$.
+  A value of 1 means the factor's molecules lie on average as far from the
+  centroid as the cell's other molecules;
+- the number of molecules $|M_{Tf}|$.
+
+The rule is flagged `keep = FALSE` with the reason in the `position_check`
+column when
+
+- **Too few molecules** (`too_few_molecules`): $|M_{Tf}|$ is below
+  `position_min_molecules` (default 2000); the position cannot be
+  verified, and the rule is excluded like the unverifiable cases of the
+  native-factor check;
+- **Over the nucleus** (`over_nucleus`): the nuclear ratio is at least
+  `position_max_nuclear_ratio` (default 0.9);
+- **Not at the edge** (`not_at_edge`): the relative distance is at most
+  `position_min_relative_distance` (default 1.0).
+
+Passing rules read `pass`. When the run has no nucleus-overlap flags, or
+type $T$ has no molecules over the nucleus, only the distance criterion
+applies. The supporting values are reported as
+`position_n_molecules`, `position_nuclear_fraction`,
+`position_type_nuclear_fraction`, `position_nuclear_ratio`, and
+`position_relative_distance`. The two checks veto independently: a rule
+is kept only when both keep it, and each reports its own reason.
+
+On a whole-transcriptome kidney section, factors of nuclear-retained
+transcripts had 0.87 to 0.89 of their molecules over the nucleus in
+target types whose overall nuclear share was 0.56 to 0.59, and a relative
+distance of about 0.8; factors of cell-type programs that were real
+admixture had nuclear shares of 0.32 to 0.50 against 0.53 to 0.65, and
+relative distances of 1.09 to 1.19. The default thresholds separate the
+two groups. The default minimum of 2000 molecules suits samples of that
+depth (about 2,300 molecules per cell); lower it for smaller samples.
+Cell centroids are those recorded for the cells of the run.
+
+In the ensemble correction each member's rules are vetted with the
+positions of that member's own labels, as for the native-factor check.
+The position statistics are computed by streaming the molecules once per
+labeling and are kept in the run's `scores` directory
+(`position_stats_own.parquet`, `position_stats_m<k>.parquet`), so repeated
+calls with the same cell-type assignment reuse them.
+
 ## Strengths and Weaknesses
 
 ### Bridge Score

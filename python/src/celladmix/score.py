@@ -51,6 +51,10 @@ class CellAdmixScore:
         native_expr_thresh: float = 0.05,
         native_outlier_min_frac: float = 0.1,
         neighbor_k: int = 15,
+        position_check: bool = False,
+        position_max_nuclear_ratio: float = 0.9,
+        position_min_relative_distance: float = 1.0,
+        position_min_molecules: int = 2000,
     ) -> pd.DataFrame:
         """Return factor/target correction rules using the strongest source per factor.
 
@@ -59,6 +63,20 @@ class CellAdmixScore:
         neighbors; rules whose factor persists in those source-distant cells
         are flagged ``keep=False`` (with the reason in ``native_check``) and
         skipped by :meth:`correct`.
+
+        With ``position_check``, each rule is also tested by where the
+        factor's molecules lie in the target cells: it is flagged
+        ``keep=False`` (with the reason in ``position_check``) when fewer
+        than ``position_min_molecules`` of them lie in cells of the target
+        type (``too_few_molecules``), when their share over the nucleus is
+        at least ``position_max_nuclear_ratio`` times the share of all
+        molecules of the type (``over_nucleus``; only for runs with
+        nucleus-overlap flags), or when their mean distance from the cell
+        centroid, relative to the mean distance of all molecules of the
+        same cell, is at most ``position_min_relative_distance``
+        (``not_at_edge``). Use it on samples with rich intracellular
+        structure, such as whole-transcriptome panels, where factors of
+        intracellular compartments can be called as admixture.
         """
         if self.summary.empty:
             return pd.DataFrame(
@@ -83,6 +101,16 @@ class CellAdmixScore:
                 outlier_min_frac=native_outlier_min_frac,
                 neighbor_k=neighbor_k,
             )
+        if position_check:
+            from ._score_utils import apply_position_check
+
+            rules = apply_position_check(
+                rules,
+                self.fit,
+                max_nuclear_ratio=position_max_nuclear_ratio,
+                min_relative_distance=position_min_relative_distance,
+                min_molecules=position_min_molecules,
+            )
         return rules
 
     def correct(
@@ -96,6 +124,10 @@ class CellAdmixScore:
         cap=None,
         cap_seed: int = 0,
         cap_scale: float = 1.0,
+        position_check: bool = False,
+        position_max_nuclear_ratio: float = 0.9,
+        position_min_relative_distance: float = 1.0,
+        position_min_molecules: int = 2000,
     ):
         """Apply score-derived correction rules to the parent fit.
 
@@ -104,7 +136,7 @@ class CellAdmixScore:
         a molecule is removed when at least ``vote`` of the members remove
         it. Pass ``ensemble=1`` for a single-fit correction using the
         selected restart only. Rules flagged ``keep=False`` by the
-        native-factor check are skipped; when ``rules`` is passed
+        native-factor or position check are skipped; when ``rules`` is passed
         explicitly, its source→target pairs restrict every member.
 
         ``cap`` limits the removal in every cell and gene to a count-level
@@ -117,14 +149,36 @@ class CellAdmixScore:
         factor-based choice of molecules while the removed quantity per
         cell and gene follows the count-level model, which is what
         protects a type's own markers from whole-factor removal.
+
+        ``position_check`` and its thresholds are those of :meth:`rules`;
+        the check is applied to the rules derived here and to every
+        ensemble member's rules, each with the positions of that member's
+        own labels.
         """
         import math
 
         from . import _core
         from .correction import removal_amounts
 
+        position = (
+            dict(max_nuclear_ratio=position_max_nuclear_ratio,
+                 min_relative_distance=position_min_relative_distance,
+                 min_molecules=position_min_molecules)
+            if position_check else None
+        )
         user_rules = rules is not None
-        rules = self.rules(p_thresh=p_thresh) if rules is None else rules
+        if rules is None:
+            rules = (
+                self.rules(p_thresh=p_thresh)
+                if position is None
+                else self.rules(
+                    p_thresh=p_thresh,
+                    position_check=True,
+                    position_max_nuclear_ratio=position["max_nuclear_ratio"],
+                    position_min_relative_distance=position["min_relative_distance"],
+                    position_min_molecules=position["min_molecules"],
+                )
+            )
         if "keep" in getattr(rules, "columns", ()):
             rules = rules[rules["keep"].fillna(True).astype(bool)]
         name = name or f"{self.method}_clean"
@@ -152,7 +206,8 @@ class CellAdmixScore:
                     else None
                 )
                 member_rules = self._ensemble_member_rules(
-                    members, selected, rules, p_thresh=p_thresh, restrict_pairs=restrict
+                    members, selected, rules, p_thresh=p_thresh, restrict_pairs=restrict,
+                    position=position,
                 )
 
         limit = removal_amounts(cap) if cap is not None else None
@@ -200,10 +255,15 @@ class CellAdmixScore:
         *,
         p_thresh: float,
         restrict_pairs: pd.DataFrame | None = None,
+        position: dict | None = None,
     ) -> dict:
-        """Per-member kept rules, mirroring the primary rule derivation."""
+        """Per-member kept rules, mirroring the primary rule derivation.
+
+        ``position`` (the position-check thresholds) vets every member's
+        rules with the positions of that member's own labels.
+        """
         from . import _core
-        from ._score_utils import apply_native_check
+        from ._score_utils import apply_native_check, apply_position_check
 
         def pair_keys(df):
             return set(zip(df["source_cell_type"].astype(str), df["target_cell_type"].astype(str)))
@@ -264,6 +324,12 @@ class CellAdmixScore:
                     pd.to_pickle({"key": disk_key(member), "rules": member_df},
                         disk_path(member))
                 self._member_rules_cache[cache_key] = member_df
+                # The cached rules are those kept by the native-factor
+                # check; the position check is applied after them.
+                if position is not None and len(member_df):
+                    member_df = apply_position_check(
+                        member_df, self.fit, member=int(member), **position)
+                    member_df = member_df[member_df["keep"].fillna(True).astype(bool)]
             if restrict_pairs is not None and len(member_df):
                 allowed = pair_keys(restrict_pairs)
                 keys = list(
