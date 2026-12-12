@@ -174,6 +174,7 @@ py::dict input_manifest_to_dict(const celladmix::InputStoreManifest& manifest) {
   out["store_mode"] = manifest.store_mode;
   out["source_path"] = manifest.source_path;
   out["source_fingerprint"] = manifest.source_fingerprint;
+  out["source_signature"] = manifest.source_signature;
   out["filter_signature"] = manifest.filter_signature;
   out["has_molecules"] = manifest.has_molecules;
   out["has_molecule_rows"] = manifest.has_molecule_rows;
@@ -559,6 +560,10 @@ PYBIND11_MODULE(_core, m) {
         store_options.force = force;
         store_options.num_threads = num_threads;
         store_options.parquet_row_group_size = parquet_row_group_size;
+        // Notices on the reuse or rebuild of an existing store are returned
+        // with the manifest; the Python layer prints them.
+        std::vector<std::string> notices;
+        store_options.notice = [&notices](const std::string& line) { notices.push_back(line); };
 
         celladmix::InputStoreManifest manifest;
         {
@@ -566,7 +571,9 @@ PYBIND11_MODULE(_core, m) {
           manifest =
               celladmix::build_xenium_input_store(bundle_dir, load_options, store_options);
         }
-        return input_manifest_to_dict(manifest);
+        auto out = input_manifest_to_dict(manifest);
+        out["store_notices"] = notices;
+        return out;
       },
       py::arg("bundle_dir"),
       py::arg("store_dir"),

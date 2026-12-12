@@ -274,6 +274,42 @@ Behavior:
 - rows outside `analysis_bbox` are excluded
 - if `min_qv` is set and `qv_col` is available, low-quality rows are excluded
 
+## The Input Store
+
+The molecules of a bundle or table are read once into an encoded Parquet
+store under `<output_dir>/input_store` (`store.json`, `genes.parquet`,
+`cells.parquet`, `cell_gene_counts.parquet`, `molecules.parquet`,
+`cell_offsets.parquet`), which every later step reads. `store.json` records,
+for each source file (the Xenium manifest, the transcript table and the cell
+table; for tabular input the molecule table, the mask and the cell metadata),
+its absolute path, size and modification time, and a content signature that
+does not depend on the location or the file times: the file's name relative
+to the bundle directory, its size, and a 64-bit FNV-1a hash of the whole file
+for files under 1 MiB, of the footer (the file metadata) for larger Parquet
+files, and of the first and last 4 MiB for other large files.
+
+An existing store is reused when
+
+- the source paths, sizes and modification times are the recorded ones, or
+- they are not (a moved or copied bundle, or a file whose time changed), but
+  the content signatures are; the store's record is then updated to the
+  present paths and times, or
+- the store was recorded without content signatures, and the source files
+  have the recorded names and sizes; the signatures are then added to the
+  record,
+
+and the filter settings and the format version are those the store was built
+with. A store that holds counts but no molecules is extended when molecules
+are needed. Otherwise the store is rebuilt, and the reason (source path,
+the source file whose signature differs, filter settings, molecules missing,
+format version) is reported in one line before the rebuild; `force = TRUE`
+(R) or `force=True` (Python) always rebuilds. When the source is absent or
+not available (no source path, or a path that no longer exists), a store
+that holds what is needed (counts, and molecules for fitting) is used as it
+is, with a one-line message; it cannot be rebuilt without its source. An
+output directory can therefore be moved or copied to another machine with or
+without its bundle and reattached (Python `CellAdmix.attach_existing()`).
+
 ## Current Limitations
 
 Not currently supported:

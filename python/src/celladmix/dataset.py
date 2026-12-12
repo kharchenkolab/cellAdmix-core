@@ -100,6 +100,31 @@ def _fixed_profile_arguments(profiles, members):
     return out
 
 
+def _store_filter_settings(store_manifest) -> dict:
+    """The dataset filter settings recorded in an input store's filter
+    signature (Xenium stores), as constructor keyword arguments."""
+    import json
+
+    if not store_manifest or store_manifest.get("source_type") != "xenium":
+        return {}
+    try:
+        recorded = json.loads(store_manifest.get("filter_signature") or "{}")
+    except ValueError:
+        return {}
+    out = {}
+    for key in ("cell_filter", "gene_filter"):
+        if recorded.get(key):
+            out[key] = list(recorded[key])
+    if "min_qv" in recorded:
+        out["min_qv"] = float(recorded["min_qv"])
+    for key in ("keep_unassigned", "keep_non_gene"):
+        if key in recorded:
+            out[key] = bool(recorded[key])
+    if recorded.get("feature_classes"):
+        out["feature_classes"] = dict(recorded["feature_classes"])
+    return out
+
+
 class CellAdmix:
     """A cellAdmix dataset backed by a Xenium or Atera bundle and an on-disk cache.
 
@@ -179,8 +204,13 @@ class CellAdmix:
 
         This does not build or scan the input store. If ``source`` is omitted,
         the method uses the source path recorded in ``input_store/store.json``
-        when available. Bundle-dependent methods such as membrane image
-        discovery need a usable source path.
+        when available, and the filter settings (cell and gene filters,
+        minimum QV, unassigned and non-gene molecules, feature classes) are
+        taken from the store. The output directory may have been moved or
+        copied: :meth:`ensure_store` reuses the store when the source files
+        match it by content, and uses it as it is when the source is not
+        available. Bundle-dependent methods such as membrane image discovery
+        and :meth:`controls` need a usable source path.
         """
         output_dir = Path(output_dir)
         store_dir = output_dir / "input_store"
@@ -194,6 +224,15 @@ class CellAdmix:
             source = store_manifest.get("source_path") or None
         if format is None and store_manifest is not None:
             format = store_manifest.get("source_type") or "xenium"
+        if source is not None and not Path(source).exists():
+            # A recorded source that is not at the recorded path (a moved or
+            # copied output directory): an Atera conversion kept under the
+            # output directory still holds the source files.
+            from . import atera
+
+            converted = output_dir / atera.CACHE_DIRNAME
+            if (converted / atera.XENIUM_MANIFEST).exists():
+                source = converted
         return cls(
             source,
             output_dir=output_dir,
@@ -202,6 +241,7 @@ class CellAdmix:
             annotation_col=annotation_col,
             cell_id_col=cell_id_col,
             num_threads=num_threads,
+            **_store_filter_settings(store_manifest),
         )
 
     def _store_counts(self):
@@ -324,28 +364,47 @@ class CellAdmix:
     def ensure_store(self, *, force: bool = False, materialize_molecules: bool = True, verbose: bool = True):
         """Build or reuse the on-disk input store.
 
-        Stores are built from Xenium and Atera output. A completed store of
-        any other input format (built by the R package, e.g. from a CosMx
-        molecule table) is reused as is.
+        Stores are built from Xenium and Atera output. An existing store is
+        reused when its source files match the ones it was built from: first
+        by path, size and modification time, then, for a moved or copied
+        bundle, by a content signature of each file (see the input store
+        section of docs/inputs.md); it is rebuilt when the source content or
+        the filter settings differ, with the reason printed, and always with
+        ``force=True``. A complete store (counts, and molecules when they are
+        required) is used as it is when the source is absent or not
+        available. A completed store of any other input format (built by the
+        R package, e.g. from a CosMx molecule table) is reused as is.
         """
+        existing = None
+        if not force and (self.store_dir / "store.json").exists():
+            try:
+                existing = _core.read_input_store_manifest(str(self.store_dir))
+            except Exception:
+                existing = None
+        complete = existing is not None and existing.get("has_cell_gene_counts", False) and (
+            existing.get("has_molecules") or not materialize_molecules)
         if self.format not in ("xenium", "atera"):
-            manifest = None
-            if not force and self.store_dir.exists():
-                try:
-                    manifest = _core.read_input_store_manifest(str(self.store_dir))
-                except Exception:
-                    manifest = None
-            if manifest is not None and (manifest.get("has_molecules") or not materialize_molecules):
-                return manifest
+            if complete:
+                return existing
             raise NotImplementedError(
                 f"The Python bindings build input stores from Xenium and Atera output; "
                 f"build the {self.format!r} store with the R package and attach it with "
                 f"CellAdmix.attach_existing()")
-        if self.source is None:
-            raise ValueError(
-                "Cannot build an input store without a source path. "
-                "Pass source=... or attach to an existing completed run."
-            )
+        if self.source is None or not self.source.exists():
+            if complete:
+                if not getattr(self, "_store_without_source_reported", False):
+                    where = "no source path is set" if self.source is None else f"the source {self.source} is not available"
+                    print(f"Using the input store in {self.store_dir} as it is: {where}", flush=True)
+                    self._store_without_source_reported = True
+                return existing
+            if self.source is None:
+                raise ValueError(
+                    "Cannot build an input store without a source path. "
+                    "Pass source=... or attach to an existing completed run."
+                )
+            raise FileNotFoundError(
+                f"The source {self.source} is not available and the input store in {self.store_dir} "
+                f"is missing or incomplete")
         if verbose and not getattr(self, "_panel_reported", False):
             panel = self._panel_controls()
             if panel:
@@ -353,9 +412,10 @@ class CellAdmix:
                       f"{', '.join(sorted(set(panel.values())))}: {', '.join(sorted(panel))} "
                       f"(features() lists every feature's class; feature_classes= overrides it)")
             self._panel_reported = True
-        # The C++ store builder owns parsing and parquet materialization; the
-        # Python layer only normalizes user options and paths.
-        return _core.build_xenium_store(
+        # The C++ store builder owns parsing, the comparison with an existing
+        # store and parquet materialization; the Python layer only normalizes
+        # user options and paths.
+        manifest = _core.build_xenium_store(
             str(self.xenium_source(verbose=verbose)),
             str(self.store_dir),
             cell_filter=self.cell_filter,
@@ -368,6 +428,9 @@ class CellAdmix:
             force=force,
             num_threads=self.num_threads,
         )
+        for line in manifest.pop("store_notices", []):
+            print(line, flush=True)
+        return manifest
 
     def xenium_source(self, *, force: bool = False, verbose: bool = True) -> Path:
         """The Xenium bundle the store builder reads for this dataset's source.

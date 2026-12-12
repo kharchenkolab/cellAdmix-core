@@ -139,10 +139,14 @@ ds = ca.CellAdmix.attach_existing("out", source="data", annotation=cell_annotati
 fit = ds.load_fit("fit_rank8_ls_nmf")
 ```
 
-The `source` argument is optional when the input-store manifest records a usable
-source path. It is required for methods that need original bundle-side files,
-such as membrane image discovery or cell-boundary plotting, if the path cannot
-be inferred.
+The `source` argument is optional: without it, the source path and the filter
+settings recorded in the input-store manifest are used. The output directory
+may have been moved or copied, with or without its bundle: the input store is
+reused when the source files match it by content, and used as it is when the
+source is not available, so `fit()` and `counts()` work on it (see
+[inputs.md](inputs.md#the-input-store)). A source is required for methods that
+need original bundle-side files, such as membrane image discovery,
+`controls()` or cell-boundary plotting.
 
 ### Factor Indexing
 
@@ -229,10 +233,14 @@ ds = ca.CellAdmix.attach_existing("out", source="data", annotation=cell_annotati
 fit = ds.load_fit("fit_rank8_ls_nmf")
 ```
 
-The `source` argument is optional when the input-store manifest records a usable
-source path. It is required for methods that need original bundle-side files,
-such as membrane image discovery or cell-boundary plotting, if the path cannot
-be inferred.
+The `source` argument is optional: without it, the source path and the filter
+settings recorded in the input-store manifest are used. The output directory
+may have been moved or copied, with or without its bundle: the input store is
+reused when the source files match it by content, and used as it is when the
+source is not available, so `fit()` and `counts()` work on it (see
+[inputs.md](inputs.md#the-input-store)). A source is required for methods that
+need original bundle-side files, such as membrane image discovery,
+`controls()` or cell-boundary plotting.
 
 ### Factor Indexing
 

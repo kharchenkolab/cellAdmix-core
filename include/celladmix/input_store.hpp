@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,11 @@ struct InputStoreManifest {
   std::string source_type;
   std::string store_mode;
   std::string source_path;
+  // Absolute path, size and modification time of each source file.
   std::string source_fingerprint;
+  // Name (relative to the bundle directory), size and a content hash of
+  // each source file; independent of the location and the file times.
+  std::string source_signature;
   std::string filter_signature;
   bool has_molecules = false;
   bool has_molecule_rows = false;
@@ -58,6 +63,10 @@ struct InputStoreBuildOptions {
   bool force = false;
   int num_threads = 1;
   int parquet_row_group_size = 65536;
+  // Receives one-line notices about the reuse of an existing store and the
+  // reason for each rebuild of one; when unset, the load options' progress
+  // callback receives them.
+  std::function<void(const std::string&)> notice;
 };
 
 struct InputStoreData {
@@ -92,6 +101,14 @@ struct InputStoreMoleculeBlock {
 InputStorePaths make_input_store_paths(const std::string& root_dir);
 
 InputStoreManifest read_input_store_manifest(const std::string& store_dir);
+
+// Content signature of one file, independent of its location and times:
+// "full:<hash>" for files under 1 MiB (hash of the whole file),
+// "parquet-footer:<hash>" for larger Parquet files (hash of the footer, which
+// holds the file metadata with the row-group offsets and column statistics),
+// and "head-tail:<hash>" for other large files (hash of the first and last
+// 4 MiB). The hash is 64-bit FNV-1a. The file size is recorded separately.
+std::string input_file_content_signature(const std::string& path);
 
 InputStoreManifest build_xenium_input_store(
     const std::string& manifest_path_or_dir,

@@ -130,6 +130,166 @@ std::string combined_fingerprint(const std::vector<std::string>& paths) {
   return out.str();
 }
 
+// 64-bit FNV-1a hash.
+class Fnv1a64 {
+ public:
+  void update(const char* data, std::size_t n) {
+    for (std::size_t i = 0; i < n; ++i) {
+      state_ ^= static_cast<unsigned char>(data[i]);
+      state_ *= 1099511628211ULL;
+    }
+  }
+  void update(const std::string& text) { update(text.data(), text.size()); }
+  std::string hex() const {
+    std::ostringstream out;
+    out << std::hex << std::setw(16) << std::setfill('0') << state_;
+    return out.str();
+  }
+
+ private:
+  std::uint64_t state_ = 1469598103934665603ULL;
+};
+
+constexpr std::uintmax_t kWholeFileHashLimit = std::uintmax_t{1} << 20;
+constexpr std::uintmax_t kEdgeHashBytes = std::uintmax_t{4} << 20;
+
+// Hash bytes [offset, offset + length) of an open file.
+void hash_file_range(std::ifstream& in, std::uintmax_t offset, std::uintmax_t length, Fnv1a64& hash) {
+  in.clear();
+  in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+  std::vector<char> buffer(1 << 16);
+  while (length > 0 && in) {
+    const auto chunk = static_cast<std::size_t>(std::min<std::uintmax_t>(length, buffer.size()));
+    in.read(buffer.data(), static_cast<std::streamsize>(chunk));
+    const auto got = static_cast<std::size_t>(in.gcount());
+    if (got == 0) break;
+    hash.update(buffer.data(), got);
+    length -= got;
+  }
+}
+
+// One source file of a store: its name as recorded in the signature (relative
+// to the bundle directory) and its present path.
+struct SourceFile {
+  std::string name;
+  std::string path;
+};
+
+std::string source_file_name(const std::string& path, const std::string& base_dir) {
+  const auto fs_path = std::filesystem::path(path);
+  if (!base_dir.empty()) {
+    const auto relative = fs_path.lexically_normal().lexically_relative(
+        std::filesystem::path(base_dir).lexically_normal());
+    const auto text = relative.generic_string();
+    if (!text.empty() && text.rfind("..", 0) != 0) {
+      return text;
+    }
+  }
+  return fs_path.filename().generic_string();
+}
+
+std::vector<SourceFile> make_source_files(const std::vector<std::string>& paths, const std::string& base_dir) {
+  std::vector<SourceFile> out;
+  for (const auto& path : paths) {
+    if (!path.empty()) {
+      out.push_back({source_file_name(path, base_dir), path});
+    }
+  }
+  return out;
+}
+
+std::uintmax_t file_size_or_zero(const std::string& path) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(std::filesystem::path(path), ec);
+  return ec ? 0 : size;
+}
+
+// One line per file: name|size|signature.
+std::string combined_source_signature(const std::vector<SourceFile>& files) {
+  std::ostringstream out;
+  for (const auto& file : files) {
+    if (!file_exists(file.path)) {
+      out << file.name << "|missing\n";
+      continue;
+    }
+    out << file.name << "|" << file_size_or_zero(file.path) << "|"
+        << input_file_content_signature(file.path) << "\n";
+  }
+  return out.str();
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+  std::vector<std::string> out;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty()) out.push_back(line);
+  }
+  return out;
+}
+
+std::string line_name(const std::string& line) {
+  return line.substr(0, line.find('|'));
+}
+
+// The first file whose recorded signature line differs from the present one,
+// described in a few words.
+std::string describe_signature_difference(const std::string& recorded, const std::string& present) {
+  const auto old_lines = split_lines(recorded);
+  const auto new_lines = split_lines(present);
+  for (const auto& line : new_lines) {
+    const auto name = line_name(line);
+    const auto match = std::find_if(old_lines.begin(), old_lines.end(), [&](const std::string& old) {
+      return line_name(old) == name;
+    });
+    if (match == old_lines.end()) {
+      return "source file " + name + " is not among the recorded source files";
+    }
+    if (*match != line) {
+      return "content signature of source file " + name + " differs from the recorded one";
+    }
+  }
+  for (const auto& line : old_lines) {
+    const auto name = line_name(line);
+    if (std::none_of(new_lines.begin(), new_lines.end(), [&](const std::string& current) {
+          return line_name(current) == name;
+        })) {
+      return "recorded source file " + name + " is not among the present source files";
+    }
+  }
+  return "source files differ from the recorded ones";
+}
+
+// File names and sizes of a fingerprint (lines "path|size|mtime" or
+// "path|missing"), for stores recorded without a content signature.
+std::vector<std::pair<std::string, std::string>> fingerprint_names_and_sizes(const std::string& fingerprint) {
+  std::vector<std::pair<std::string, std::string>> out;
+  for (const auto& line : split_lines(fingerprint)) {
+    const auto last = line.rfind('|');
+    if (last == std::string::npos) continue;
+    if (line.compare(last + 1, std::string::npos, "missing") == 0) {
+      out.emplace_back(std::filesystem::path(line.substr(0, last)).filename().generic_string(), "missing");
+      continue;
+    }
+    const auto middle = line.rfind('|', last == 0 ? 0 : last - 1);
+    if (middle == std::string::npos || middle >= last) continue;
+    out.emplace_back(
+        std::filesystem::path(line.substr(0, middle)).filename().generic_string(),
+        line.substr(middle + 1, last - middle - 1));
+  }
+  return out;
+}
+
+std::vector<std::pair<std::string, std::string>> present_names_and_sizes(const std::vector<SourceFile>& files) {
+  std::vector<std::pair<std::string, std::string>> out;
+  for (const auto& file : files) {
+    out.emplace_back(
+        std::filesystem::path(file.path).filename().generic_string(),
+        file_exists(file.path) ? std::to_string(file_size_or_zero(file.path)) : std::string("missing"));
+  }
+  return out;
+}
+
 std::string file_extension_lower(const std::string& path) {
   std::string ext = std::filesystem::path(path).extension().string();
   if (!ext.empty() && ext.front() == '.') {
@@ -261,29 +421,120 @@ bool passes_string_filter(
   return filter.empty() || filter.find(value) != filter.end();
 }
 
-bool compatible_existing_store(
+// Filter signature with the parts that do not depend on the store's
+// location: the directories of the tabular side files are dropped (their
+// content enters the source signature), and the gene panel's control list is
+// dropped when the source is not available to read it from.
+std::string comparable_filter_signature(const std::string& signature, bool source_available) {
+  try {
+    auto json = nlohmann::json::parse(signature);
+    if (!json.is_object()) return signature;
+    for (const char* key : {"segmentation_mask_path", "cell_metadata_path"}) {
+      if (json.contains(key) && json[key].is_string()) {
+        json[key] = std::filesystem::path(json[key].get<std::string>()).filename().generic_string();
+      }
+    }
+    if (!source_available) {
+      json.erase("panel_feature_classes");
+    }
+    return json.dump();
+  } catch (...) {
+    return signature;
+  }
+}
+
+// What a check of an existing store against the requested source found.
+struct ExistingStoreCheck {
+  bool exists = false;        // a readable store manifest is present
+  bool compatible = false;    // the store matches the source and the filters
+  bool usable = false;        // compatible and holds what is required
+  std::string reason;         // why the store is not usable, when it exists
+  bool manifest_changed = false;  // source record was updated (to be written)
+  std::string notice;         // one-line notice about how the store matched
+  InputStoreManifest manifest;
+};
+
+// Two-tier comparison of an existing store with the present source files.
+// Tier 1: the recorded absolute paths, sizes and modification times all
+// match. Tier 2: the content signatures (names relative to the bundle,
+// sizes, content hashes) match. A store recorded without a content
+// signature is accepted on equal file names and sizes, and the signature is
+// added.
+ExistingStoreCheck check_existing_store(
     const std::string& store_dir,
     const std::string& source_type,
     const std::string& source_path,
+    const std::vector<SourceFile>& source_files,
     const std::string& source_fingerprint,
     const std::string& filter_signature,
-    bool require_molecules,
-    InputStoreManifest* manifest_out = nullptr) {
-  try {
-    const auto manifest = read_input_store_manifest(store_dir);
-    if (manifest_out != nullptr) {
-      *manifest_out = manifest;
-    }
-    return manifest.format_version == InputStoreManifest{}.format_version &&
-        manifest.source_type == source_type &&
-        manifest.source_path == source_path &&
-        manifest.source_fingerprint == source_fingerprint &&
-        manifest.filter_signature == filter_signature &&
-        manifest.has_cell_gene_counts &&
-        (!require_molecules || manifest.has_molecules);
-  } catch (...) {
-    return false;
+    bool require_molecules) {
+  ExistingStoreCheck out;
+  const auto paths = make_input_store_paths(store_dir);
+  if (!file_exists(paths.manifest_json)) {
+    return out;
   }
+  try {
+    out.manifest = read_input_store_manifest(store_dir);
+  } catch (const std::exception& ex) {
+    out.exists = true;
+    out.reason = std::string("the store manifest could not be read (") + ex.what() + ")";
+    return out;
+  }
+  out.exists = true;
+  auto& manifest = out.manifest;
+  const std::string current_version = InputStoreManifest{}.format_version;
+  if (manifest.format_version != current_version) {
+    out.reason = "store format version " + manifest.format_version + " differs from " + current_version;
+    return out;
+  }
+  if (manifest.source_type != source_type) {
+    out.reason = "source type " + manifest.source_type + " differs from " + source_type;
+    return out;
+  }
+  if (comparable_filter_signature(manifest.filter_signature, true) !=
+      comparable_filter_signature(filter_signature, true)) {
+    out.reason = "filter settings differ from those the store was built with";
+    return out;
+  }
+  const bool tier1 = manifest.source_path == source_path && manifest.source_fingerprint == source_fingerprint;
+  if (!tier1) {
+    const std::string present_signature = combined_source_signature(source_files);
+    if (!manifest.source_signature.empty()) {
+      if (manifest.source_signature != present_signature) {
+        out.reason = describe_signature_difference(manifest.source_signature, present_signature);
+        return out;
+      }
+      out.notice = "Source files at " + source_path +
+          " match the input store's recorded content; reusing the store";
+    } else {
+      const auto recorded = fingerprint_names_and_sizes(manifest.source_fingerprint);
+      const auto present = present_names_and_sizes(source_files);
+      if (recorded != present) {
+        out.reason = manifest.source_path == source_path
+            ? "source file sizes differ from the recorded ones"
+            : "source path differs from the recorded " + manifest.source_path +
+                " and the file names or sizes differ";
+        return out;
+      }
+      out.notice = "Input store recorded without a content signature: source files at " + source_path +
+          " have the recorded names and sizes; reusing the store and recording the signature";
+    }
+    manifest.source_path = source_path;
+    manifest.source_fingerprint = source_fingerprint;
+    manifest.source_signature = present_signature;
+    out.manifest_changed = true;
+  }
+  out.compatible = true;
+  if (!manifest.has_cell_gene_counts) {
+    out.reason = "the store holds no cell-gene counts";
+    return out;
+  }
+  if (require_molecules && !manifest.has_molecules) {
+    out.reason = "the store holds counts but no molecules";
+    return out;
+  }
+  out.usable = true;
+  return out;
 }
 
 std::shared_ptr<arrow::Array> build_string_array(const std::vector<std::string>& values) {
@@ -2508,6 +2759,7 @@ nlohmann::json manifest_to_json(const InputStoreManifest& manifest) {
       {"store_mode", normalized.store_mode},
       {"source_path", normalized.source_path},
       {"source_fingerprint", normalized.source_fingerprint},
+      {"source_signature", normalized.source_signature},
       {"filter_signature", normalized.filter_signature},
       {"has_molecules", normalized.has_molecules},
       {"has_molecule_rows", normalized.has_molecule_rows},
@@ -2537,6 +2789,7 @@ InputStoreManifest manifest_from_json(const nlohmann::json& json, const std::fil
   manifest.store_mode = json.value("store_mode", "");
   manifest.source_path = json.value("source_path", "");
   manifest.source_fingerprint = json.value("source_fingerprint", "");
+  manifest.source_signature = json.value("source_signature", "");
   manifest.filter_signature = json.value("filter_signature", "");
   manifest.has_molecules = json.value("has_molecules", false);
   manifest.has_molecule_rows = json.value("has_molecule_rows", manifest.has_molecules);
@@ -2566,17 +2819,124 @@ InputStoreManifest manifest_from_json(const nlohmann::json& json, const std::fil
 
 void write_manifest(const InputStoreManifest& manifest) {
   const auto paths = make_input_store_paths(manifest.root_dir);
-  std::ofstream out(paths.manifest_json);
-  if (!out) {
-    throw std::runtime_error("Could not open input store manifest for writing: " + paths.manifest_json);
+  // Written to a temporary file and renamed, so a reader never sees a
+  // partly written manifest.
+  const std::string temporary = paths.manifest_json + ".tmp";
+  {
+    std::ofstream out(temporary);
+    if (!out) {
+      throw std::runtime_error("Could not open input store manifest for writing: " + temporary);
+    }
+    out << manifest_to_json(manifest).dump(2) << "\n";
+    if (!out) {
+      throw std::runtime_error("Could not write input store manifest: " + temporary);
+    }
   }
-  out << manifest_to_json(manifest).dump(2) << "\n";
+  std::error_code ec;
+  std::filesystem::rename(temporary, paths.manifest_json, ec);
+  if (ec) {
+    std::filesystem::remove(temporary, ec);
+    throw std::runtime_error("Could not replace input store manifest: " + paths.manifest_json);
+  }
+}
+
+using ProgressCallback = std::function<void(const std::string&, double)>;
+
+void emit_store_notice(
+    const InputStoreBuildOptions& store_options,
+    const ProgressCallback& progress,
+    const std::string& message) {
+  if (store_options.notice) {
+    store_options.notice(message);
+  } else if (progress) {
+    progress(message, -1.0);
+  }
+}
+
+// Reuse an existing store after its source was matched; an updated source
+// record is written when the store was matched by content, and a store that
+// cannot be written to (read-only media) stays usable without it.
+InputStoreManifest reuse_checked_store(
+    const ExistingStoreCheck& check,
+    const InputStoreBuildOptions& store_options,
+    const ProgressCallback& progress) {
+  if (check.manifest_changed) {
+    try {
+      write_manifest(check.manifest);
+    } catch (const std::exception&) {
+    }
+  }
+  if (!check.notice.empty()) {
+    emit_store_notice(store_options, progress, check.notice);
+  }
+  return check.manifest;
+}
+
+// Before a store that exists is rebuilt, report why.
+void report_store_rebuild(
+    const ExistingStoreCheck& check,
+    const InputStoreBuildOptions& store_options,
+    const ProgressCallback& progress) {
+  if (store_options.force) {
+    if (check.exists) {
+      emit_store_notice(
+          store_options, progress, "Rebuilding the input store in " + store_options.store_dir + ": force requested");
+    }
+    return;
+  }
+  if (check.exists && !check.reason.empty()) {
+    emit_store_notice(
+        store_options, progress, "Rebuilding the input store in " + store_options.store_dir + ": " + check.reason);
+  }
+}
+
+// A complete store is used as it is when its source is not available.
+InputStoreManifest reuse_store_without_source(
+    const std::string& source_type,
+    const std::string& source_path,
+    const std::string& filter_signature,
+    const InputStoreBuildOptions& store_options,
+    const ProgressCallback& progress) {
+  const std::string unavailable = "The source " + source_path + " is not available";
+  if (store_options.force) {
+    throw std::runtime_error(unavailable + "; the input store cannot be rebuilt");
+  }
+  const auto paths = make_input_store_paths(store_options.store_dir);
+  if (!file_exists(paths.manifest_json)) {
+    throw std::runtime_error(unavailable + " and there is no input store in " + store_options.store_dir);
+  }
+  const auto manifest = read_input_store_manifest(store_options.store_dir);
+  std::string problem;
+  const std::string current_version = InputStoreManifest{}.format_version;
+  if (manifest.format_version != current_version) {
+    problem = "its format version " + manifest.format_version + " differs from " + current_version;
+  } else if (manifest.source_type != source_type) {
+    problem = "it was built from a " + manifest.source_type + " source";
+  } else if (comparable_filter_signature(manifest.filter_signature, false) !=
+             comparable_filter_signature(filter_signature, false)) {
+    problem = "it was built with other filter settings";
+  } else if (!manifest.has_cell_gene_counts) {
+    problem = "it holds no cell-gene counts";
+  } else if (store_options.materialize_molecules && !manifest.has_molecules) {
+    problem = "it holds counts but no molecules";
+  }
+  if (!problem.empty()) {
+    throw std::runtime_error(
+        unavailable + " and the input store in " + store_options.store_dir + " cannot be used: " + problem);
+  }
+  emit_store_notice(
+      store_options,
+      progress,
+      unavailable + "; using the input store in " + store_options.store_dir +
+          " without checking it against the source");
+  return manifest;
 }
 
 InputStoreManifest write_store_from_table(
     const std::string& source_type,
     const std::string& source_path,
     const std::string& source_fingerprint,
+    const std::string& source_signature,
     const std::string& filter_signature,
     const TranscriptTable& table,
     const CellTable& cells,
@@ -2603,6 +2963,7 @@ InputStoreManifest write_store_from_table(
   manifest.store_mode = options.materialize_molecules ? "full" : "counts";
   manifest.source_path = source_path;
   manifest.source_fingerprint = source_fingerprint;
+  manifest.source_signature = source_signature;
   manifest.filter_signature = filter_signature;
   manifest.has_molecules = options.materialize_molecules;
   manifest.has_molecule_rows = options.materialize_molecules;
@@ -2627,6 +2988,7 @@ InputStoreManifest write_counts_only_store(
     const std::string& source_type,
     const std::string& source_path,
     const std::string& source_fingerprint,
+    const std::string& source_signature,
     const std::string& filter_signature,
     const CellCountMatrix& counts,
     std::size_t n_molecules,
@@ -2646,6 +3008,7 @@ InputStoreManifest write_counts_only_store(
   manifest.store_mode = "counts";
   manifest.source_path = source_path;
   manifest.source_fingerprint = source_fingerprint;
+  manifest.source_signature = source_signature;
   manifest.filter_signature = filter_signature;
   manifest.has_molecules = false;
   manifest.has_molecule_rows = false;
@@ -2670,6 +3033,7 @@ InputStoreManifest write_encoded_full_store(
     const std::string& source_type,
     const std::string& source_path,
     const std::string& source_fingerprint,
+    const std::string& source_signature,
     const std::string& filter_signature,
     const EncodedMoleculeStore& encoded,
     const InputStoreBuildOptions& options) {
@@ -2690,6 +3054,7 @@ InputStoreManifest write_encoded_full_store(
   manifest.store_mode = "full";
   manifest.source_path = source_path;
   manifest.source_fingerprint = source_fingerprint;
+  manifest.source_signature = source_signature;
   manifest.filter_signature = filter_signature;
   manifest.has_molecules = true;
   manifest.has_molecule_rows = true;
@@ -2735,17 +3100,66 @@ InputStoreManifest read_input_store_manifest(const std::string& store_dir) {
   return manifest_from_json(json, std::filesystem::path(store_dir));
 }
 
+std::string input_file_content_signature(const std::string& path) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(std::filesystem::path(path), ec);
+  if (ec) {
+    throw std::runtime_error("Could not read the size of source file " + path + ": " + ec.message());
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    throw std::runtime_error("Could not open source file " + path);
+  }
+  Fnv1a64 hash;
+  if (size < kWholeFileHashLimit) {
+    hash_file_range(in, 0, size, hash);
+    return "full:" + hash.hex();
+  }
+  if (is_parquet_extension(file_extension_lower(path))) {
+    // A Parquet file ends with the footer length (4 bytes, little endian)
+    // and the magic bytes PAR1; the footer precedes them.
+    char tail[8];
+    in.seekg(static_cast<std::streamoff>(size - 8), std::ios::beg);
+    in.read(tail, 8);
+    if (in.gcount() == 8 && std::string(tail + 4, 4) == "PAR1") {
+      std::uint32_t footer_length = 0;
+      for (int i = 3; i >= 0; --i) {
+        footer_length = (footer_length << 8) | static_cast<unsigned char>(tail[i]);
+      }
+      if (static_cast<std::uintmax_t>(footer_length) + 8 <= size) {
+        hash.update(std::to_string(size) + "|");
+        hash_file_range(in, size - 8 - footer_length, footer_length + 8, hash);
+        return "parquet-footer:" + hash.hex();
+      }
+    }
+  }
+  hash.update(std::to_string(size) + "|");
+  const auto edge = std::min<std::uintmax_t>(kEdgeHashBytes, size);
+  hash_file_range(in, 0, edge, hash);
+  hash_file_range(in, size - edge, edge, hash);
+  return "head-tail:" + hash.hex();
+}
+
 InputStoreManifest build_xenium_input_store(
     const std::string& manifest_path_or_dir,
     const XeniumLoadOptions& input_options,
     const InputStoreBuildOptions& store_options) {
   const std::string manifest_path = normalize_path_for_store(resolve_xenium_manifest_path(manifest_path_or_dir));
+  if (!file_exists(manifest_path)) {
+    return reuse_store_without_source(
+        "xenium", manifest_path, xenium_filter_signature(input_options), store_options, input_options.progress);
+  }
   const auto manifest = read_xenium_manifest(manifest_path);
   const std::string dataset_dir = dirname_of(manifest_path);
   const XeniumLoadOptions load_options = with_xenium_panel_controls(input_options, dataset_dir);
   const std::string transcripts_parquet = join_path(dataset_dir, manifest.transcripts_parquet_path);
   const std::string transcripts_csv = join_path(dataset_dir, manifest.transcripts_csv_path);
   const bool use_parquet = load_options.prefer_parquet && file_exists(transcripts_parquet);
+  const std::string filter_signature = xenium_filter_signature(load_options);
+  if (!use_parquet && !file_exists(transcripts_csv)) {
+    return reuse_store_without_source(
+        "xenium", manifest_path, filter_signature, store_options, load_options.progress);
+  }
   std::vector<std::string> source_files = {manifest_path, use_parquet ? transcripts_parquet : transcripts_csv};
   const std::string cells_parquet = (std::filesystem::path(dataset_dir) / "cells.parquet").string();
   const std::string cells_csv = (std::filesystem::path(dataset_dir) / "cells.csv.gz").string();
@@ -2757,35 +3171,29 @@ InputStoreManifest build_xenium_input_store(
     }
   }
   const std::string source_fingerprint = combined_fingerprint(source_files);
-  const std::string filter_signature = xenium_filter_signature(load_options);
+  const auto signature_files = make_source_files(source_files, dataset_dir);
 
-  InputStoreManifest existing;
-  if (!store_options.force &&
-      compatible_existing_store(
-          store_options.store_dir,
-          "xenium",
-          manifest_path,
-          source_fingerprint,
-          filter_signature,
-          store_options.materialize_molecules,
-          &existing)) {
+  const auto check = check_existing_store(
+      store_options.store_dir,
+      "xenium",
+      manifest_path,
+      signature_files,
+      source_fingerprint,
+      filter_signature,
+      store_options.materialize_molecules);
+  if (!store_options.force && check.usable) {
+    const auto existing = reuse_checked_store(check, store_options, load_options.progress);
     if (load_options.progress) {
       load_options.progress("Reused compatible Xenium input store", 0.0);
     }
     return existing;
   }
+  report_store_rebuild(check, store_options, load_options.progress);
+  const std::string source_signature = combined_source_signature(signature_files);
 
   std::optional<CellCountMatrix> upgrade_counts_reference;
-  if (store_options.materialize_molecules && !store_options.force &&
-      compatible_existing_store(
-          store_options.store_dir,
-          "xenium",
-          manifest_path,
-          source_fingerprint,
-          filter_signature,
-          false,
-          &existing) &&
-      !existing.has_molecule_rows) {
+  if (store_options.materialize_molecules && !store_options.force && check.compatible &&
+      check.manifest.has_cell_gene_counts && !check.manifest.has_molecule_rows) {
     upgrade_counts_reference = load_input_store_counts(store_options.store_dir);
   }
 
@@ -2798,6 +3206,7 @@ InputStoreManifest build_xenium_input_store(
         "xenium",
         manifest_path,
         source_fingerprint,
+        source_signature,
         filter_signature,
         counts.counts,
         static_cast<std::size_t>(std::max<std::int64_t>(counts.kept_rows, 0)),
@@ -2822,6 +3231,7 @@ InputStoreManifest build_xenium_input_store(
         "xenium",
         manifest_path,
         source_fingerprint,
+        source_signature,
         filter_signature,
         encoded,
         store_options);
@@ -2846,6 +3256,7 @@ InputStoreManifest build_xenium_input_store(
       "xenium",
       manifest_path,
       source_fingerprint,
+      source_signature,
       filter_signature,
       bundle.transcripts,
       cells,
@@ -2863,30 +3274,30 @@ InputStoreManifest build_tabular_input_store(
       source.segmentation_mask_path,
       source.cell_metadata_path});
   const std::string filter_signature = tabular_filter_signature(source, load_options);
-  InputStoreManifest existing;
-  if (!store_options.force &&
-      compatible_existing_store(
-          store_options.store_dir,
-          "tabular",
-          source_path,
-          source_fingerprint,
-          filter_signature,
-          store_options.materialize_molecules,
-          &existing)) {
-    return existing;
+  const ProgressCallback no_progress;
+  if (!file_exists(source.molecules_path)) {
+    return reuse_store_without_source("tabular", source_path, filter_signature, store_options, no_progress);
   }
+  const auto signature_files = make_source_files(
+      {source.molecules_path, source.segmentation_mask_path, source.cell_metadata_path},
+      dirname_of(source_path));
+  const auto check = check_existing_store(
+      store_options.store_dir,
+      "tabular",
+      source_path,
+      signature_files,
+      source_fingerprint,
+      filter_signature,
+      store_options.materialize_molecules);
+  if (!store_options.force && check.usable) {
+    return reuse_checked_store(check, store_options, no_progress);
+  }
+  report_store_rebuild(check, store_options, no_progress);
+  const std::string source_signature = combined_source_signature(signature_files);
 
   std::optional<CellCountMatrix> upgrade_counts_reference;
-  if (store_options.materialize_molecules && !store_options.force &&
-      compatible_existing_store(
-          store_options.store_dir,
-          "tabular",
-          source_path,
-          source_fingerprint,
-          filter_signature,
-          false,
-          &existing) &&
-      !existing.has_molecule_rows) {
+  if (store_options.materialize_molecules && !store_options.force && check.compatible &&
+      check.manifest.has_cell_gene_counts && !check.manifest.has_molecule_rows) {
     upgrade_counts_reference = load_input_store_counts(store_options.store_dir);
   }
 
@@ -2897,6 +3308,7 @@ InputStoreManifest build_tabular_input_store(
           "tabular",
           source_path,
           source_fingerprint,
+          source_signature,
           filter_signature,
           counts.counts,
           static_cast<std::size_t>(std::max<std::int64_t>(counts.kept_rows, 0)),
@@ -2917,6 +3329,7 @@ InputStoreManifest build_tabular_input_store(
         "tabular",
         source_path,
         source_fingerprint,
+        source_signature,
         filter_signature,
         encoded,
         store_options);
@@ -2938,6 +3351,7 @@ InputStoreManifest build_tabular_input_store(
       "tabular",
       source_path,
       source_fingerprint,
+      source_signature,
       filter_signature,
       bundle.transcripts,
       cells,

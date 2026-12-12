@@ -1913,6 +1913,16 @@ List run_manifest_to_r(const celladmix::RunManifest& manifest) {
       _["has_nucleus_distance"] = manifest.has_nucleus_distance);
 }
 
+// Notices on the reuse or rebuild of an existing input store, shown as R
+// messages.
+void emit_store_notices(const std::vector<std::string>& notices) {
+  if (notices.empty()) return;
+  Rcpp::Function message("message");
+  for (const auto& line : notices) {
+    message(line);
+  }
+}
+
 List input_store_manifest_to_r(const celladmix::InputStoreManifest& manifest) {
   const auto paths = celladmix::make_input_store_paths(manifest.root_dir);
   List path_list = List::create(
@@ -3555,12 +3565,15 @@ extern "C" SEXP _cellAdmixCore_celladmix_build_xenium_store(
     store_options.force = as<bool>(force_sexp);
     store_options.num_threads = as<int>(num_threads_sexp);
     store_options.parquet_row_group_size = as<int>(row_group_size_sexp);
+    std::vector<std::string> notices;
+    store_options.notice = [&notices](const std::string& line) { notices.push_back(line); };
 
     stage_start = std::chrono::steady_clock::now();
     const auto manifest = celladmix::build_xenium_input_store(
         as<std::string>(path_sexp),
         load_options,
         store_options);
+    emit_store_notices(notices);
     log_info(
         "Built Xenium input store: " + std::to_string(manifest.n_molecules) +
             " molecules, " + std::to_string(manifest.n_cells) + " cells",
@@ -3656,9 +3669,12 @@ extern "C" SEXP _cellAdmixCore_celladmix_build_tabular_store(
     store_options.force = as<bool>(force_sexp);
     store_options.num_threads = as<int>(num_threads_sexp);
     store_options.parquet_row_group_size = as<int>(row_group_size_sexp);
+    std::vector<std::string> notices;
+    store_options.notice = [&notices](const std::string& line) { notices.push_back(line); };
 
     const auto stage_start = std::chrono::steady_clock::now();
     const auto manifest = celladmix::build_tabular_input_store(source, load_options, store_options);
+    emit_store_notices(notices);
     log_info(
         "Built tabular input store: " + std::to_string(manifest.n_molecules) +
             " molecules, " + std::to_string(manifest.n_cells) + " cells",

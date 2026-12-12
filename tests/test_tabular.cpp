@@ -5,12 +5,14 @@
 #include <arrow/io/api.h>
 #include <parquet/arrow/writer.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <tiffio.h>
 
 #include "test_framework.hpp"
@@ -289,5 +291,144 @@ TEST_CASE("Tabular parquet store build keeps the parquet reader alive while stre
   }
   REQUIRE_EQ(total, static_cast<std::size_t>(kRows));
 
+  std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+struct StoreNotices {
+  std::vector<std::string> lines;
+  bool contains(const std::string& text) const {
+    for (const auto& line : lines) {
+      if (line.find(text) != std::string::npos) return true;
+    }
+    return false;
+  }
+};
+
+InputStoreManifest build_csv_store(
+    const std::filesystem::path& data_dir,
+    const std::filesystem::path& store_dir,
+    StoreNotices* notices,
+    bool force = false) {
+  TabularSourceSpec source;
+  source.molecules_path = (data_dir / "molecules.csv").string();
+  source.gene_col = "gene";
+  source.x_col = "x";
+  source.y_col = "y";
+  source.cell_id_col = "cell";
+  TabularLoadOptions load_options;
+  InputStoreBuildOptions store_options;
+  store_options.store_dir = store_dir.string();
+  store_options.force = force;
+  store_options.notice = [notices](const std::string& line) { notices->lines.push_back(line); };
+  return build_tabular_input_store(source, load_options, store_options);
+}
+
+std::filesystem::file_time_type store_write_time(const std::filesystem::path& store_dir) {
+  return std::filesystem::last_write_time(store_dir / "molecules.parquet");
+}
+
+}  // namespace
+
+TEST_CASE("Input store content signature does not depend on location or file times") {
+  const auto dir = std::filesystem::temp_directory_path() / "celladmix_store_signature_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "copy");
+  write_text(dir / "small.csv", "x,y,gene\n1,1,G1\n");
+  write_molecules_parquet(dir / "large.parquet", 300000, 300000, 300000, 16384);
+  {
+    std::ofstream out(dir / "large.csv");
+    for (int i = 0; i < 200000; ++i) out << i << "," << (i % 97) << ",G" << (i % 40) << "\n";
+  }
+  REQUIRE(std::filesystem::file_size(dir / "large.parquet") > (1u << 20));
+  REQUIRE(std::filesystem::file_size(dir / "large.csv") > (1u << 20));
+  for (const char* name : {"small.csv", "large.parquet", "large.csv"}) {
+    std::filesystem::copy_file(dir / name, dir / "copy" / name);
+    std::filesystem::last_write_time(
+        dir / "copy" / name, std::filesystem::last_write_time(dir / name) + std::chrono::hours(1));
+    REQUIRE_EQ(
+        input_file_content_signature((dir / name).string()),
+        input_file_content_signature((dir / "copy" / name).string()));
+  }
+  REQUIRE(input_file_content_signature((dir / "small.csv").string()).rfind("full:", 0) == 0);
+  REQUIRE(input_file_content_signature((dir / "large.parquet").string()).rfind("parquet-footer:", 0) == 0);
+  REQUIRE(input_file_content_signature((dir / "large.csv").string()).rfind("head-tail:", 0) == 0);
+  write_text(dir / "copy" / "small.csv", "x,y,gene\n1,2,G1\n");
+  REQUIRE(
+      input_file_content_signature((dir / "small.csv").string()) !=
+      input_file_content_signature((dir / "copy" / "small.csv").string()));
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Tabular input store is reused after a move and rebuilt when the source content changes") {
+  const auto dir = std::filesystem::temp_directory_path() / "celladmix_store_relocation_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "a" / "data");
+  write_text(
+      dir / "a" / "data" / "molecules.csv",
+      "x,y,gene,cell\n1,1,G1,c1\n2,2,G2,c1\n3,3,G1,c2\n4,4,G3,c2\n");
+  StoreNotices notices;
+  const auto built = build_csv_store(dir / "a" / "data", dir / "a" / "out" / "input_store", &notices);
+  REQUIRE(!built.source_signature.empty());
+  REQUIRE(notices.lines.empty());
+
+  // A copy at another path, with new file times: reused by content.
+  std::filesystem::copy(dir / "a", dir / "b", std::filesystem::copy_options::recursive);
+  const auto store_b = dir / "b" / "out" / "input_store";
+  std::filesystem::last_write_time(
+      dir / "b" / "data" / "molecules.csv",
+      std::filesystem::last_write_time(dir / "a" / "data" / "molecules.csv") + std::chrono::hours(1));
+  const auto written = store_write_time(store_b);
+  notices.lines.clear();
+  const auto moved = build_csv_store(dir / "b" / "data", store_b, &notices);
+  REQUIRE_EQ(store_write_time(store_b) == written, true);
+  REQUIRE(notices.contains("match the input store's recorded content"));
+  REQUIRE(moved.source_path.find((dir / "b").string()) == 0);
+  // The source record was updated, so the next check matches by path and time.
+  notices.lines.clear();
+  build_csv_store(dir / "b" / "data", store_b, &notices);
+  REQUIRE(notices.lines.empty());
+
+  // A store recorded without a content signature, at a new path with equal sizes.
+  std::filesystem::copy(dir / "b", dir / "c", std::filesystem::copy_options::recursive);
+  const auto store_c = dir / "c" / "out" / "input_store";
+  {
+    std::ifstream in(store_c / "store.json");
+    nlohmann::json json;
+    in >> json;
+    json.erase("source_signature");
+    std::ofstream out(store_c / "store.json");
+    out << json.dump(2);
+  }
+  notices.lines.clear();
+  const auto upgraded = build_csv_store(dir / "c" / "data", store_c, &notices);
+  REQUIRE(notices.contains("without a content signature"));
+  REQUIRE(!upgraded.source_signature.empty());
+  REQUIRE(!read_input_store_manifest(store_c.string()).source_signature.empty());
+
+  // Same size, different content: rebuilt with the reason.
+  write_text(
+      dir / "b" / "data" / "molecules.csv",
+      "x,y,gene,cell\n1,1,G1,c1\n2,2,G2,c1\n3,3,G1,c2\n4,4,G2,c2\n");
+  notices.lines.clear();
+  const auto rebuilt = build_csv_store(dir / "b" / "data", store_b, &notices);
+  REQUIRE(notices.contains("Rebuilding the input store"));
+  REQUIRE(notices.contains("content signature of source file molecules.csv"));
+  REQUIRE_EQ(rebuilt.n_genes, 2U);
+
+  // Source absent: the complete store is used as it is; force cannot rebuild it.
+  std::filesystem::remove_all(dir / "b" / "data");
+  notices.lines.clear();
+  const auto without_source = build_csv_store(dir / "b" / "data", store_b, &notices);
+  REQUIRE(notices.contains("is not available"));
+  REQUIRE_EQ(without_source.n_molecules, 4U);
+  bool threw = false;
+  try {
+    build_csv_store(dir / "b" / "data", store_b, &notices, true);
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  REQUIRE(threw);
   std::filesystem::remove_all(dir);
 }
