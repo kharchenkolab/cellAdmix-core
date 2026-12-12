@@ -249,10 +249,11 @@ struct RunCorrectionOptions {
   double limit_scale = 1.0;
   unsigned int limit_seed = 0U;
 
-  // Molecules held in memory at once while rows are put into the tile order
-  // of molecules.parquet; larger runs are written in several passes over
-  // the parent's molecules.
-  std::size_t max_buffered_molecules = std::size_t(1) << 27;
+  // Molecules held in memory at once (about 80 bytes each) while rows are
+  // put into the tile order of molecules.parquet; larger runs are written in
+  // several passes, each reading only the parent row groups whose tiles fall
+  // in the range being written.
+  std::size_t max_buffered_molecules = std::size_t(1) << 24;
 };
 
 struct RunCorrectionResult {
