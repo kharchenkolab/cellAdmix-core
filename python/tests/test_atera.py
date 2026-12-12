@@ -1,9 +1,13 @@
 """Tests for reading Atera output bundles through Xenium-layout tables."""
+import contextlib
+import io
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -197,14 +201,88 @@ class AteraConversionTests(unittest.TestCase):
             written = (out / "transcripts.parquet").stat().st_mtime_ns
             self.atera.ensure_xenium_tables(self.bundle, out, verbose=False)
             self.assertEqual((out / "transcripts.parquet").stat().st_mtime_ns, written)
-            # A changed source file invalidates the conversion.
-            spatial = self.bundle / "experiment.spatial"
-            stamp = time.time() + 5
-            os.utime(spatial, (stamp, stamp))
-            try:
-                self.assertFalse(self.atera.xenium_tables_current(self.bundle, out))
-            finally:
-                os.utime(spatial, None)
+
+    def _converted_copy(self, root: Path):
+        """A copy of the bundle (new modification times) and its conversion."""
+        bundle = root / "outs"
+        shutil.copytree(self.bundle, bundle, copy_function=shutil.copy)
+        out = root / "cache"
+        self.atera.ensure_xenium_tables(bundle, out, verbose=False)
+        return bundle, out
+
+    def test_changed_modification_time_only_keeps_the_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, out = self._converted_copy(Path(tmp))
+            written = (out / "transcripts.parquet").stat().st_mtime_ns
+            for name in ("experiment.spatial", "transcripts.zarr.zip"):
+                stamp = time.time() + 100
+                os.utime(bundle / name, (stamp, stamp))
+            self.assertTrue(self.atera.xenium_tables_current(bundle, out))
+            # The record now holds the present times.
+            record = json.loads((out / self.atera.SOURCE_RECORD).read_text())
+            self.assertEqual(record["files"]["experiment.spatial"]["mtime"],
+                             int((bundle / "experiment.spatial").stat().st_mtime))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.atera.ensure_xenium_tables(bundle, out, verbose=False)
+            self.assertEqual((out / "transcripts.parquet").stat().st_mtime_ns, written)
+            self.assertEqual(printed.getvalue(), "")
+
+    def test_changed_content_invalidates_the_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, out = self._converted_copy(Path(tmp))
+            # The same archive with one member changed, of equal size: a gene
+            # name in the codeword list the conversion does not read.
+            archive_path = bundle / "transcripts.zarr.zip"
+            with zipfile.ZipFile(archive_path) as archive:
+                members = [(info, archive.read(info.filename)) for info in archive.infolist()]
+            target = next(i for i, (info, _) in enumerate(members) if info.filename == "zarr.json")
+            info, data = members[target]
+            cut = data.rindex(b'"GA"')
+            members[target] = (info, data[:cut] + b'"GZ"' + data[cut + 4:])
+            size = archive_path.stat().st_size
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                for info, data in members:
+                    archive.writestr(info, data)
+            self.assertEqual(archive_path.stat().st_size, size)
+            # The record keeps whole seconds; the change is later than the conversion.
+            stamp = time.time() + 100
+            os.utime(archive_path, (stamp, stamp))
+            self.assertFalse(self.atera.xenium_tables_current(bundle, out))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.atera.ensure_xenium_tables(bundle, out, verbose=False)
+            self.assertIn("transcripts.zarr.zip", printed.getvalue())
+            self.assertTrue(self.atera.xenium_tables_current(bundle, out))
+
+    def test_record_without_signatures_is_accepted_and_upgraded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, out = self._converted_copy(Path(tmp))
+            record_path = out / self.atera.SOURCE_RECORD
+            record = json.loads(record_path.read_text())
+            for entry in record["files"].values():
+                del entry["md5"]
+                entry["mtime"] -= 1000
+            record_path.write_text(json.dumps(record))
+            self.assertTrue(self.atera.xenium_tables_current(bundle, out))
+            upgraded = json.loads(record_path.read_text())
+            self.assertTrue(all("md5" in entry for entry in upgraded["files"].values()))
+            self.assertEqual(upgraded["n_molecules"], record["n_molecules"])
+            # Other sizes are not accepted.
+            for entry in record["files"].values():
+                entry["size"] += 1
+            record_path.write_text(json.dumps(record))
+            self.assertFalse(self.atera.xenium_tables_current(bundle, out))
+
+    def test_zip64_central_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "many.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                for k in range(70000):
+                    archive.writestr(f"m{k}", b"")
+            directory = self.atera._zip_central_directory(path)
+            self.assertEqual(directory[:4], b"PK\x01\x02")
+            self.assertEqual(directory.count(b"PK\x01\x02"), 70000)
 
 
 @unittest.skipIf(zarr is None, "zarr is not installed")
@@ -227,3 +305,25 @@ class AteraStoreTests(unittest.TestCase):
             self.assertEqual(int(manifest["n_cells"]), len(CELL_IDS))
             # Boundary discovery follows the dataset to the converted tables.
             self.assertEqual(ds.xenium_source(verbose=False), root / "out" / "atera_xenium")
+
+    def test_moved_output_directory_reuses_the_store(self):
+        from celladmix import CellAdmix
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_atera_bundle(root / "outs")
+            ds = CellAdmix(str(root / "outs"), output_dir=str(root / "out"), num_threads=1)
+            ds.ensure_store(verbose=False)
+            shutil.copytree(root / "out", root / "moved", copy_function=shutil.copy)
+            shutil.rmtree(root / "out")
+            shutil.rmtree(root / "outs")
+            moved = CellAdmix.attach_existing(root / "moved", num_threads=1)
+            self.assertEqual(moved.source, root / "moved" / "atera_xenium")
+            written = (moved.store_dir / "molecules.parquet").stat().st_mtime_ns
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                moved.ensure_store(verbose=False)
+            self.assertEqual((moved.store_dir / "molecules.parquet").stat().st_mtime_ns, written)
+            self.assertIn("recorded content", printed.getvalue())
+            _, genes, cells = moved.counts()
+            self.assertEqual(len(cells), len(CELL_IDS))

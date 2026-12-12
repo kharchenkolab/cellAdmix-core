@@ -33,7 +33,9 @@ The conversion also runs as a command, which is how the R package reaches it::
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 import sys
 import time
 from pathlib import Path
@@ -90,26 +92,139 @@ def xenium_cell_ids(pairs: np.ndarray) -> np.ndarray:
     return out
 
 
+def _zip_central_directory(path: Path) -> bytes:
+    """The central directory of a zip archive: one entry per member with its
+    name, sizes and CRC-32, so it identifies the archive's content."""
+    size = path.stat().st_size
+    with open(path, "rb") as handle:
+        tail_length = min(size, 22 + 65535)
+        handle.seek(size - tail_length)
+        tail = handle.read(tail_length)
+        position = tail.rfind(b"PK\x05\x06")
+        if position < 0:
+            raise ValueError(f"{path} is not a zip archive")
+        cd_size, cd_offset = struct.unpack_from("<II", tail, position + 12)
+        if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+            # Zip64: the locator before the end record points to the zip64 end record.
+            locator = size - tail_length + position - 20
+            handle.seek(locator)
+            block = handle.read(20)
+            if len(block) != 20 or block[:4] != b"PK\x06\x07":
+                raise ValueError(f"{path}: zip64 end record locator not found")
+            (record_offset,) = struct.unpack_from("<Q", block, 8)
+            handle.seek(record_offset)
+            record = handle.read(56)
+            if len(record) != 56 or record[:4] != b"PK\x06\x06":
+                raise ValueError(f"{path}: zip64 end record not found")
+            cd_size, cd_offset = struct.unpack_from("<QQ", record, 40)
+        handle.seek(cd_offset)
+        directory = handle.read(cd_size)
+    if len(directory) != cd_size:
+        raise ValueError(f"{path}: central directory is truncated")
+    return directory
+
+
+def _file_md5(path: Path) -> str:
+    digest = hashlib.md5()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _content_signature(path: Path) -> str:
+    """MD5 of a Zarr zip archive's central directory, or of the whole file
+    for the manifest (and for an archive whose directory cannot be read)."""
+    if path.name != ATERA_MANIFEST:
+        try:
+            return hashlib.md5(_zip_central_directory(path)).hexdigest()
+        except (OSError, ValueError, struct.error):
+            pass
+    return _file_md5(path)
+
+
 def _source_record(src: Path) -> dict:
-    """Path, sizes and modification times of the bundle files the conversion reads."""
+    """Path, sizes, modification times and content signatures (``md5``) of the
+    bundle files the conversion reads."""
     files = {}
     for name in (ATERA_MANIFEST,) + ZARR_STORES:
-        stat = (src / name).stat()
-        files[name] = {"size": int(stat.st_size), "mtime": int(stat.st_mtime)}
+        path = src / name
+        stat = path.stat()
+        files[name] = {"size": int(stat.st_size), "mtime": int(stat.st_mtime), "md5": _content_signature(path)}
     return {"source_dir": str(src.resolve()), "files": files}
 
 
-def xenium_tables_current(src, out) -> bool:
-    """Whether ``out`` holds a complete conversion of the current files of bundle ``src``."""
-    src, out = Path(src), Path(out)
+def _check_conversion(src: Path, out: Path):
+    """Compare the conversion record in ``out`` with the files of bundle ``src``.
+
+    Returns ``(current, reason, notice, record)``. A file matches its record
+    when its size and modification time are the recorded ones, or else when
+    its size and content signature are; a record without signatures (written
+    by an earlier version of the conversion) is accepted on equal file names
+    and sizes. ``record`` is an updated record to write when the match needed
+    the signatures, otherwise None.
+    """
     record_path = out / SOURCE_RECORD
     if not record_path.exists() or not all((out / name).exists() for name in XENIUM_TABLES + (XENIUM_MANIFEST,)):
-        return False
+        return False, None, None, None
     try:
         recorded = json.loads(record_path.read_text())
-        return recorded.get("files") == _source_record(src)["files"]
-    except (OSError, ValueError):
-        return False
+        recorded_files = recorded.get("files") or {}
+    except (OSError, ValueError, AttributeError):
+        return False, "the conversion record cannot be read", None, None
+    by_content, unsigned = [], []
+    for name in (ATERA_MANIFEST,) + ZARR_STORES:
+        entry = recorded_files.get(name)
+        if not isinstance(entry, dict):
+            return False, f"{name} is not in the conversion record", None, None
+        try:
+            stat = (src / name).stat()
+        except OSError:
+            return False, f"{name} is missing from the bundle", None, None
+        if int(stat.st_size) != entry.get("size"):
+            return False, f"the size of {name} differs from the recorded one", None, None
+        if int(stat.st_mtime) == entry.get("mtime"):
+            continue
+        if "md5" not in entry:
+            unsigned.append(name)
+        elif _content_signature(src / name) != entry["md5"]:
+            return False, f"the content signature of {name} differs from the recorded one", None, None
+        else:
+            by_content.append(name)
+    if not by_content and not unsigned:
+        return True, None, None, None
+    record = dict(recorded)
+    record.update(_source_record(src))
+    if unsigned:
+        notice = (f"Conversion record in {out} has no content signatures; the bundle files have the recorded "
+                  f"names and sizes, reusing the tables and recording the signatures")
+    else:
+        notice = f"Bundle files {', '.join(by_content)} match the conversion in {out} by content; reusing the tables"
+    return True, None, notice, record
+
+
+def _write_record(out: Path, record: dict) -> None:
+    """Replace the conversion record; an output directory that cannot be
+    written to keeps the previous record."""
+    try:
+        temporary = out / (SOURCE_RECORD + ".tmp")
+        temporary.write_text(json.dumps(record, indent=2))
+        temporary.replace(out / SOURCE_RECORD)
+    except OSError:
+        pass
+
+
+def xenium_tables_current(src, out) -> bool:
+    """Whether ``out`` holds a complete conversion of the current files of bundle ``src``.
+
+    The files match the record by size and modification time, or by size and
+    content signature (a moved or copied bundle); in the second case the
+    record is updated with the present times and signatures.
+    """
+    current, _, _, record = _check_conversion(Path(src), Path(out))
+    if current and record is not None:
+        _write_record(Path(out), record)
+    return current
 
 
 def _open_zip(path: Path):
@@ -297,17 +412,29 @@ def write_xenium_tables(src, out, *, verbose: bool = True) -> dict:
 def ensure_xenium_tables(src, out, *, force: bool = False, verbose: bool = True) -> Path:
     """Return a Xenium bundle directory for Atera bundle ``src``, converting into ``out`` when needed.
 
-    The tables in ``out`` are reused while the bundle's manifest and Zarr
-    stores keep the sizes and modification times recorded at conversion.
+    The tables in ``out`` are reused while each of the bundle's manifest and
+    Zarr stores keeps the size and modification time recorded at conversion,
+    or, when the times differ (a moved or copied bundle), the size and content
+    signature: the MD5 of the manifest and of each Zarr archive's central
+    directory, which lists the CRC-32 of every member. Before a conversion
+    is repeated, the reason is printed.
     """
     out = Path(out)
     bundle = atera_bundle_dir(src)
     if bundle is None:
         raise ValueError(f"Not an Atera output directory: {src}")
-    if force or not xenium_tables_current(bundle, out):
-        write_xenium_tables(bundle, out, verbose=verbose)
-    elif verbose:
-        print(f"Reusing Xenium-layout tables for Atera bundle {bundle} in {out}", flush=True)
+    current, reason, notice, record = (False, None, None, None) if force else _check_conversion(bundle, out)
+    if current:
+        if record is not None:
+            _write_record(out, record)
+        if verbose:
+            print(notice or f"Reusing Xenium-layout tables for Atera bundle {bundle} in {out}", flush=True)
+        return out
+    if force and (out / SOURCE_RECORD).exists():
+        reason = "force requested"
+    if reason:
+        print(f"Converting the Atera bundle {bundle} again: {reason}", flush=True)
+    write_xenium_tables(bundle, out, verbose=verbose)
     return out
 
 

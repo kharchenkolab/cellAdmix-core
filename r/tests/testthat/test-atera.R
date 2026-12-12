@@ -21,37 +21,11 @@ atera_test_python <- function() {
   if (identical(as.integer(ok), 0L)) python else ""
 }
 
-test_that("Atera bundles are detected and read as Xenium-layout input", {
-  td <- tempfile("atera_detect_")
-  bundle <- write_atera_placeholder(file.path(td, "outs"))
-  expect_equal(cellAdmixCore:::.celladmix_infer_format(bundle), "xenium")
-  expect_equal(cellAdmixCore:::.celladmix_infer_format(file.path(bundle, "experiment.spatial")), "xenium")
-  expect_false(is.null(cellAdmixCore:::.celladmix_atera_bundle_dir(bundle)))
-  # A directory with both manifests is a Xenium bundle.
-  writeLines("{}", file.path(td, "experiment.xenium"))
-  file.copy(file.path(bundle, "experiment.spatial"), td)
-  expect_null(cellAdmixCore:::.celladmix_atera_bundle_dir(td))
-})
-
-test_that("Atera conversion without a usable Python names the conversion command", {
-  td <- tempfile("atera_nopython_")
-  bundle <- write_atera_placeholder(file.path(td, "outs"))
-  old <- options(cellAdmix.python = file.path(td, "no-such-python"))
-  on.exit(options(old), add = TRUE)
-  expect_error(
-    cellAdmix(bundle, output_dir = file.path(td, "out")),
-    "-m celladmix\\.atera"
-  )
-})
-
-test_that("Atera bundles convert through the Python command and build a store", {
-  python <- atera_test_python()
-  skip_if(!nzchar(python), "CELLADMIX_PYTHON with zarr and celladmix.atera is not configured")
-  td <- tempfile("atera_store_")
-  dir.create(td)
-  bundle <- file.path(td, "outs")
-  # Three cells (id prefixes 0, 25465 and 15) over two grid tiles, three
-  # unassigned molecules per tile, and one negative-control probe.
+# Write a small Atera bundle into `bundle` with the given Python: three cells
+# (id prefixes 0, 25465 and 15) over two grid tiles, three unassigned
+# molecules per tile, and one negative-control probe.
+write_atera_bundle <- function(python, bundle) {
+  td <- dirname(bundle)
   script <- file.path(td, "make_bundle.py")
   writeLines(c(
     "import json, sys",
@@ -99,7 +73,39 @@ test_that("Atera bundles convert through the Python command and build a store", 
     "g.create_array('obs/transcript_counts', data=np.array([8, 8, 8]))",
     "store.close()"
   ), script)
-  expect_equal(system2(python, c(shQuote(script), shQuote(bundle))), 0L)
+  system2(python, c(shQuote(script), shQuote(bundle)))
+}
+
+test_that("Atera bundles are detected and read as Xenium-layout input", {
+  td <- tempfile("atera_detect_")
+  bundle <- write_atera_placeholder(file.path(td, "outs"))
+  expect_equal(cellAdmixCore:::.celladmix_infer_format(bundle), "xenium")
+  expect_equal(cellAdmixCore:::.celladmix_infer_format(file.path(bundle, "experiment.spatial")), "xenium")
+  expect_false(is.null(cellAdmixCore:::.celladmix_atera_bundle_dir(bundle)))
+  # A directory with both manifests is a Xenium bundle.
+  writeLines("{}", file.path(td, "experiment.xenium"))
+  file.copy(file.path(bundle, "experiment.spatial"), td)
+  expect_null(cellAdmixCore:::.celladmix_atera_bundle_dir(td))
+})
+
+test_that("Atera conversion without a usable Python names the conversion command", {
+  td <- tempfile("atera_nopython_")
+  bundle <- write_atera_placeholder(file.path(td, "outs"))
+  old <- options(cellAdmix.python = file.path(td, "no-such-python"))
+  on.exit(options(old), add = TRUE)
+  expect_error(
+    cellAdmix(bundle, output_dir = file.path(td, "out")),
+    "-m celladmix\\.atera"
+  )
+})
+
+test_that("Atera bundles convert through the Python command and build a store", {
+  python <- atera_test_python()
+  skip_if(!nzchar(python), "CELLADMIX_PYTHON with zarr and celladmix.atera is not configured")
+  td <- tempfile("atera_store_")
+  dir.create(td)
+  bundle <- file.path(td, "outs")
+  expect_equal(write_atera_bundle(python, bundle), 0L)
 
   old <- options(cellAdmix.python = python)
   on.exit(options(old), add = TRUE)
@@ -120,4 +126,65 @@ test_that("Atera bundles convert through the Python command and build a store", 
   # A second construction reuses the conversion without running Python.
   options(cellAdmix.python = file.path(td, "no-such-python"))
   expect_no_error(cellAdmix(bundle, output_dir = file.path(td, "out")))
+})
+
+test_that("Atera conversion records are matched by time or by content signature", {
+  python <- atera_test_python()
+  skip_if(!nzchar(python), "CELLADMIX_PYTHON with zarr and celladmix.atera is not configured")
+  td <- tempfile("atera_record_")
+  dir.create(td)
+  bundle <- file.path(td, "outs")
+  expect_equal(write_atera_bundle(python, bundle), 0L)
+  cache <- file.path(td, "out", "atera_xenium")
+  expect_equal(system2(python, c("-m", "celladmix.atera", shQuote(bundle), shQuote(cache)), stdout = FALSE), 0L)
+  record_path <- file.path(cache, "atera_source.json")
+  current <- function() cellAdmixCore:::.celladmix_atera_tables_current(normalizePath(bundle), cache)
+  stores <- c("experiment.spatial", "transcripts.zarr.zip", "cells.zarr.zip", "cell_feature_matrix.zarr.zip")
+
+  # R computes the signatures the Python conversion recorded.
+  record <- jsonlite::read_json(record_path)
+  for (name in stores) {
+    expect_identical(cellAdmixCore:::.celladmix_atera_signature(file.path(bundle, name)), record$files[[name]]$md5)
+  }
+
+  # (a) A changed modification time alone keeps the conversion.
+  later <- Sys.time() + 100
+  Sys.setFileTime(file.path(bundle, "cells.zarr.zip"), later)
+  expect_true(suppressMessages(current()))
+  expect_equal(jsonlite::read_json(record_path)$files[["cells.zarr.zip"]]$mtime,
+    floor(as.numeric(file.info(file.path(bundle, "cells.zarr.zip"))$mtime)))
+
+  # (c) A record without signatures is accepted on equal names and sizes and upgraded.
+  record <- jsonlite::read_json(record_path)
+  for (name in stores) {
+    record$files[[name]]$md5 <- NULL
+    record$files[[name]]$mtime <- record$files[[name]]$mtime - 1000
+  }
+  jsonlite::write_json(record, record_path, auto_unbox = TRUE, digits = NA)
+  expect_message(expect_true(current()), "no content signatures")
+  upgraded <- jsonlite::read_json(record_path)
+  expect_true(all(vapply(stores, function(name) !is.null(upgraded$files[[name]]$md5), logical(1))))
+  expect_equal(upgraded$n_molecules, record$n_molecules)
+
+  # (b) Changed archive content of equal size invalidates the conversion.
+  archive <- file.path(bundle, "transcripts.zarr.zip")
+  size <- file.info(archive)$size
+  edit <- file.path(td, "edit.py")
+  writeLines(c(
+    "import sys, zipfile",
+    "path = sys.argv[1]",
+    "with zipfile.ZipFile(path) as z:",
+    "    members = [(i, z.read(i.filename)) for i in z.infolist()]",
+    "k = next(n for n, (i, _) in enumerate(members) if i.filename == 'zarr.json')",
+    "info, data = members[k]",
+    "cut = data.rindex(b'\"GA\"')",
+    "members[k] = (info, data[:cut] + b'\"GZ\"' + data[cut + 4:])",
+    "with zipfile.ZipFile(path, 'w') as z:",
+    "    for i, d in members:",
+    "        z.writestr(i, d)"
+  ), edit)
+  expect_equal(system2(python, c(shQuote(edit), shQuote(archive))), 0L)
+  expect_equal(file.info(archive)$size, size)
+  Sys.setFileTime(archive, Sys.time() + 200)
+  expect_false(current())
 })

@@ -27,8 +27,82 @@
   NULL
 }
 
-# Whether `cache_dir` holds a complete conversion of the current bundle files,
-# judged by the sizes and modification times recorded in atera_source.json.
+# Central directory of a zip archive (one entry per member with its name,
+# sizes and CRC-32), located through the end record or, for archives over the
+# 32-bit limits, the zip64 end record. NULL when it cannot be read.
+.celladmix_zip_central_directory <- function(path) {
+  size <- file.info(path)$size
+  if (is.na(size) || size < 22) {
+    return(NULL)
+  }
+  con <- file(path, "rb")
+  on.exit(close(con), add = TRUE)
+  u32 <- function(bytes, at) {
+    sum(as.numeric(as.integer(bytes[at + 0:3])) * 256^(0:3))
+  }
+  u64 <- function(bytes, at) {
+    u32(bytes, at) + u32(bytes, at + 4) * 2^32
+  }
+  tail_length <- min(size, 22 + 65535)
+  seek(con, size - tail_length)
+  tail <- readBin(con, "raw", n = tail_length)
+  signature <- as.raw(c(0x50, 0x4b, 0x05, 0x06))
+  starts <- which(tail[seq_len(length(tail) - 3)] == signature[1])
+  starts <- rev(starts[vapply(starts, function(i) identical(tail[i + 0:3], signature), logical(1))])
+  if (!length(starts) || starts[1] + 19 > length(tail)) {
+    return(NULL)
+  }
+  position <- starts[1]
+  cd_size <- u32(tail, position + 12)
+  cd_offset <- u32(tail, position + 16)
+  if (cd_size == 4294967295 || cd_offset == 4294967295) {
+    locator <- size - tail_length + position - 1 - 20
+    if (locator < 0) {
+      return(NULL)
+    }
+    seek(con, locator)
+    block <- readBin(con, "raw", n = 20)
+    if (length(block) != 20 || !identical(block[1:4], as.raw(c(0x50, 0x4b, 0x06, 0x07)))) {
+      return(NULL)
+    }
+    seek(con, u64(block, 9))
+    record <- readBin(con, "raw", n = 56)
+    if (length(record) != 56 || !identical(record[1:4], as.raw(c(0x50, 0x4b, 0x06, 0x06)))) {
+      return(NULL)
+    }
+    cd_size <- u64(record, 41)
+    cd_offset <- u64(record, 49)
+  }
+  seek(con, cd_offset)
+  directory <- readBin(con, "raw", n = cd_size)
+  if (length(directory) != cd_size) {
+    return(NULL)
+  }
+  directory
+}
+
+# Content signature of a bundle file, as the Python conversion records it:
+# MD5 of a Zarr zip archive's central directory, or of the whole file for the
+# manifest (and for an archive whose directory cannot be read).
+.celladmix_atera_signature <- function(path) {
+  if (!identical(basename(path), "experiment.spatial")) {
+    directory <- .celladmix_zip_central_directory(path)
+    if (!is.null(directory)) {
+      scratch <- tempfile()
+      on.exit(unlink(scratch), add = TRUE)
+      writeBin(directory, scratch)
+      return(unname(tools::md5sum(scratch)))
+    }
+  }
+  unname(tools::md5sum(path))
+}
+
+# Whether `cache_dir` holds a complete conversion of the current bundle files.
+# A file matches its entry in atera_source.json when its size and modification
+# time are the recorded ones, or else when its size and content signature
+# are (a moved or copied bundle); a record without signatures is accepted on
+# equal file names and sizes. When the match needed the signatures, the
+# record is updated with the present times and signatures.
 .celladmix_atera_tables_current <- function(bundle_dir, cache_dir) {
   record_path <- file.path(cache_dir, "atera_source.json")
   needed <- file.path(cache_dir, c(.celladmix_atera_tables, "experiment.xenium"))
@@ -39,14 +113,52 @@
   if (is.null(record) || is.null(record$files)) {
     return(FALSE)
   }
-  for (name in c("experiment.spatial", .celladmix_atera_stores)) {
-    info <- file.info(file.path(bundle_dir, name))
+  names_checked <- c("experiment.spatial", .celladmix_atera_stores)
+  rewrite <- FALSE
+  unsigned <- FALSE
+  for (name in names_checked) {
+    path <- file.path(bundle_dir, name)
+    info <- file.info(path)
     recorded <- record$files[[name]]
-    if (is.na(info$size) || is.null(recorded) ||
-        !isTRUE(as.numeric(recorded$size) == info$size) ||
-        !isTRUE(as.numeric(recorded$mtime) == floor(as.numeric(info$mtime)))) {
+    if (is.na(info$size) || is.null(recorded) || !isTRUE(as.numeric(recorded$size) == info$size)) {
       return(FALSE)
     }
+    if (isTRUE(as.numeric(recorded$mtime) == floor(as.numeric(info$mtime)))) {
+      next
+    }
+    if (is.null(recorded$md5)) {
+      unsigned <- TRUE
+    } else if (!identical(.celladmix_atera_signature(path), recorded$md5)) {
+      return(FALSE)
+    }
+    rewrite <- TRUE
+  }
+  if (rewrite) {
+    for (name in names_checked) {
+      path <- file.path(bundle_dir, name)
+      record$files[[name]] <- list(
+        size = unname(file.info(path)$size),
+        mtime = floor(as.numeric(file.info(path)$mtime)),
+        md5 = .celladmix_atera_signature(path)
+      )
+    }
+    record$source_dir <- normalizePath(bundle_dir, winslash = "/", mustWork = TRUE)
+    scratch <- paste0(record_path, ".tmp")
+    written <- tryCatch({
+      jsonlite::write_json(record, scratch, auto_unbox = TRUE, pretty = TRUE, digits = NA)
+      file.rename(scratch, record_path)
+    }, error = function(e) FALSE)
+    if (!isTRUE(written)) {
+      unlink(scratch)
+    }
+    message(
+      if (unsigned) {
+        paste0("Conversion record in ", cache_dir, " has no content signatures; the bundle files have ",
+          "the recorded names and sizes, reusing the tables and recording the signatures")
+      } else {
+        paste0("Bundle files match the conversion in ", cache_dir, " by content; reusing the tables")
+      }
+    )
   }
   TRUE
 }

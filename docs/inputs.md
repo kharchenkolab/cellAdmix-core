@@ -129,9 +129,15 @@ stores are written once as Xenium-layout tables under
 `<output_dir>/atera_xenium` (`transcripts.parquet`, `cells.parquet`,
 `cell_boundaries.parquet`, `nucleus_boundaries.parquet`, and an
 `experiment.xenium` manifest), and the rest of the workflow reads that
-directory as a Xenium bundle. The tables are reused as long as the Atera
-manifest and Zarr stores keep the sizes and modification times recorded at
-conversion. The conversion reads the transcript store in chunks of eight
+directory as a Xenium bundle. The tables are reused as long as each of the
+Atera manifest and Zarr stores keeps the size and modification time recorded
+at conversion in `atera_source.json`, or, when the time differs (a moved or
+copied bundle), the size and content signature: the MD5 of the manifest and
+of each Zarr archive's central directory, which lists the CRC-32 of every
+archive member. A record written without signatures is accepted when the
+files have the recorded names and sizes; the signatures and present times
+are then added to the record. Otherwise the conversion is repeated, with the
+reason reported. The conversion reads the transcript store in chunks of eight
 million molecules, so its memory use is bounded by the chunk, not by the
 section.
 
