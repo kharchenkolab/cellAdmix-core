@@ -1535,17 +1535,18 @@ PYBIND11_MODULE(_core, m) {
 
   m.def(
       "ensemble_prepare",
-      [](const std::string& run_path, int num_threads) {
+      [](const std::string& run_path, int num_threads, int max_members) {
         int count = 0;
         {
           // Member label assignment projects and smooths every molecule.
           py::gil_scoped_release release;
-          count = celladmix::ensure_ensemble_labels(run_path, num_threads);
+          count = celladmix::ensure_ensemble_labels(run_path, num_threads, max_members);
         }
         return count;
       },
       py::arg("run_path"),
-      py::arg("num_threads") = 1);
+      py::arg("num_threads") = 1,
+      py::arg("max_members") = 0);
 
   m.def(
       "ensemble_member_fractions",

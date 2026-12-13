@@ -243,7 +243,8 @@ CellAdmixFit <- R6::R6Class(
       member_rules <- NULL
       members <- integer(0)
       if (ensemble > 1L) {
-        available <- .celladmix_ensemble_prepare(self$run$path, self$dataset$num_threads)
+        # Labels are computed only for the members the vote uses.
+        available <- .celladmix_ensemble_prepare(self$run$path, self$dataset$num_threads, ensemble)
         if (available < 2L) {
           message(
             "Run carries no ensemble member pool (single-restart fit, or a run ",

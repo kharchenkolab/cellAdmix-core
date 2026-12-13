@@ -712,11 +712,12 @@
   )
 }
 
-.celladmix_ensemble_prepare <- function(path, num_threads = 1L) {
+.celladmix_ensemble_prepare <- function(path, num_threads = 1L, max_members = 0L) {
   .Call(
     "_cellAdmixCore_celladmix_ensemble_prepare",
     path,
     as.integer(num_threads),
+    as.integer(max_members),
     PACKAGE = "cellAdmixCore"
   )
 }

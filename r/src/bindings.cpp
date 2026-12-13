@@ -5775,11 +5775,13 @@ extern "C" SEXP _cellAdmixCore_celladmix_realize_run(
 
 extern "C" SEXP _cellAdmixCore_celladmix_ensemble_prepare(
     SEXP path_sexp,
-    SEXP num_threads_sexp) {
+    SEXP num_threads_sexp,
+    SEXP max_members_sexp) {
   try {
     const int count = celladmix::ensure_ensemble_labels(
         as<std::string>(path_sexp),
-        as<int>(num_threads_sexp));
+        as<int>(num_threads_sexp),
+        as<int>(max_members_sexp));
     return Rcpp::wrap(count);
   } catch (std::exception& ex) {
     forward_exception_to_r(ex);

@@ -3765,14 +3765,30 @@ int ensemble_member_count(const std::string& run_path_or_dir) {
 
 int ensure_ensemble_labels(
     const std::string& run_path_or_dir,
-    int num_threads) {
+    int num_threads,
+    int max_members) {
   const auto pool = load_ensemble_h(run_path_or_dir);
   if (pool.empty()) {
     return 0;
   }
   const int n_members = static_cast<int>(pool.size());
+  // The members to label, in the order the ensemble correction uses them:
+  // the selected restart first, then the others by index.
+  std::vector<int> wanted;
+  {
+    const int selected_run = read_run_manifest(run_path_or_dir).nmf_diagnostics.selected_run;
+    const int limit = max_members <= 0 ? n_members : std::min(max_members, n_members);
+    if (selected_run >= 0 && selected_run < n_members) {
+      wanted.push_back(selected_run);
+    }
+    for (int m = 0; m < n_members && static_cast<int>(wanted.size()) < limit; ++m) {
+      if (m != selected_run) {
+        wanted.push_back(m);
+      }
+    }
+  }
   bool all_exist = true;
-  for (int m = 0; m < n_members; ++m) {
+  for (const int m : wanted) {
     if (!std::filesystem::exists(ensemble_labels_parquet_path(run_path_or_dir, m))) {
       all_exist = false;
       break;
@@ -3797,7 +3813,7 @@ int ensure_ensemble_labels(
   const int selected = run.manifest.nmf_diagnostics.selected_run;
 
   std::vector<int> pending;
-  for (int m = 0; m < n_members; ++m) {
+  for (const int m : wanted) {
     if (m != selected &&
         !std::filesystem::exists(ensemble_labels_parquet_path(run_path_or_dir, m))) {
       pending.push_back(m);

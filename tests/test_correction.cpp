@@ -669,3 +669,36 @@ TEST_CASE("Rule correction matches the in-memory correction on an in-memory fit 
   REQUIRE(check_case("shuffled in-memory fit run, large buffer", dir, o, false));
   std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("Ensemble labels can be limited to the members a vote uses") {
+  const auto& f = store_fixture();
+  const int pool = ensemble_member_count(f.run.string());
+  REQUIRE(pool == 4);
+  const int selected = read_run_manifest(f.run.string()).nmf_diagnostics.selected_run;
+  const auto dir = fresh_dir("celladmix_member_limit");
+  std::filesystem::remove_all(dir);
+  std::filesystem::copy(f.run, dir, std::filesystem::copy_options::recursive);
+  for (int m = 0; m < pool; ++m) {
+    std::filesystem::remove(ensemble_labels_parquet_path(dir.string(), m));
+  }
+  // Two members: the selected restart and the first other one by index.
+  REQUIRE(ensure_ensemble_labels(dir.string(), 1, 2) == pool);
+  const int first_other = selected == 0 ? 1 : 0;
+  for (int m = 0; m < pool; ++m) {
+    const bool expected = m == selected || m == first_other;
+    REQUIRE(std::filesystem::exists(ensemble_labels_parquet_path(dir.string(), m)) == expected);
+    if (expected) {
+      REQUIRE(read_file(ensemble_labels_parquet_path(dir.string(), m)) ==
+              read_file(ensemble_labels_parquet_path(f.run.string(), m)));
+    }
+  }
+  // A second call with the same limit computes nothing; without a limit the
+  // remaining members are added and equal the labels computed in one call.
+  REQUIRE(ensure_ensemble_labels(dir.string(), 1, 2) == pool);
+  REQUIRE(ensure_ensemble_labels(dir.string(), 1) == pool);
+  for (int m = 0; m < pool; ++m) {
+    REQUIRE(read_file(ensemble_labels_parquet_path(dir.string(), m)) ==
+            read_file(ensemble_labels_parquet_path(f.run.string(), m)));
+  }
+  std::filesystem::remove_all(dir);
+}

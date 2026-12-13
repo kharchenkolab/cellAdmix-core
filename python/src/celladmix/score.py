@@ -187,8 +187,9 @@ class CellAdmixScore:
         members: list[int] = []
         member_rules = None
         if ensemble > 1:
+            # Labels are computed only for the members the vote uses.
             available = _core.ensemble_prepare(
-                str(self.fit.run_path), int(self.fit.dataset.num_threads)
+                str(self.fit.run_path), int(self.fit.dataset.num_threads), int(ensemble)
             )
             if available < 2:
                 print(

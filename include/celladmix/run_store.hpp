@@ -351,12 +351,16 @@ std::vector<DenseMatrix> load_ensemble_h(const std::string& run_path_or_dir);
 // Number of members whose molecule labels are already persisted.
 int ensemble_member_count(const std::string& run_path_or_dir);
 
-// Compute (or reuse) molecule labels for every restart in the member pool
-// and persist them aligned row-for-row with molecules.parquet. Returns the
-// member count (0 when the run carries no member pool).
+// Compute (or reuse) molecule labels for restarts in the member pool and
+// persist them aligned row-for-row with molecules.parquet. Members are taken
+// in the order the ensemble correction uses them: the selected restart
+// first, then the others by index; max_members limits the work to the first
+// max_members of that order (0 or less: every member). Returns the size of
+// the member pool (0 when the run carries none).
 int ensure_ensemble_labels(
     const std::string& run_path_or_dir,
-    int num_threads);
+    int num_threads,
+    int max_members = 0);
 
 // One member's molecule labels keyed by obs id (ascending, for lookup).
 struct EnsembleMemberLabels {
