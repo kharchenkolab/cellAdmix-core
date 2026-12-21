@@ -297,7 +297,10 @@ among themselves, which shows as low within-sample stability. The shared
 space then holds fewer programs than the sample's own fit, and admixture
 programs among the lost ones are not cleaned. The unreproduced table
 names them, and more restarts give each of them more chances to be found
-twice. An unstable fit also fills the shared space with the alternative
+twice. With a KL variant much of the disagreement is the sampling noise of
+the sparse neighborhood rows fitted by the spare rank, and a larger
+neighborhood (`ncv_k`) removes most of it; `ls_nmf` is unaffected. An
+unstable fit also fills the shared space with the alternative
 decompositions its restarts make. The audit's own-marker false removal per
 sample shows what they cost, and raising `min_stability` prunes the shared
 space to the programs some sample's restarts agree on, at the price of
