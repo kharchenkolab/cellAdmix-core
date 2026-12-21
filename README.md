@@ -88,6 +88,10 @@ factor trust and rank selection; see
 See [docs/install.md](docs/install.md) for system dependencies and R/Python
 binding installation. The repository includes CMake presets, a vcpkg manifest,
 and GitHub Actions smoke builds for the C++ core plus R and Python bindings.
+The C++ core can also be installed as a CMake package
+(`find_package(celladmix CONFIG)`, target `celladmix::core`) for use by other
+tools; [docs/interface.md](docs/interface.md) names the part of it they may
+rely on.
 
 ## R Bindings
 
@@ -183,8 +187,12 @@ notebooks.
 - [docs/outputs.md](docs/outputs.md): corrections as AnnData and SingleCellExperiment objects.
 - [docs/python-bindings.md](docs/python-bindings.md): Python interface and SpatialData integration overview.
 - [docs/python-batch.md](docs/python-batch.md): Python command-line batch workflow.
+- [docs/interface.md](docs/interface.md): the interface of the C++ core for other tools.
 
 ## Status
 
-This is an initial public release. The C++ core, R bindings, and Python
-bindings are usable, but interfaces may still evolve as the package matures.
+This is an early release (version 0.1.0). The C++ core, R bindings, and
+Python bindings are usable, but their interfaces may still evolve as the
+package matures; the part of the C++ core declared in
+[docs/interface.md](docs/interface.md) changes only with its interface
+version.

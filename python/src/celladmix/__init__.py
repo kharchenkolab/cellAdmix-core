@@ -4,7 +4,8 @@ from .dataset import CellAdmix
 from .factor_sources import CellAdmixFactorSourceScore
 from .fit import CellAdmixFit
 from .score import CellAdmixScore
-from .correction import CellAdmixCorrection
+from ._core import core_version as _core_version
+from .correction import CellAdmixCorrection, read_correction_removal
 from .audit import CellAdmixAudit, CellAdmixCleanupReport
 from .collection import (
     CellAdmixCollection,
@@ -23,7 +24,9 @@ from .spatialdata import add_corrected_counts_to_spatialdata, add_fit_to_spatial
 from .outputs import add_to_anndata, to_anndata
 from .state import annotation_knn_purity
 
-__version__ = "0.0.1"
+# The version of the compiled core (CELLADMIX_VERSION in include/celladmix/version.hpp),
+# which is also the version of this package.
+__version__ = _core_version()
 
 __all__ = [
     "CellAdmix",
@@ -31,6 +34,7 @@ __all__ = [
     "CellAdmixFit",
     "CellAdmixScore",
     "CellAdmixCorrection",
+    "read_correction_removal",
     "CellAdmixCollection",
     "CellAdmixConsensusFit",
     "CellAdmixCollectionScore",

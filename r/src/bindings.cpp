@@ -32,6 +32,7 @@
 #include "celladmix/association.hpp"
 #include "celladmix/clustering.hpp"
 #include "celladmix/coherence.hpp"
+#include "celladmix/interface.hpp"
 #include "celladmix/count_removal.hpp"
 #include "celladmix/generative.hpp"
 #include "celladmix/domains.hpp"
@@ -2927,6 +2928,41 @@ DataFrame coherence_summary_to_df(const celladmix::CoherenceTestResult& result) 
 
 extern "C" SEXP _cellAdmixCore_celladmix_core_version() {
   return wrap(std::string(celladmix::kCelladmixVersion));
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_interface_version() {
+  return wrap(celladmix::interface_version());
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_read_correction_removal(
+    SEXP path_sexp,
+    SEXP parent_run_sexp,
+    SEXP input_store_sexp,
+    SEXP order_sexp) {
+  try {
+    celladmix::CorrectionRemovalOptions options;
+    options.parent_run = as<std::string>(parent_run_sexp);
+    options.input_store = as<std::string>(input_store_sexp);
+    options.order = as<std::string>(order_sexp);
+    const auto removal = celladmix::read_correction_removal(as<std::string>(path_sexp), options);
+    IntegerVector state(removal.state.size());
+    std::copy(removal.state.begin(), removal.state.end(), state.begin());
+    return List::create(
+        Named("state") = state,
+        Named("n_kept") = static_cast<double>(removal.n_kept),
+        Named("n_removed") = static_cast<double>(removal.n_removed),
+        Named("n_outside") = static_cast<double>(removal.n_outside),
+        Named("chain_length") = removal.chain_length,
+        Named("order") = removal.order,
+        Named("corrected_run") = removal.corrected_run,
+        Named("fit_run") = removal.fit_run,
+        Named("input_store") = removal.input_store);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_read_correction_removal: unknown C++ exception");
+  }
+  return R_NilValue;
 }
 
 extern "C" SEXP _cellAdmixCore_celladmix_weighted_nmf_matrix(

@@ -161,6 +161,53 @@ cmake --preset user
 cmake --build --preset user -j8
 ```
 
+The version of the package is written once, as `CELLADMIX_VERSION` in
+`include/celladmix/version.hpp`. The CMake project version, the
+`kCelladmixVersion` constant of the core, and the version of the Python
+package (read from that line at build time, and reported as
+`celladmix.__version__`) all come from it. `r/DESCRIPTION` and `vcpkg.json`
+repeat it, because their formats require a literal version; CMake stops with
+an error when either of them disagrees with the header, and the R tests
+compare the installed R package's version with the compiled core's.
+
+## Using the C++ Core from Another Project
+
+The CMake build installs the core library, its headers and a CMake package,
+so that another CMake project can link the installed core instead of adding
+the source tree:
+
+```bash
+cmake --preset user
+cmake --build --preset user -j8
+cmake --install build/user --prefix /path/to/prefix
+```
+
+The prefix then holds `lib/libcelladmix_core.a`, the headers under
+`include/celladmix` (the header-only libraries the core uses under
+`include/celladmix/vendor`), and `lib/cmake/celladmix` with the package
+configuration and version files. A consuming project finds it with
+
+```cmake
+find_package(celladmix 0.1 CONFIG REQUIRED)
+target_link_libraries(my_tool PRIVATE celladmix::core)
+```
+
+and is configured with the prefix on `CMAKE_PREFIX_PATH`
+(`-DCMAKE_PREFIX_PATH=/path/to/prefix`, plus the prefixes of Arrow and the
+other dependencies if they are not in a standard location). The package
+configuration finds the library's own dependencies the same way the core
+build does; when one is missing, `celladmix_FOUND` is false and the message
+names it. The version file accepts a request for the same minor version (a
+request for 0.1 accepts 0.1.x). The library is compiled as
+position-independent code, so it can be linked into shared modules such as
+a Python extension. The headers another tool may rely on are those of
+`<celladmix/interface.hpp>`, described in [interface.md](interface.md).
+
+The install rules are on for a top-level build and off for the Python build
+(whose install step fills the wheel) and when the core is added to another
+project with `add_subdirectory`; `-DCELLADMIX_INSTALL=ON` or `OFF` sets them
+explicitly.
+
 If you prefer user-space dependency installation through vcpkg, install vcpkg,
 set `VCPKG_ROOT`, then use:
 
@@ -175,8 +222,23 @@ install/import.
 
 ## Running the Tests
 
-The C++ tests run through `ctest` as shown above. The Python tests run from
-the repository root against the installed package:
+The C++ tests run through `ctest` as shown above. `ctest --preset tests`
+runs two tests: the unit tests (`celladmix_core_tests`) and
+`celladmix_install_consumer`, which installs the core from the build tree
+into `build/tests/install_consumer_test/prefix`, then configures, builds and
+runs the small project in `tests/install_consumer` against that prefix with
+`find_package(celladmix CONFIG)`. The consumer calls the version functions of
+the declared interface and checks that the linked library and the installed
+headers carry the same version. It can also be run by hand against any
+prefix:
+
+```bash
+cmake -S tests/install_consumer -B build/consumer -DCMAKE_PREFIX_PATH=/path/to/prefix
+cmake --build build/consumer
+build/consumer/celladmix_install_consumer
+```
+
+The Python tests run from the repository root against the installed package:
 
 ```bash
 python -m pytest python/tests

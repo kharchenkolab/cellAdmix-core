@@ -20,7 +20,7 @@ counts, genes, cells = correction.counts() # scipy CSC, genes x cells
 report = audit.evaluate(correction); report.summary()
 ```
 
-Public names (`celladmix/__init__.py`): `CellAdmix`, `CellAdmixFit`, `CellAdmixScore`, `CellAdmixCorrection`, `CellAdmixFactorSourceScore`, `CellAdmixAudit`, `CellAdmixCleanupReport`, `CellAdmixCollection`, `CellAdmixConsensusFit`, `CellAdmixCollectionScore`, `CellAdmixCollectionCorrection`, `CellAdmixCollectionAudit`, `CellAdmixCollectionCleanupReport`, `read_annotation`, `plot_spatial`, `annotation_knn_purity`, `from_spatialdata`, `add_fit_to_spatialdata`, `add_corrected_counts_to_spatialdata`. Python input support is Xenium bundles only; tabular tables go through R.
+Public names (`celladmix/__init__.py`): `CellAdmix`, `CellAdmixFit`, `CellAdmixScore`, `CellAdmixCorrection`, `CellAdmixFactorSourceScore`, `CellAdmixAudit`, `CellAdmixCleanupReport`, `CellAdmixCollection`, `CellAdmixConsensusFit`, `CellAdmixCollectionScore`, `CellAdmixCollectionCorrection`, `CellAdmixCollectionAudit`, `CellAdmixCollectionCleanupReport`, `read_correction_removal`, `read_annotation`, `plot_spatial`, `annotation_knn_purity`, `from_spatialdata`, `add_fit_to_spatialdata`, `add_corrected_counts_to_spatialdata`; `__version__` is the compiled core's version. Python input support is Xenium bundles only; tabular tables go through R.
 
 ## CellAdmix (dataset)
 
@@ -65,7 +65,7 @@ Attributes: `fit`, `method`, `summary` (DataFrame), `pairs` (DataFrame), `params
 
 ## CellAdmixCorrection
 
-Attributes: `run_path`, `manifest`, `rules`. Methods: `counts()` -> `(csc_matrix, genes, cells)`, `to_anndata(responses=None)` (the output layout below), `summary()` (per cell type; first row `all`), `cell_summary()`, `ensemble()` -> `members`, `min_votes`, `n_removed`, `vote_histogram`; `plot_removed_molecules()`, `cell_state_umap(...)`. `fit.correct()` warns when more than 60% of a cell type's molecules are removed (gate `celladmix.fit.OVERREMOVAL_MIN_MOLECULES = 10000`).
+Attributes: `run_path`, `manifest`, `rules`. Methods: `counts()` -> `(csc_matrix, genes, cells)`, `to_anndata(responses=None)` (the output layout below), `summary()` (per cell type; first row `all`), `cell_summary()`, `ensemble()` -> `members`, `min_votes`, `n_removed`, `vote_histogram`; `plot_removed_molecules()`, `cell_state_umap(...)`, `removed_molecules(order="input", parent_run=None, input_store=None)` (same as `celladmix.read_correction_removal(path)`: int8 `state` per input molecule, 1 kept, 0 removed, -1 outside the fit, with `n_kept`, `n_removed`, `n_outside`). `fit.correct()` warns when more than 60% of a cell type's molecules are removed (gate `celladmix.fit.OVERREMOVAL_MIN_MOLECULES = 10000`).
 
 ## Audit objects
 

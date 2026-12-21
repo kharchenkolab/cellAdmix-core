@@ -379,6 +379,23 @@ adata.write_h5ad("corrected.h5ad")
 ca.add_to_anndata(existing, correction)       # layer "celladmix_corrected" and obs columns
 ```
 
+A correction that removes molecules (the factor-based correction, or a
+generative correction realized with `model.realize(fit)`) is stored as a
+corrected run. `correction.removed_molecules()` (or
+`ca.read_correction_removal(path)`) reads which molecules of the input it
+removed, from the identifiers the runs store: an int8 array `state` with
+one entry per molecule of the input store, in the order of the input, that
+is 1 for kept, 0 for removed and -1 for molecules outside the fit, with the
+counts of each. `order="store"` follows the rows of the input store
+instead. This lets another tool read the cleaned molecules of a run it is
+attached to; [interface.md](interface.md) gives the definitions.
+
+```python
+removal = correction.removed_molecules()
+removal["n_removed"], removal["n_kept"]
+cleaned = removal["state"] == 1
+```
+
 ## Multi-Sample Processing
 
 Samples that share one annotation scheme can be processed with one shared

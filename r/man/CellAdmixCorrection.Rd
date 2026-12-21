@@ -7,6 +7,7 @@
 Handle for a persisted corrected run produced by \code{score$correct()} or
 \code{fit$correct()}. Provides access to corrected counts (\verb{$counts()}),
 per-cell and per-type removal summaries (\verb{$summary()}, \verb{$cell_summary()}),
-ensemble vote details (\verb{$ensemble()}), removal plots, and corrected
-cell-state diagnostics.
+ensemble vote details (\verb{$ensemble()}), removal plots, corrected
+cell-state diagnostics, and the molecules of the input the correction
+removed (\verb{$removed_molecules()}, see \code{\link[=celladmix_read_correction_removal]{celladmix_read_correction_removal()}}).
 }

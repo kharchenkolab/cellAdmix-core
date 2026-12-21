@@ -1,10 +1,10 @@
 [build-system]
-requires = ["scikit-build-core>=0.8", "pybind11>=2.11"]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.11"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "celladmix"
-version = "0.0.1"
+dynamic = ["version"]
 description = "Python bindings for the C++ cellAdmix core"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -34,6 +34,12 @@ cmake.args = [
   "-DCELLADMIX_BUILD_PYTHON=ON",
   "-DCELLADMIX_BUILD_TESTS=OFF",
 ]
+
+# The version is read from include/celladmix/version.hpp, the one place it is written.
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "../include/celladmix/version.hpp"
+regex = '#define CELLADMIX_VERSION "(?P<value>[0-9.]+)"'
 
 [tool.scikit-build.cmake.define]
 CMAKE_BUILD_TYPE = "Release"

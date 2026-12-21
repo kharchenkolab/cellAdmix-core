@@ -46,6 +46,8 @@ cellAdmix-core detects and removes molecular admixture in imaging spatial transc
 - `docs/audit.md`: the admixture audit, the stochasticity findings, and the ensemble correction.
 - `docs/generative.md`: the generative model of admixture and induced expression.
 - `docs/multisample.md`: consensus factorization and pooled rules across samples.
+- `docs/outputs.md`: corrections as AnnData and SingleCellExperiment objects.
+- `docs/interface.md`: the part of the C++ core other tools may rely on, and the correction removal reader.
 
 ## Build and test
 
@@ -57,7 +59,7 @@ cmake --build --preset tests -j8
 ctest --preset tests            # or run build/tests/celladmix_core_tests directly
 ```
 
-`cmake --preset user` builds the optimized library without tests; `user-vcpkg` resolves dependencies through vcpkg.
+`ctest` runs the unit tests and an install test that builds `tests/install_consumer` against an installed copy of the core. `cmake --preset user` builds the optimized library without tests, and `cmake --install build/user --prefix <prefix>` installs it as a CMake package (`find_package(celladmix CONFIG)`, target `celladmix::core`; the interface for other tools is `include/celladmix/interface.hpp`, documented in `docs/interface.md`); `user-vcpkg` resolves dependencies through vcpkg. The version is written once, as `CELLADMIX_VERSION` in `include/celladmix/version.hpp`.
 
 R package (compiles the core from the repository root, so install from a checkout):
 

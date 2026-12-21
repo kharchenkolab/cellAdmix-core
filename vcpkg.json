@@ -1,6 +1,6 @@
 {
   "name": "celladmix-core",
-  "version-string": "0.0.1",
+  "version-string": "0.1.0",
   "description": "C++ core for cellAdmix spatial transcriptomics admixture detection and correction.",
   "dependencies": [
     {

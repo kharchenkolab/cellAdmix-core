@@ -21,11 +21,14 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 
 using namespace celladmix;
@@ -700,5 +703,150 @@ TEST_CASE("Ensemble labels can be limited to the members a vote uses") {
     REQUIRE(read_file(ensemble_labels_parquet_path(dir.string(), m)) ==
             read_file(ensemble_labels_parquet_path(f.run.string(), m)));
   }
+  std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+using Position = std::tuple<double, double, double>;
+
+// The (x, y, z) positions of a parquet molecule table, row by row.
+std::vector<Position> molecule_positions(const std::filesystem::path& path) {
+  int row_groups = 0;
+  const auto table = read_table(path, &row_groups);
+  auto column = [&](const char* name) {
+    return std::static_pointer_cast<arrow::DoubleArray>(table->GetColumnByName(name)->chunk(0));
+  };
+  const auto x = column("x");
+  const auto y = column("y");
+  const auto z = column("z");
+  std::vector<Position> out;
+  for (std::int64_t i = 0; i < table->num_rows(); ++i) out.emplace_back(x->Value(i), y->Value(i), z->Value(i));
+  return out;
+}
+
+// The positions of the source CSV of the store fixture, in file order.
+std::vector<Position> csv_positions(const std::filesystem::path& path) {
+  std::ifstream in(path);
+  std::string line;
+  std::getline(in, line);
+  std::vector<Position> out;
+  while (std::getline(in, line)) {
+    std::istringstream fields(line);
+    std::string x, y, z;
+    std::getline(fields, x, ',');
+    std::getline(fields, y, ',');
+    std::getline(fields, z, ',');
+    out.emplace_back(std::stod(x), std::stod(y), std::stod(z));
+  }
+  return out;
+}
+
+// The states a reader should return: 1 for positions the corrected run
+// holds, 0 for the other positions the fit run holds, -1 for the rest.
+std::vector<std::int8_t> expected_states(
+    const std::vector<Position>& input,
+    const std::filesystem::path& corrected_run,
+    const std::filesystem::path& fit_run) {
+  const auto kept_rows = molecule_positions(corrected_run / "molecules.parquet");
+  const auto fit_rows = molecule_positions(fit_run / "molecules.parquet");
+  const std::set<Position> kept(kept_rows.begin(), kept_rows.end());
+  const std::set<Position> fitted(fit_rows.begin(), fit_rows.end());
+  std::vector<std::int8_t> out;
+  for (const auto& p : input) out.push_back(kept.count(p) ? 1 : (fitted.count(p) ? 0 : -1));
+  return out;
+}
+
+bool throws(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST_CASE("Correction removal reader returns the removed molecules in input order") {
+  const auto& f = store_fixture();
+  const auto dir = fresh_dir("celladmix_removal_reader");
+  // The layout of a dataset's output directory: <out>/input_store, <out>/runs/<run>.
+  const auto out = dir / "out";
+  const auto fit = out / "runs" / "fit";
+  std::filesystem::create_directories(out / "runs");
+  std::filesystem::copy(f.root / "input_store", out / "input_store", std::filesystem::copy_options::recursive);
+  std::filesystem::copy(f.run, fit, std::filesystem::copy_options::recursive);
+  const auto input = csv_positions(f.root / "molecules.csv");
+  const auto store_rows = molecule_positions(out / "input_store" / "molecules.parquet");
+  REQUIRE_EQ(input.size(), store_rows.size());
+
+  // A correction of the fit run: the recorded parent and the store next to the runs.
+  const auto c1 = fit / "corrected" / "c1";
+  const auto r1 = correct_run(fit.string(), c1.string(), rules_for({0, 1, 2}, {"A", "B", "C"}));
+  REQUIRE_GT(r1.n_removed, 0);
+  const auto removal = read_correction_removal(c1.string());
+  REQUIRE_EQ(removal.chain_length, 2);
+  REQUIRE(removal.state == expected_states(input, c1, fit));
+  REQUIRE_EQ(removal.n_removed, r1.n_removed);
+  REQUIRE_EQ(removal.n_kept, r1.n_molecules - r1.n_removed);
+  REQUIRE_EQ(removal.n_outside, std::int64_t(0));
+  REQUIRE(std::filesystem::equivalent(removal.input_store, out / "input_store"));
+  CorrectionRemovalOptions by_store;
+  by_store.order = "store";
+  REQUIRE(read_correction_removal(c1.string(), by_store).state == expected_states(store_rows, c1, fit));
+
+  // A correction of the corrected run, and a molecule removal written from
+  // memory (write_corrected_run): the chain is followed to the fit run.
+  const auto c2 = c1 / "corrected" / "c2";
+  const auto r2 = correct_run(c1.string(), c2.string(), rules_for({3}, {"A"}));
+  const auto chained = read_correction_removal(c2.string());
+  REQUIRE_EQ(chained.chain_length, 3);
+  REQUIRE(chained.state == expected_states(input, c2, fit));
+  REQUIRE_EQ(chained.n_removed, r1.n_removed + r2.n_removed);
+  const auto run_data = load_run_data(fit.string());
+  std::vector<bool> keep(run_data.transcripts.size());
+  for (std::size_t i = 0; i < keep.size(); ++i) keep[i] = i % 3 != 0;
+  const auto m1 = fit / "corrected" / "m1";
+  write_corrected_run(m1.string(), fit.string(), run_data, keep);
+  REQUIRE(read_correction_removal(m1.string()).state == expected_states(input, m1, fit));
+
+  // After the output directory moved the recorded parents no longer exist;
+  // the runs are found through the corrected/<name> layout.
+  const auto moved = dir / "moved";
+  std::filesystem::rename(out, moved);
+  const auto moved_c2 = moved / "runs" / "fit" / "corrected" / "c1" / "corrected" / "c2";
+  REQUIRE(read_correction_removal(moved_c2.string()).state == chained.state);
+
+  // A fit on one analysis crop: molecules of the other crop are outside it.
+  const auto left_fit = dir / "left_fit";
+  BasicPipelineOptions options;
+  options.ncv_k = 6;
+  options.rank = 4;
+  options.graph_k = 4;
+  options.nmf_iterations = 40;
+  options.nmf_train_max_rows = 200;
+  options.seed = 5U;
+  RunSourceInfo info;
+  info.type = "tabular";
+  run_basic_pipeline_store((moved / "input_store").string(), info, options, RunStorageOptions{},
+                           left_fit.string(), std::string("left"));
+  const auto left_c1 = left_fit / "corrected" / "c1";
+  correct_run(left_fit.string(), left_c1.string(), rules_for({0, 1}, {"A", "B"}));
+  CorrectionRemovalOptions with_store;
+  with_store.input_store = (moved / "input_store").string();
+  const auto left = read_correction_removal(left_c1.string(), with_store);
+  REQUIRE(left.state == expected_states(input, left_c1, left_fit));
+  REQUIRE_GT(left.n_outside, std::int64_t(0));
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    REQUIRE((std::get<0>(input[i]) >= 75.0) == (left.state[i] < 0));
+  }
+
+  // A fit run is not a correction, and a run without a known store needs one.
+  REQUIRE(throws([&] { read_correction_removal(left_fit.string(), with_store); }));
+  REQUIRE(throws([&] { read_correction_removal(left_c1.string()); }));
+  CorrectionRemovalOptions bad_order;
+  bad_order.order = "cells";
+  REQUIRE(throws([&] { read_correction_removal(left_c1.string(), bad_order); }));
   std::filesystem::remove_all(dir);
 }

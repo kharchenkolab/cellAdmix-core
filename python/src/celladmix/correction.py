@@ -110,6 +110,58 @@ class CellAdmixCorrection:
 
         return plot_molecule_removal(self.cell_summary())
 
+    def removed_molecules(self, *, order: str = "input", parent_run=None, input_store=None) -> dict:
+        """Which molecules of the input this correction removed.
+
+        See :func:`read_correction_removal`.
+        """
+        return read_correction_removal(
+            self.run_path, order=order, parent_run=parent_run, input_store=input_store
+        )
+
+
+def read_correction_removal(run_path, *, order: str = "input", parent_run=None, input_store=None) -> dict:
+    """Read which molecules of the input a stored correction removed.
+
+    The corrected run is followed back through the run it was derived from
+    to the fit run and its input store; nothing is recomputed.
+
+    Parameters
+    ----------
+    run_path
+        Directory of a corrected run (``correction.run_path``).
+    order
+        ``"input"`` (default) returns one state per molecule in the order of
+        the input: a molecule's position is its zero-based rank among the
+        rows of the source file that the input store kept, in file order.
+        ``"store"`` follows the rows of the store's ``molecules.parquet``,
+        where molecules are grouped by cell.
+    parent_run
+        Directory of the run the correction was derived from, when it is
+        neither the recorded parent nor two levels above ``run_path``.
+    input_store
+        Input store of the fit run, when it is neither the recorded store nor
+        ``<output_dir>/input_store`` for a fit run in ``<output_dir>/runs``.
+
+    Returns
+    -------
+    dict
+        ``state``: an int8 array with one entry per molecule of the input
+        store, 1 kept, 0 removed, -1 not part of the fit run (for example
+        outside its analysis crop); ``n_kept``, ``n_removed`` and
+        ``n_outside``, the counts of the three states; ``chain_length``, the
+        number of runs from the corrected run to the fit run; and the
+        directories used (``corrected_run``, ``fit_run``, ``input_store``).
+    """
+    result = _core.read_correction_removal(
+        str(run_path),
+        parent_run="" if parent_run is None else str(parent_run),
+        input_store="" if input_store is None else str(input_store),
+        order=order,
+    )
+    result["state"] = np.asarray(result["state"], dtype=np.int8)
+    return result
+
 
 def _compact_correction_summary(summary: pd.DataFrame) -> pd.DataFrame:
     required = {

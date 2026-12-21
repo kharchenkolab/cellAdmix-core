@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "celladmix/count_removal.hpp"
+#include "celladmix/input_store.hpp"
 #include "celladmix/graph.hpp"
 #include "celladmix/ncv.hpp"
 #include "celladmix/nmf_kl.hpp"
@@ -3240,6 +3241,228 @@ RunCorrectionResult correct_run(
   result.n_members = n_members;
   result.min_votes = min_votes;
   return result;
+}
+
+// --- Molecules a stored correction removed ---
+
+namespace {
+
+// Call visit(row, value) for every row of one integer column, read one row
+// group at a time.
+template <class Visit>
+void for_each_int64_value(const std::string& path, const std::string& column, Visit&& visit) {
+  auto reader = open_parquet_file_reader(path);
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Get parquet column schema");
+  const int col = find_column_index(schema, column);
+  std::int64_t row = 0;
+  for (int rg = 0; rg < reader->num_row_groups(); ++rg) {
+    auto batches = arrow_unwrap(
+        reader->GetRecordBatchReader({rg}, {col}), "Get parquet column batch reader");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      arrow_check(batches->ReadNext(&batch), "Read parquet column batch");
+      if (!batch) break;
+      NumericArrayView view(batch->column(0));
+      for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
+        visit(row, static_cast<std::int64_t>(view.value(i)));
+      }
+    }
+  }
+}
+
+std::int64_t parquet_row_count(const std::string& path) {
+  auto reader = open_parquet_file_reader(path);
+  return reader->parquet_reader()->metadata()->num_rows();
+}
+
+bool is_run_dir(const std::filesystem::path& dir) {
+  return !dir.empty() && std::filesystem::exists(dir / "run.json");
+}
+
+// The run a corrected run was derived from: the given directory, else the
+// recorded parent, else the directory two levels up (<run>/corrected/<name>).
+std::filesystem::path resolve_parent_run(
+    const std::filesystem::path& corrected_dir,
+    const RunManifest& manifest,
+    const std::string& given) {
+  if (!given.empty()) {
+    const auto dir = resolve_run_dir(given);
+    if (!is_run_dir(dir)) {
+      throw std::runtime_error("parent run has no run.json: " + dir.string());
+    }
+    return dir;
+  }
+  if (manifest.parent_run.has_value() && is_run_dir(std::filesystem::path(*manifest.parent_run))) {
+    return std::filesystem::path(*manifest.parent_run);
+  }
+  const auto layout_parent = std::filesystem::absolute(corrected_dir).parent_path().parent_path();
+  if (std::filesystem::absolute(corrected_dir).parent_path().filename() == "corrected" &&
+      is_run_dir(layout_parent)) {
+    return layout_parent;
+  }
+  throw std::runtime_error(
+      "the run that " + corrected_dir.string() + " was derived from was not found (recorded: " +
+      manifest.parent_run.value_or("none") + "); pass parent_run");
+}
+
+// The input store of a fit run: the given directory, else the recorded
+// store, else <output_dir>/input_store for a run in <output_dir>/runs/<run>.
+std::filesystem::path resolve_fit_input_store(
+    const std::filesystem::path& fit_dir,
+    const RunManifest& manifest,
+    const std::string& given) {
+  auto is_store = [](const std::filesystem::path& dir) {
+    return !dir.empty() && std::filesystem::exists(make_input_store_paths(dir.string()).manifest_json);
+  };
+  if (!given.empty()) {
+    if (!is_store(given)) {
+      throw std::runtime_error("input store has no manifest: " + given);
+    }
+    return std::filesystem::path(given);
+  }
+  std::string recorded;
+  for (const auto& file : manifest.source.files) {
+    if (file.role == "input_store_manifest" && !file.path.empty()) {
+      recorded = std::filesystem::path(file.path).parent_path().string();
+      if (is_store(recorded)) return std::filesystem::path(recorded);
+    }
+  }
+  const auto layout_store = std::filesystem::absolute(fit_dir).parent_path().parent_path() / "input_store";
+  if (std::filesystem::absolute(fit_dir).parent_path().filename() == "runs" && is_store(layout_store)) {
+    return layout_store;
+  }
+  throw std::runtime_error(
+      "the input store of fit run " + fit_dir.string() + " was not found (recorded: " +
+      (recorded.empty() ? std::string("none") : recorded) + "); pass input_store");
+}
+
+// Mark, in a bit vector over the parent's rows, the rows a run's obs_id
+// column refers to; when selected is given, only for the run's own rows that
+// it marks.
+BitVector mark_parent_rows(
+    const std::string& molecules_parquet,
+    const BitVector* selected,
+    std::int64_t n_parent_rows,
+    const std::string& what) {
+  BitVector marked(static_cast<std::uint64_t>(std::max<std::int64_t>(n_parent_rows, 0)));
+  for_each_int64_value(molecules_parquet, "obs_id", [&](std::int64_t row, std::int64_t obs) {
+    if (selected != nullptr && !selected->test(static_cast<std::uint64_t>(row))) return;
+    if (obs < 0 || obs >= n_parent_rows) {
+      throw std::runtime_error(
+          "obs_id " + std::to_string(obs) + " of " + molecules_parquet + " is outside the " +
+          std::to_string(n_parent_rows) + " rows of " + what);
+    }
+    const auto bit = static_cast<std::uint64_t>(obs);
+    if (marked.test(bit)) {
+      throw std::runtime_error("obs_id " + std::to_string(obs) + " is repeated in " + molecules_parquet);
+    }
+    marked.set(bit);
+  });
+  return marked;
+}
+
+}  // namespace
+
+CorrectionRemoval read_correction_removal(
+    const std::string& corrected_run_path_or_dir,
+    const CorrectionRemovalOptions& options) {
+  if (options.order != "input" && options.order != "store") {
+    throw std::runtime_error("order must be \"input\" or \"store\"");
+  }
+  CorrectionRemoval out;
+  out.order = options.order;
+  auto run_dir = std::filesystem::absolute(resolve_run_dir(corrected_run_path_or_dir));
+  auto manifest = read_run_manifest(run_dir.string());
+  if (manifest.run_type != "corrected") {
+    throw std::runtime_error(
+        run_dir.string() + " is not a corrected run (run_type \"" + manifest.run_type + "\")");
+  }
+  out.corrected_run = run_dir.string();
+
+  // Walk from the corrected run to the fit run; `kept` marks the rows of the
+  // current run's molecules.parquet that the corrected run still holds.
+  std::int64_t n_rows = parquet_row_count(manifest.paths.molecules_parquet);
+  if (n_rows != static_cast<std::int64_t>(manifest.n_transcripts)) {
+    throw std::runtime_error("molecules.parquet of " + run_dir.string() +
+                             " does not hold the run's recorded molecule count");
+  }
+  BitVector kept(static_cast<std::uint64_t>(n_rows));
+  for (std::int64_t r = 0; r < n_rows; ++r) kept.set(static_cast<std::uint64_t>(r));
+  out.chain_length = 1;
+  std::string given_parent = options.parent_run;
+  while (manifest.run_type == "corrected") {
+    const auto parent_dir = std::filesystem::absolute(resolve_parent_run(run_dir, manifest, given_parent));
+    given_parent.clear();
+    const auto parent_manifest = read_run_manifest(parent_dir.string());
+    const std::int64_t n_parent_rows = parquet_row_count(parent_manifest.paths.molecules_parquet);
+    kept = mark_parent_rows(manifest.paths.molecules_parquet, &kept, n_parent_rows,
+                            "parent run " + parent_dir.string());
+    run_dir = parent_dir;
+    manifest = parent_manifest;
+    n_rows = n_parent_rows;
+    ++out.chain_length;
+    if (out.chain_length > 64) {
+      throw std::runtime_error("the chain of corrected runs is longer than 64 runs");
+    }
+  }
+  out.fit_run = run_dir.string();
+
+  // The fit run's obs_id column: rows of the input store's molecules.parquet.
+  const auto store_dir = std::filesystem::absolute(resolve_fit_input_store(run_dir, manifest, options.input_store));
+  out.input_store = store_dir.string();
+  const auto store_manifest = read_input_store_manifest(store_dir.string());
+  const auto store_paths = make_input_store_paths(store_dir.string());
+  if (!store_manifest.has_molecule_rows || !std::filesystem::exists(store_paths.molecules_parquet)) {
+    throw std::runtime_error("input store " + store_dir.string() + " holds no molecule rows");
+  }
+  const std::int64_t n_store = parquet_row_count(store_paths.molecules_parquet);
+  if (n_store != static_cast<std::int64_t>(store_manifest.n_molecules)) {
+    throw std::runtime_error("molecules.parquet of input store " + store_dir.string() +
+                             " does not hold the store's recorded molecule count");
+  }
+  std::vector<std::int8_t> by_store_row(static_cast<std::size_t>(n_store), std::int8_t(-1));
+  for_each_int64_value(
+      manifest.paths.molecules_parquet, "obs_id", [&](std::int64_t row, std::int64_t store_row) {
+        if (store_row < 0 || store_row >= n_store) {
+          throw std::runtime_error(
+              "obs_id " + std::to_string(store_row) + " of fit run " + out.fit_run +
+              " is outside the " + std::to_string(n_store) + " molecules of input store " +
+              out.input_store + "; was the run fitted on this store?");
+        }
+        auto& slot = by_store_row[static_cast<std::size_t>(store_row)];
+        if (slot >= 0) {
+          throw std::runtime_error("obs_id " + std::to_string(store_row) + " is repeated in fit run " +
+                                   out.fit_run);
+        }
+        slot = kept.test(static_cast<std::uint64_t>(row)) ? std::int8_t(1) : std::int8_t(0);
+      });
+
+  if (options.order == "store") {
+    out.state = std::move(by_store_row);
+  } else {
+    // The store's obs_id column gives each row's position in the input.
+    out.state.assign(static_cast<std::size_t>(n_store), std::int8_t(-1));
+    BitVector placed(static_cast<std::uint64_t>(n_store));
+    for_each_int64_value(store_paths.molecules_parquet, "obs_id", [&](std::int64_t row, std::int64_t input) {
+      if (input < 0 || input >= n_store || placed.test(static_cast<std::uint64_t>(input))) {
+        throw std::runtime_error("obs_id column of input store " + out.input_store +
+                                 " is not a permutation of its molecules");
+      }
+      placed.set(static_cast<std::uint64_t>(input));
+      out.state[static_cast<std::size_t>(input)] = by_store_row[static_cast<std::size_t>(row)];
+    });
+  }
+  for (const auto s : out.state) {
+    if (s > 0) {
+      ++out.n_kept;
+    } else if (s == 0) {
+      ++out.n_removed;
+    } else {
+      ++out.n_outside;
+    }
+  }
+  return out;
 }
 
 // --- Positions of factor molecules within their cells ---

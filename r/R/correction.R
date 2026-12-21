@@ -51,8 +51,9 @@
 #' Handle for a persisted corrected run produced by `score$correct()` or
 #' `fit$correct()`. Provides access to corrected counts (`$counts()`),
 #' per-cell and per-type removal summaries (`$summary()`, `$cell_summary()`),
-#' ensemble vote details (`$ensemble()`), removal plots, and corrected
-#' cell-state diagnostics.
+#' ensemble vote details (`$ensemble()`), removal plots, corrected
+#' cell-state diagnostics, and the molecules of the input the correction
+#' removed (`$removed_molecules()`, see [celladmix_read_correction_removal()]).
 #'
 #' @export
 CellAdmixCorrection <- R6::R6Class(
@@ -141,6 +142,7 @@ CellAdmixCorrection <- R6::R6Class(
       )
       .celladmix_clustering_frame(result, annotation = labels)
     },
-    plot_removed_molecules = function(...) celladmix_plot_molecule_removal(self$run, ...)
+    plot_removed_molecules = function(...) celladmix_plot_molecule_removal(self$run, ...),
+    removed_molecules = function(...) celladmix_read_correction_removal(self, ...)
   )
 )

@@ -9,10 +9,12 @@
 #include <utility>
 #include <vector>
 
+#include "celladmix/version.hpp"
+
 namespace celladmix {
 
-// Single source of truth for the core package version.
-inline constexpr const char* kCelladmixVersion = "0.0.1";
+// The core package version (CELLADMIX_VERSION in version.hpp).
+inline constexpr const char* kCelladmixVersion = CELLADMIX_VERSION;
 
 struct CellTable {
   std::vector<std::string> cell_ids;

@@ -466,6 +466,24 @@ molecules — usually a sign that the factorization has no native factor for
 that type; the minimum-molecule gate for the warning is
 `options(celladmix.overremoval_min_molecules = )`.
 
+The corrected run stores the molecules the correction kept.
+`correction$removed_molecules()` (or
+`celladmix_read_correction_removal(path)`) reads which molecules of the
+input were removed, from the identifiers the runs store: an integer vector
+`state` with one entry per molecule of the input store, in the order of the
+input, that is 1 for kept, 0 for removed and -1 for molecules outside the
+fit, with the counts of each; `order = "store"` follows the rows of the
+input store instead. The same holds for a generative correction realized on
+the molecules with `model$realize(fit)`. Another tool can use it to read the
+cleaned molecules of a run it is attached to; [interface.md](interface.md)
+gives the definitions.
+
+```r
+removal <- correction$removed_molecules()
+removal$n_removed
+cleaned <- removal$state == 1L
+```
+
 ### Saving the corrected data
 
 Every correction, factor-based or generative, single-sample or

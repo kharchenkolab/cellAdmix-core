@@ -61,7 +61,7 @@ Fields: `name`, `method`, `fit`, `result`, `annotation_name`, `paths`, `params`.
 
 Fields: `name`, `fit`, `score_name`, `run`, `params`, `rules` (the applied rules; with a `support` column in ensemble corrections).
 
-`counts(...)` (sparse `dgCMatrix`, genes x cells), `cells()`, `molecules(...)`, `summary()` (per cell type: `n_cells`, `n_modified_cells`, `molecules_before`, `molecules_after`, `molecules_removed`, `fraction_molecules_removed`, medians per modified cell; first row `all`), `cell_summary()` (per cell), `ensemble()` (`members`, `vote`, `min_votes`, `n_removed`, `vote_histogram`), `plot_removed_molecules()`, `cell_state_umap()`. `correct()` warns when more than 60% of a cell type's molecules are removed (gate `options(celladmix.overremoval_min_molecules = )`).
+`counts(...)` (sparse `dgCMatrix`, genes x cells), `cells()`, `molecules(...)`, `summary()` (per cell type: `n_cells`, `n_modified_cells`, `molecules_before`, `molecules_after`, `molecules_removed`, `fraction_molecules_removed`, medians per modified cell; first row `all`), `cell_summary()` (per cell), `ensemble()` (`members`, `vote`, `min_votes`, `n_removed`, `vote_histogram`), `plot_removed_molecules()`, `cell_state_umap()`, `removed_molecules(...)` (same as `celladmix_read_correction_removal(run, order = c("input", "store"), parent_run, input_store)`: integer `state` per input molecule, 1 kept, 0 removed, -1 outside the fit). `correct()` warns when more than 60% of a cell type's molecules are removed (gate `options(celladmix.overremoval_min_molecules = )`).
 
 ## Audit objects
 

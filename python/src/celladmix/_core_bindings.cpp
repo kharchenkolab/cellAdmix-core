@@ -2,6 +2,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <iomanip>
@@ -22,6 +23,7 @@
 #include "celladmix/count_removal.hpp"
 #include "celladmix/generative.hpp"
 #include "celladmix/input_store.hpp"
+#include "celladmix/interface.hpp"
 #include "celladmix/membrane.hpp"
 #include "celladmix/nmf_stability.hpp"
 #include "celladmix/pipeline_common.hpp"
@@ -888,6 +890,43 @@ PYBIND11_MODULE(_core, m) {
       py::arg("path"));
 
   m.def("core_version", [] { return std::string(celladmix::kCelladmixVersion); });
+  m.def("interface_version", [] { return celladmix::interface_version(); });
+
+  m.def(
+      "read_correction_removal",
+      [](const std::string& run_path,
+         const std::string& parent_run,
+         const std::string& input_store,
+         const std::string& order) {
+        celladmix::CorrectionRemovalOptions options;
+        options.parent_run = parent_run;
+        options.input_store = input_store;
+        options.order = order;
+        celladmix::CorrectionRemoval removal;
+        {
+          py::gil_scoped_release release;
+          removal = celladmix::read_correction_removal(run_path, options);
+        }
+        py::array_t<std::int8_t> state(static_cast<py::ssize_t>(removal.state.size()));
+        if (!removal.state.empty()) {
+          std::copy(removal.state.begin(), removal.state.end(), state.mutable_data());
+        }
+        py::dict out;
+        out["state"] = state;
+        out["corrected_run"] = removal.corrected_run;
+        out["fit_run"] = removal.fit_run;
+        out["input_store"] = removal.input_store;
+        out["order"] = removal.order;
+        out["chain_length"] = removal.chain_length;
+        out["n_kept"] = removal.n_kept;
+        out["n_removed"] = removal.n_removed;
+        out["n_outside"] = removal.n_outside;
+        return out;
+      },
+      py::arg("run_path"),
+      py::arg("parent_run") = std::string(),
+      py::arg("input_store") = std::string(),
+      py::arg("order") = std::string("input"));
 
   m.def(
       "load_run_cells_path",

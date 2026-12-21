@@ -4,8 +4,9 @@ This folder contains user-facing documentation for `cellAdmix-core`.
 
 ## User Documentation
 
-- [Installation](install.md): system dependencies and R/Python binding
-  installation.
+- [Installation](install.md): system dependencies, R/Python binding
+  installation, and installing the C++ core for use from another CMake
+  project.
 - [R bindings](r-bindings.md): high-level R workflow, common operations, batch
   processing, and example notebooks.
 - [Inputs](inputs.md): supported input formats and input-specific options.
@@ -32,6 +33,10 @@ This folder contains user-facing documentation for `cellAdmix-core`.
 - [Python bindings](python-bindings.md): Python API and SpatialData integration.
 - [Python batch processing](python-batch.md): CLI workflow for Xenium batch
   processing through the Python bindings.
+- [The interface for other tools](interface.md): the part of the C++ core
+  other tools may rely on (versions, the input store manifest, file content
+  signatures, the Xenium feature classification, and the molecules a stored
+  correction removed), with the matching R and Python functions.
 
 ## Examples
 

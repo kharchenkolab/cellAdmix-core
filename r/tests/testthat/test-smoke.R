@@ -24,7 +24,8 @@ celladmix_select_factor_by_markers <- cellAdmixCore:::celladmix_select_factor_by
 celladmix_store <- cellAdmixCore:::celladmix_store
 
 test_that("core version and simulation helpers work", {
-  expect_match(celladmix_core_version(), "^0\\.0\\.1$")
+  # r/DESCRIPTION repeats CELLADMIX_VERSION of include/celladmix/version.hpp.
+  expect_identical(celladmix_core_version(), as.character(utils::packageVersion("cellAdmixCore")))
   expect_setequal(
     getNamespaceExports("cellAdmixCore"),
     c("CellAdmixAudit", "CellAdmixCleanupReport", "CellAdmixCorrection", "CellAdmixDataset", "CellAdmixFactorSourceScore",
@@ -33,7 +34,7 @@ test_that("core version and simulation helpers work", {
       "CellAdmixCollectionAudit", "CellAdmixCollectionCleanupReport",
       "CellAdmixCollectionGenerativeModel", "CellAdmixCollectionGenerativeCorrection",
       "cellAdmixCollection",
-      "CellAdmixScore", "cellAdmix", "celladmix_contested_genes", "celladmix_core_version",
+      "CellAdmixScore", "cellAdmix", "celladmix_contested_genes", "celladmix_core_version", "celladmix_read_correction_removal",
       "celladmix_correction_impact", "celladmix_de", "celladmix_influence_table",
       "celladmix_de_by_group", "celladmix_domain_composition",
       "celladmix_domain_diagnostics", "celladmix_discover_cell_boundaries",

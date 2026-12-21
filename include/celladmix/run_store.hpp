@@ -279,6 +279,63 @@ RunCorrectionResult correct_run(
     const std::string& out_dir,
     const RunCorrectionOptions& options);
 
+// --- Molecules a stored correction removed ---
+//
+// A corrected run stores the molecules it kept. The obs_id column of its
+// molecules.parquet holds, for each kept molecule, the row of the molecule in
+// the molecules.parquet of the run it was derived from (its parent run). The
+// obs_id column of a fit run written from an input store holds the row of the
+// molecule in the store's molecules.parquet, and the obs_id column of the
+// store holds the molecule's position in the input: its zero-based rank among
+// the rows of the source file that the store kept, in file order. Following
+// these columns from a corrected run back to its input store tells, for every
+// molecule of the input, whether the correction kept it, removed it, or never
+// saw it because the fit did not include it.
+
+struct CorrectionRemovalOptions {
+  // Directory of the run the correction was derived from. Empty: the parent
+  // recorded in the corrected run's run.json, or, when that directory does
+  // not exist (the runs were moved), the directory two levels above the
+  // corrected run, where the standard layout <run>/corrected/<name> places
+  // it. Corrected runs further up a chain are resolved the same way.
+  std::string parent_run;
+  // Input store the fit run was built from. Empty: the store recorded among
+  // the fit run's source files, or, when that directory does not exist, the
+  // input_store directory next to the fit run's runs directory
+  // (<output_dir>/runs/<run> and <output_dir>/input_store).
+  std::string input_store;
+  // Order of the returned states: "input" indexes molecules by their
+  // position in the input (the store's obs_id), "store" by row of the
+  // store's molecules.parquet (molecules grouped by cell).
+  std::string order = "input";
+};
+
+struct CorrectionRemoval {
+  std::string corrected_run;  // absolute directories of the runs and store used
+  std::string fit_run;
+  std::string input_store;
+  std::string order;
+  // Runs from the corrected run to the fit run, inclusive; 2 for a
+  // correction of a fit run.
+  int chain_length = 0;
+  // One state per molecule of the input store, in the requested order:
+  // 1 kept by the correction, 0 removed by it, -1 not part of the fit run
+  // (for example outside the fit's analysis crop).
+  std::vector<std::int8_t> state;
+  std::int64_t n_kept = 0;
+  std::int64_t n_removed = 0;
+  std::int64_t n_outside = 0;
+};
+
+// Read which molecules of the input a corrected run removed. Only the obs_id
+// columns of the runs and the store are read, one row group at a time;
+// nothing is recomputed. Throws when the run is not a corrected run, a run
+// or the store cannot be found, or the obs_id columns are inconsistent
+// (repeated or out-of-range rows).
+CorrectionRemoval read_correction_removal(
+    const std::string& corrected_run_path_or_dir,
+    const CorrectionRemovalOptions& options = {});
+
 // --- Positions of factor molecules within their cells ---
 
 // One labeling of a run (the run's own labels, or an ensemble member's) and

@@ -1,7 +1,14 @@
+# Find one dependency of the cellAdmix core and return the name of a target
+# that provides it (OUT_TARGET). The build uses this function, and so does
+# the installed celladmixConfig.cmake, with the same arguments, so that a
+# project linking celladmix::core finds the dependencies the same way.
+# Without NOT_FOUND_OK a missing dependency stops the configuration; with it
+# OUT_TARGET is set to an empty string instead.
+
 include(CMakeParseArguments)
 
 function(celladmix_find_dependency package_name)
-  set(options PREFER_PKG_CONFIG)
+  set(options PREFER_PKG_CONFIG NOT_FOUND_OK)
   set(one_value_args OUT_TARGET PKG_CONFIG_NAME INSTALL_HINT)
   set(multi_value_args TARGETS)
   cmake_parse_arguments(CELLADMIX_DEP "${options}" "${one_value_args}" "${multi_value_args}" ${ARGN})
@@ -92,6 +99,13 @@ function(celladmix_find_dependency package_name)
         endif()
       endif()
     endif()
+  endif()
+
+  if(NOT _selected_target AND CELLADMIX_DEP_NOT_FOUND_OK)
+    if(CELLADMIX_DEP_OUT_TARGET)
+      set(${CELLADMIX_DEP_OUT_TARGET} "" PARENT_SCOPE)
+    endif()
+    return()
   endif()
 
   if(NOT _selected_target)

@@ -11,6 +11,46 @@ celladmix_core_version <- function() {
   .Call("_cellAdmixCore_celladmix_core_version", PACKAGE = "cellAdmixCore")
 }
 
+#' Read Which Molecules of the Input a Stored Correction Removed
+#'
+#' Follows a corrected run back through the run it was derived from to the
+#' fit run and its input store, and returns, for every molecule of the input,
+#' whether the correction kept it, removed it, or did not see it. Only the
+#' stored molecule identifiers are read; nothing is recomputed.
+#'
+#' @param run Directory of a corrected run, or a `CellAdmixCorrection`.
+#' @param order `"input"` (default) returns the states in the order of the
+#'   input: a molecule's position is its rank among the rows of the source
+#'   file that the input store kept, in file order. `"store"` follows the rows
+#'   of the store's `molecules.parquet`, where molecules are grouped by cell.
+#' @param parent_run Directory of the run the correction was derived from,
+#'   when it is neither the recorded parent nor two levels above `run`.
+#' @param input_store Input store of the fit run, when it is neither the
+#'   recorded store nor `<output_dir>/input_store` for a fit run in
+#'   `<output_dir>/runs`.
+#' @return A list: `state`, an integer vector with one entry per molecule of
+#'   the input store (1 kept, 0 removed, -1 not part of the fit run, for
+#'   example outside its analysis crop); `n_kept`, `n_removed` and
+#'   `n_outside`, the counts of the three states; `chain_length`, the number
+#'   of runs from the corrected run to the fit run; and the directories used
+#'   (`corrected_run`, `fit_run`, `input_store`).
+#' @export
+celladmix_read_correction_removal <- function(run, order = c("input", "store"),
+                                              parent_run = NULL, input_store = NULL) {
+  order <- match.arg(order)
+  if (inherits(run, "CellAdmixCorrection")) {
+    run <- run$run$path
+  }
+  .Call(
+    "_cellAdmixCore_celladmix_read_correction_removal",
+    normalizePath(as.character(run[[1]]), mustWork = FALSE),
+    if (is.null(parent_run)) "" else as.character(parent_run[[1]]),
+    if (is.null(input_store)) "" else as.character(input_store[[1]]),
+    order,
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
 #' @keywords internal
 #' @noRd
 .celladmix_info_logger <- function(verbose) {

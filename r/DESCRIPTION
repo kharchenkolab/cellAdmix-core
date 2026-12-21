@@ -1,7 +1,7 @@
 Package: cellAdmixCore
 Type: Package
 Title: R Bindings for the cellAdmix Core
-Version: 0.0.1
+Version: 0.1.0
 Authors@R: person("Peter", "Kharchenko", email = "peter.kharchenko@gmail.com", role = c("aut", "cre"))
 Description: R bindings for the C++ cellAdmix core: Xenium and tabular input
     preparation, cell clustering, persisted NMF fit runs, admixture scoring

@@ -11,6 +11,7 @@ CORE_SOURCES = \
 	../../src/domains.cpp \
 	../../src/graph.cpp \
 	../../src/input_store.cpp \
+	../../src/interface.cpp \
 	../../src/membrane.cpp \
 	../../src/ncv.cpp \
 	../../src/nmf_euclidean.cpp \

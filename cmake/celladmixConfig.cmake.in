@@ -1,0 +1,60 @@
+# CMake package of the cellAdmix core: find_package(celladmix CONFIG)
+# provides the target celladmix::core (the static core library with its
+# headers; the declared interface for other tools is
+# <celladmix/interface.hpp>).
+#
+# The dependencies of the library are found here the same way the build
+# found them (CellAdmixDependencies.cmake, installed next to this file);
+# CMAKE_PREFIX_PATH must make them visible. When one is missing, celladmix_FOUND
+# is set to FALSE with a message instead of stopping the configuration.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+find_dependency(ZLIB)
+
+set(_celladmix_saved_module_path "${CMAKE_MODULE_PATH}")
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+include(CellAdmixDependencies)
+set(CMAKE_MODULE_PATH "${_celladmix_saved_module_path}")
+unset(_celladmix_saved_module_path)
+
+# Find one dependency and make sure the target name recorded in the exported
+# library (the one the build used) exists, pointing to the target found here.
+macro(_celladmix_dependency recorded_target package_name)
+  if(NOT TARGET "${recorded_target}")
+    celladmix_find_dependency(${package_name} ${ARGN} NOT_FOUND_OK OUT_TARGET _celladmix_found_target)
+    if(NOT _celladmix_found_target)
+      set(celladmix_FOUND FALSE)
+      set(celladmix_NOT_FOUND_MESSAGE
+        "cellAdmix dependency ${package_name} was not found; add its prefix to CMAKE_PREFIX_PATH")
+      return()
+    endif()
+    if(NOT TARGET "${recorded_target}")
+      add_library("${recorded_target}" INTERFACE IMPORTED)
+      set_target_properties("${recorded_target}" PROPERTIES
+        INTERFACE_LINK_LIBRARIES "${_celladmix_found_target}")
+    endif()
+    unset(_celladmix_found_target)
+  endif()
+endmacro()
+
+_celladmix_dependency("@CELLADMIX_NLOHMANN_JSON_TARGET@" nlohmann_json
+  TARGETS nlohmann_json::nlohmann_json PKG_CONFIG_NAME nlohmann_json)
+_celladmix_dependency("@CELLADMIX_EIGEN_TARGET@" Eigen3
+  TARGETS Eigen3::Eigen PKG_CONFIG_NAME eigen3)
+_celladmix_dependency("@CELLADMIX_PARQUET_TARGET@" Parquet
+  TARGETS Parquet::parquet_shared Parquet::parquet_static Parquet::parquet PKG_CONFIG_NAME parquet)
+_celladmix_dependency("@CELLADMIX_ARROW_TARGET@" Arrow
+  TARGETS Arrow::arrow_shared Arrow::arrow_static Arrow::arrow PKG_CONFIG_NAME arrow)
+_celladmix_dependency("@CELLADMIX_TIFF_TARGET@" TIFF
+  TARGETS TIFF::TIFF PKG_CONFIG_NAME libtiff-4)
+_celladmix_dependency("@CELLADMIX_OPENJPEG_TARGET@" OpenJPEG
+  TARGETS OpenJPEG::OpenJPEG OpenJPEG::openjp2 openjp2 PKG_CONFIG_NAME libopenjp2 PREFER_PKG_CONFIG)
+
+if(NOT TARGET celladmix::core)
+  include("${CMAKE_CURRENT_LIST_DIR}/celladmixTargets.cmake")
+endif()
+
+check_required_components(celladmix)
