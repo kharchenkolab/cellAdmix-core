@@ -572,6 +572,21 @@ CellAdmixConsensusFit <- R6::R6Class(
 #' whose own evidence supports them (`sample_support`), as a report, never a
 #' gate.
 #'
+#' `rules()` vets the pooled rules with the native-factor check on the
+#' statistics of all samples stacked and, with `position_check = TRUE`, with
+#' the position check on the molecules of all samples together: per target
+#' type and factor the molecule counts of the samples are summed, the shares
+#' over the nucleus are taken over the summed molecules of the samples that
+#' carry nucleus-overlap flags, and the relative distance from the cell
+#' centroid is averaged over the factor's molecules of all samples
+#' (`position_stats(member = -1L)` returns that table for the runs' own
+#' labels or one member of the shared pool). The thresholds
+#' (`position_max_nuclear_ratio`, `position_min_relative_distance`,
+#' `position_min_molecules`) are those of a single sample's check, so one
+#' decision holds in every sample. `correct()` takes the same arguments and
+#' then applies the pooled position check to the rules it derives and to
+#' every member's rule set, each on that member's own labels.
+#'
 #' `correct()` applies the rules with a molecule-vote ensemble shared across
 #' samples: every ensemble member is scored in every sample, its evidence is
 #' pooled like the primary evidence, and one member rule set votes in every
@@ -644,7 +659,10 @@ CellAdmixCollectionScore <- R6::R6Class(
     rules = function(p_thresh = 0.1, adjust_p = FALSE, targets = NULL,
                      native_check = TRUE, native_median_thresh = 0.1,
                      native_expr_thresh = 0.05, native_outlier_min_frac = 0.1,
-                     neighbor_k = 15L) {
+                     neighbor_k = 15L, position_check = FALSE,
+                     position_max_nuclear_ratio = 0.9,
+                     position_min_relative_distance = 1.0,
+                     position_min_molecules = 2000L) {
       rules <- celladmix_bridge_rules(self$summary(), p_thresh = p_thresh,
         adjust_p = adjust_p, target_cell_types = targets)
       rules <- private$add_sample_support(rules, p_thresh = p_thresh)
@@ -653,7 +671,36 @@ CellAdmixCollectionScore <- R6::R6Class(
           median_thresh = native_median_thresh, expr_thresh = native_expr_thresh,
           outlier_min_frac = native_outlier_min_frac, neighbor_k = neighbor_k)
       }
+      if (isTRUE(position_check)) {
+        # The position check on the statistics of all samples together, so a
+        # rule is kept or vetoed alike in every sample.
+        rules <- private$pooled_position_check(rules,
+          position = list(max_nuclear_ratio = position_max_nuclear_ratio,
+            min_relative_distance = position_min_relative_distance,
+            min_molecules = position_min_molecules))
+      }
       rules
+    },
+
+    position_stats = function(member = -1L) {
+      # Positions of factor molecules within the cells of each type, over all
+      # samples together: one row per cell type and factor under the runs'
+      # own labels (member = -1) or one member of the shared pool, with the
+      # columns of the single-sample statistics. Molecule counts are summed
+      # over the samples; the shares over the nucleus are taken over the
+      # summed molecules of the samples that carry nucleus-overlap flags; the
+      # relative distance from the centroid is averaged over the factor's
+      # molecules of all samples.
+      fits <- self$consensus$fits
+      if (as.integer(member) >= 0L) {
+        # A member's statistics need its labels of every sample's molecules.
+        private$prepare_members()
+      }
+      per_sample <- lapply(names(fits), function(sample) {
+        .celladmix_position_stats(fits[[sample]],
+          self$sample_scores[[sample]]$annotation_vector(), member = as.integer(member))
+      })
+      .celladmix_pool_position_stats(per_sample)
     },
 
     plot_heatmap = function(..., p_thresh = 0.1, adjust_p = FALSE, native_check = TRUE) {
@@ -677,10 +724,27 @@ CellAdmixCollectionScore <- R6::R6Class(
 
     correct = function(rules = NULL, name = NULL, p_thresh = 0.1, adjust_p = FALSE,
                        targets = NULL, ensemble = NULL, vote = 0.3,
-                       apply_rules = c("everywhere", "where_present"), num_threads = NULL, ...) {
+                       apply_rules = c("everywhere", "where_present"), num_threads = NULL,
+                       position_check = FALSE, position_max_nuclear_ratio = 0.9,
+                       position_min_relative_distance = 1.0,
+                       position_min_molecules = 2000L, ...) {
       apply_rules <- match.arg(apply_rules, c("everywhere", "where_present"))
+      # With position_check, the pooled position check vets the rules derived
+      # here and every member's rule set, each on that member's own labels in
+      # all samples together.
+      position <- if (isTRUE(position_check)) {
+        list(max_nuclear_ratio = position_max_nuclear_ratio,
+          min_relative_distance = position_min_relative_distance,
+          min_molecules = position_min_molecules)
+      } else {
+        NULL
+      }
       if (is.null(rules)) {
-        rules <- self$rules(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets)
+        rules <- self$rules(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets,
+          position_check = isTRUE(position_check),
+          position_max_nuclear_ratio = position_max_nuclear_ratio,
+          position_min_relative_distance = position_min_relative_distance,
+          position_min_molecules = position_min_molecules)
       }
       kept <- rules
       if ("keep" %in% names(kept)) {
@@ -722,7 +786,7 @@ CellAdmixCollectionScore <- R6::R6Class(
           members <- members[seq_len(min(ensemble, length(members)))]
           member_rules <- private$pooled_member_rules(members, selected, kept,
             p_thresh = p_thresh, adjust_p = adjust_p, targets = targets,
-            num_threads = num_threads)
+            num_threads = num_threads, position = position)
         }
       }
       min_votes <- max(1L, as.integer(ceiling(vote * length(members))))
@@ -754,11 +818,15 @@ CellAdmixCollectionScore <- R6::R6Class(
         fit <- fits[[sample]]
         correction <- CellAdmixCorrection$new(name, fit, self$sample_scores[[sample]],
           corrected_runs[[sample]],
-          params = list(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets,
+          params = c(list(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets,
             ensemble = max(1L, length(members)),
             vote = if (length(members) > 1L) vote else NA_real_,
             pooled_members = !is.null(member_rules), apply_rules = apply_rules,
             rule_rows_applied = nrow(in_sample(sample)$rules)),
+            if (is.null(position)) list() else list(position_check = TRUE,
+              position_max_nuclear_ratio = position$max_nuclear_ratio,
+              position_min_relative_distance = position$min_relative_distance,
+              position_min_molecules = position$min_molecules)),
           rules = rules)
         fit$corrections_registry[[name]] <- correction
         correction$save_metadata()
@@ -879,11 +947,13 @@ CellAdmixCollectionScore <- R6::R6Class(
     # Per-member rule sets for the shared molecule-vote ensemble: each
     # member's summaries from every sample are pooled like the primary
     # summaries, thresholded, vetted by the pooled native-factor check on
-    # the member's own cell factor fractions, and restricted to the primary
-    # rules' source -> target pairs. Returns the stacked (factor, target)
-    # rows with their member indices and each member's kept pair set.
+    # the member's own cell factor fractions (and, with `position`, the
+    # thresholds of the position check, by the pooled position check on the
+    # member's own labels), and restricted to the primary rules'
+    # source -> target pairs. Returns the stacked (factor, target) rows with
+    # their member indices and each member's kept pair set.
     pooled_member_rules = function(members, selected, primary_rules, p_thresh,
-                                   adjust_p, targets, num_threads = NULL) {
+                                   adjust_p, targets, num_threads = NULL, position = NULL) {
       private$score_members(setdiff(members, selected), num_threads)
       pair_key <- function(df) paste(df$source_cell_type, df$target_cell_type, sep = "\r")
       restrict <- unique(pair_key(primary_rules))
@@ -903,7 +973,12 @@ CellAdmixCollectionScore <- R6::R6Class(
             adjust_p = adjust_p, target_cell_types = targets)
           rules_member <- private$pooled_native_check(rules_member,
             cell_factors_fn = function(fit) .celladmix_member_cell_factors(fit, member))
-          rules_member[is.na(rules_member$keep) | rules_member$keep, , drop = FALSE]
+          rules_member <- rules_member[is.na(rules_member$keep) | rules_member$keep, , drop = FALSE]
+          if (!is.null(position) && nrow(rules_member)) {
+            rules_member <- private$pooled_position_check(rules_member, position, member = member)
+            rules_member <- rules_member[is.na(rules_member$keep) | rules_member$keep, , drop = FALSE]
+          }
+          rules_member
         }
         if (nrow(rules_member)) {
           rules_member <- rules_member[pair_key(rules_member) %in% restrict, , drop = FALSE]
@@ -922,6 +997,17 @@ CellAdmixCollectionScore <- R6::R6Class(
           data.frame(factor = integer(0), target_cell_type = character(0), stringsAsFactors = FALSE),
         member = frame_members,
         pair_sets = pair_sets)
+    },
+
+    # The position check on the statistics of all samples together (the runs'
+    # own labels, or one member's).
+    pooled_position_check = function(rules, position, member = -1L) {
+      stats <- if (is.null(rules) || !nrow(rules)) NULL else self$position_stats(member = member)
+      .celladmix_apply_position_check(rules, fit = NULL,
+        max_nuclear_ratio = position$max_nuclear_ratio,
+        min_relative_distance = position$min_relative_distance,
+        min_molecules = position$min_molecules,
+        member = member, stats = stats)
     },
 
     pooled_native_check = function(rules, median_thresh = 0.1, expr_thresh = 0.05,
@@ -2244,6 +2330,86 @@ CellAdmixCollectionCleanupReport <- R6::R6Class(
 .celladmix_matrix_hash <- function(x) {
   bytes <- as.numeric(serialize(round(as.numeric(x), 5), NULL, ascii = FALSE))
   sprintf("%08x", as.integer(sum(bytes * ((seq_along(bytes) %% 251) + 1)) %% 2147483647))
+}
+
+# Pool per-sample position statistics (the tables of
+# .celladmix_position_stats, one per sample, in sample order) into one table
+# per cell type and factor. Molecule counts are summed. The shares over the
+# nucleus are ratios of summed counts over the samples that carry
+# nucleus-overlap flags: for the factor over the samples in which the type
+# carries it, for the type over all samples with cells of the type. The
+# relative distance is the mean over samples weighted by the factor's
+# molecule count. Sums of products are accumulated in sample order, so the
+# pooled values do not depend on how a language sums a vector.
+.celladmix_pool_position_stats <- function(frames) {
+  columns <- c("cell_type", "factor", "n_molecules", "nuclear_fraction",
+    "type_n_molecules", "type_nuclear_fraction", "relative_distance")
+  flagged <- vapply(frames, function(f) isTRUE(attr(f, "has_overlaps_nucleus")), logical(1))
+  fold <- function(values) Reduce(`+`, as.numeric(values), 0)
+  type_total <- new.env(parent = emptyenv())
+  rows <- list()
+  for (s in seq_along(frames)) {
+    frame <- frames[[s]]
+    if (is.null(frame) || !nrow(frame)) next
+    frame <- frame[, columns, drop = FALSE]
+    frame$cell_type <- as.character(frame$cell_type)
+    first <- !duplicated(frame$cell_type)
+    for (i in which(first)) {
+      type <- frame$cell_type[[i]]
+      total <- if (exists(type, envir = type_total, inherits = FALSE)) {
+        get(type, envir = type_total)
+      } else {
+        c(n = 0, nuclear = 0, nuclear_n = 0)
+      }
+      type_n <- as.numeric(frame$type_n_molecules[[i]])
+      share <- as.numeric(frame$type_nuclear_fraction[[i]])
+      total[["n"]] <- total[["n"]] + type_n
+      if (flagged[[s]] && is.finite(share)) {
+        total[["nuclear"]] <- total[["nuclear"]] + round(share * type_n)
+        total[["nuclear_n"]] <- total[["nuclear_n"]] + type_n
+      }
+      assign(type, total, envir = type_total)
+    }
+    frame$flagged <- flagged[[s]]
+    rows[[length(rows) + 1L]] <- frame
+  }
+  if (!length(rows)) {
+    out <- data.frame(cell_type = character(0), factor = integer(0), n_molecules = numeric(0),
+      nuclear_fraction = numeric(0), type_n_molecules = numeric(0),
+      type_nuclear_fraction = numeric(0), relative_distance = numeric(0), stringsAsFactors = FALSE)
+    attr(out, "has_overlaps_nucleus") <- any(flagged)
+    return(out)
+  }
+  stacked <- do.call(rbind, rows)
+  key <- paste(stacked$cell_type, as.integer(stacked$factor), sep = "\r")
+  groups <- split(seq_len(nrow(stacked)), factor(key, levels = unique(key)))
+  pooled <- do.call(rbind, lapply(groups, function(idx) {
+    part <- stacked[idx, , drop = FALSE]
+    n <- as.numeric(part$n_molecules)
+    type <- part$cell_type[[1]]
+    total <- get(type, envir = type_total)
+    over <- part$flagged & is.finite(part$nuclear_fraction)
+    far <- is.finite(part$relative_distance)
+    data.frame(
+      cell_type = type,
+      factor = as.integer(part$factor[[1]]),
+      n_molecules = fold(n),
+      nuclear_fraction = if (any(over)) {
+        fold(round(part$nuclear_fraction[over] * n[over])) / fold(n[over])
+      } else NA_real_,
+      type_n_molecules = total[["n"]],
+      type_nuclear_fraction = if (total[["nuclear_n"]] > 0) {
+        total[["nuclear"]] / total[["nuclear_n"]]
+      } else NA_real_,
+      relative_distance = if (any(far)) {
+        fold(part$relative_distance[far] * n[far]) / fold(n[far])
+      } else NA_real_,
+      stringsAsFactors = FALSE)
+  }))
+  pooled <- pooled[order(pooled$cell_type, pooled$factor, method = "radix"), , drop = FALSE]
+  rownames(pooled) <- NULL
+  attr(pooled, "has_overlaps_nucleus") <- any(flagged)
+  pooled
 }
 
 # Pool per-sample score summaries into one summary per target/source/factor:

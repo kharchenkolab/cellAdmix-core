@@ -153,6 +153,24 @@ runs on the pooled rules. Source exposure is computed within each sample
 and the per-cell statistics are stacked, so neighborhoods never cross
 samples.
 
+The position check (`position_check = TRUE` in `rules()` and `correct()`,
+off by default; see [scoring_methods.md](scoring_methods.md#position-check))
+is pooled in the same way, so that a rule is kept or vetoed alike in every
+sample. Its statistics are those of all samples together: for the
+molecules of a factor in the cells of a target type, the molecule counts
+of the samples are summed, the share over the nucleus is taken over the
+summed molecules of the samples that carry nucleus-overlap flags (for the
+factor and for all molecules of the type), and the relative distance from
+the cell centroid is averaged over the factor's molecules of all samples.
+Distances stay within each sample: a molecule is compared with the other
+molecules of its own cell. The thresholds are those of a single sample
+(`position_max_nuclear_ratio`, `position_min_relative_distance`,
+`position_min_molecules`), with the minimum number of molecules counted
+over all samples, so a factor too sparse to verify in one section can be
+verified on the collection. `score$position_stats(member = -1)` returns
+the pooled table for the runs' own labels or for one member of the shared
+pool.
+
 ### Rules on programs a sample lacks
 
 Every molecule of every sample is labeled with the shared program that
@@ -195,9 +213,10 @@ the primary rules would leave it to vary by sample. Every member of the
 shared pool is therefore scored in every sample with the primary method
 and parameters, and its summaries are pooled exactly like the primary
 ones. Its rule set is derived once, vetted by the pooled native-factor
-check on the member's own cell factor fractions, and restricted to the
-primary rules' source → target pairs; that one member rule set votes in
-every sample. The vote threshold is the same as for a single sample, and
+check on the member's own cell factor fractions (and, with
+`position_check = TRUE`, by the pooled position check on the member's own
+labels), and restricted to the primary rules' source → target pairs; that
+one member rule set votes in every sample. The vote threshold is the same as for a single sample, and
 the returned rules carry `support`, the fraction of members keeping each
 pair.
 
@@ -206,10 +225,13 @@ sample's molecules with every member of the pool (once per run, then
 reused), scoring every member in every sample, and the vote in each
 sample. `num_threads` on `correct()` sets the total number of threads
 these steps use; by default it is the `CELLADMIX_NUM_THREADS` environment
-variable, or else the number of available cores. Each concurrent vote
-holds one sample's molecule table in memory, so a smaller value also
-bounds memory use. The audit runs per sample, with a pooled per-pair
-table and per-sample cleanup verification.
+variable, or else the number of available cores. No step holds a
+sample's molecule table: labeling reads the molecules in blocks, scoring
+reads the molecules of the cells it samples, and the vote keeps one bit
+per molecule, so the memory in use grows with the number of concurrent
+jobs rather than with the size of the samples, and a smaller value also
+bounds it. The audit runs per sample, with a pooled per-pair table and
+per-sample cleanup verification.
 
 ## Diagnostics
 

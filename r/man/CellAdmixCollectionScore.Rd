@@ -13,6 +13,21 @@ whose own evidence supports them (\code{sample_support}), as a report, never a
 gate.
 }
 \details{
+\code{rules()} vets the pooled rules with the native-factor check on the
+statistics of all samples stacked and, with \code{position_check = TRUE}, with
+the position check on the molecules of all samples together: per target
+type and factor the molecule counts of the samples are summed, the shares
+over the nucleus are taken over the summed molecules of the samples that
+carry nucleus-overlap flags, and the relative distance from the cell
+centroid is averaged over the factor's molecules of all samples
+(\code{position_stats(member = -1L)} returns that table for the runs' own
+labels or one member of the shared pool). The thresholds
+(\code{position_max_nuclear_ratio}, \code{position_min_relative_distance},
+\code{position_min_molecules}) are those of a single sample's check, so one
+decision holds in every sample. \code{correct()} takes the same arguments and
+then applies the pooled position check to the rules it derives and to
+every member's rule set, each on that member's own labels.
+
 \code{correct()} applies the rules with a molecule-vote ensemble shared across
 samples: every ensemble member is scored in every sample, its evidence is
 pooled like the primary evidence, and one member rule set votes in every

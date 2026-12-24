@@ -430,13 +430,17 @@ rules = score.rules()             # pooled evidence, sample_support per rule
 correction = score.correct(rules=rules)
 counts, genes, cells = correction.counts(sample="rep1")
 score.correct(rules=rules, apply_rules="where_present")  # cohorts: skip rules on programs a sample lacks
+score.correct(position_check=True)  # pooled position check on the rules and on every member
 ```
 
 The consensus factorization pools the factors of every restart of every
 sample, clusters them into programs, takes the per-gene median
 of each program as its shared profile, and projects every sample onto the
 shared profiles; scoring pools the per-sample evidence into one rule set
-with per-sample support; correction votes with one ensemble of restarts
+with per-sample support, vetted by the native-factor check and, with
+`position_check=True`, by the position check on the molecules of all
+samples together (`score.position_stats()` gives the pooled statistics);
+correction votes with one ensemble of restarts
 shared by all samples, applying every rule in every sample unless
 `apply_rules="where_present"` confines each rule to the samples whose own
 restarts carry its program; the audit runs per sample. Per-factor recurrence and stability

@@ -49,7 +49,7 @@ An optional second veto (`position_check = TRUE` / `position_check=True` in `rul
 - `over_nucleus`: share over the nucleus (`overlaps_nucleus`) at least `position_max_nuclear_ratio` (0.9) times the share of all molecules of T; skipped when the run has no nucleus flags.
 - `not_at_edge`: mean of (distance from the cell centroid / mean distance of all molecules of the same cell) at most `position_min_relative_distance` (1.0).
 
-Evidence columns: `position_n_molecules`, `position_nuclear_fraction`, `position_type_nuclear_fraction`, `position_nuclear_ratio`, `position_relative_distance`. The two checks veto independently (`keep` is the conjunction; `native_check` is unchanged). Code: `.celladmix_apply_position_check` (`r/R/score.R`), `apply_position_check` and `factor_position_stats` (`python/src/celladmix/_score_utils.py`). The multi-sample collection's pooled rules do not offer it.
+Evidence columns: `position_n_molecules`, `position_nuclear_fraction`, `position_type_nuclear_fraction`, `position_nuclear_ratio`, `position_relative_distance`. The two checks veto independently (`keep` is the conjunction; `native_check` is unchanged). Code: `.celladmix_apply_position_check` (`r/R/score.R`), `apply_position_check` and `factor_position_stats` (`python/src/celladmix/_score_utils.py`). The multi-sample collection applies the same check to its pooled rules on the statistics of all samples together (`celladmix-multisample`).
 
 ## Molecule-vote ensemble correction
 

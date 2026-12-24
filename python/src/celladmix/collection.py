@@ -485,7 +485,19 @@ class CellAdmixCollectionScore:
     def rules(self, *, p_thresh: float = 0.1, adjust_p: bool = False, targets=None,
               native_check: bool = True, native_median_thresh: float = 0.1,
               native_expr_thresh: float = 0.05, native_outlier_min_frac: float = 0.1,
-              neighbor_k: int = 15) -> pd.DataFrame:
+              neighbor_k: int = 15, position_check: bool = False,
+              position_max_nuclear_ratio: float = 0.9,
+              position_min_relative_distance: float = 1.0,
+              position_min_molecules: int = 2000) -> pd.DataFrame:
+        """Pooled removal rules with the fraction of samples supporting each.
+
+        The native-factor check runs on the statistics of all samples
+        stacked. With ``position_check``, each rule is also tested by where
+        the factor's molecules lie within the target cells of all samples
+        together (the single-sample check of ``CellAdmixScore.rules`` on
+        molecule counts summed and positions averaged over the samples), so
+        one decision holds in every sample.
+        """
         from ._score_utils import rules_from_annotation
 
         if self.summary.empty:
@@ -503,6 +515,11 @@ class CellAdmixCollectionScore:
             else:
                 rules = self._pooled_native_check(rules, native_median_thresh, native_expr_thresh,
                                                   native_outlier_min_frac, neighbor_k)
+        if position_check:
+            rules = self._pooled_position_check(
+                rules, max_nuclear_ratio=position_max_nuclear_ratio,
+                min_relative_distance=position_min_relative_distance,
+                min_molecules=position_min_molecules)
         return rules
 
     def plot_heatmap(self, *, p_thresh: float = 0.1, adjust_p: bool = False,
@@ -526,7 +543,10 @@ class CellAdmixCollectionScore:
     def correct(self, rules=None, *, name: Optional[str] = None, p_thresh: float = 0.1,
                 adjust_p: bool = False, targets=None, ensemble: Optional[int] = None,
                 vote: float = 0.3, apply_rules: str = "everywhere",
-                num_threads: Optional[int] = None):
+                num_threads: Optional[int] = None, position_check: bool = False,
+                position_max_nuclear_ratio: float = 0.9,
+                position_min_relative_distance: float = 1.0,
+                position_min_molecules: int = 2000):
         """Apply the pooled rules to every sample.
 
         The molecule-vote ensemble is shared across samples: the member pool
@@ -547,6 +567,11 @@ class CellAdmixCollectionScore:
         thread budget given the threads each job uses; ``num_threads`` sets
         the budget (default: the ``CELLADMIX_NUM_THREADS`` environment
         variable, or else the number of available cores).
+
+        ``position_check`` and its thresholds are those of :meth:`rules`;
+        the pooled position check then vets the primary rules (when they are
+        derived here) and every member's rule set, each on that member's own
+        labels in all samples together.
         """
         import math
 
@@ -554,8 +579,16 @@ class CellAdmixCollectionScore:
 
         if apply_rules not in ("everywhere", "where_present"):
             raise ValueError("apply_rules must be 'everywhere' or 'where_present'")
+        position = (dict(max_nuclear_ratio=position_max_nuclear_ratio,
+                         min_relative_distance=position_min_relative_distance,
+                         min_molecules=position_min_molecules)
+                    if position_check else None)
         if rules is None:
-            rules = self.rules(p_thresh=p_thresh, adjust_p=adjust_p, targets=targets)
+            rules = self.rules(p_thresh=p_thresh, adjust_p=adjust_p, targets=targets,
+                               position_check=position_check,
+                               position_max_nuclear_ratio=position_max_nuclear_ratio,
+                               position_min_relative_distance=position_min_relative_distance,
+                               position_min_molecules=position_min_molecules)
         rules = rules.copy()
         kept = rules
         if "keep" in getattr(kept, "columns", ()):
@@ -589,7 +622,7 @@ class CellAdmixCollectionScore:
                 members = members[: min(ensemble, len(members))]
                 member_rules = self._pooled_member_rules(members, selected, kept, p_thresh=p_thresh,
                                                          adjust_p=adjust_p, targets=targets,
-                                                         num_threads=num_threads)
+                                                         num_threads=num_threads, position=position)
         min_votes = max(1, math.ceil(vote * len(members))) if members else 1
         # The rule rows applied in a sample: all of them, or only those whose
         # program the sample's own restarts carry.
@@ -710,12 +743,14 @@ class CellAdmixCollectionScore:
                   workers=_parallel_workers(num_threads, self._threads_per_sample(), len(jobs)))
 
     def _pooled_member_rules(self, members, selected, primary_rules, *, p_thresh, adjust_p, targets,
-                             num_threads: Optional[int] = None) -> dict:
+                             num_threads: Optional[int] = None, position: Optional[dict] = None) -> dict:
         """Per-member rule sets for the shared molecule-vote ensemble: each
         member's summaries from every sample are pooled like the primary
         summaries, thresholded, vetted by the pooled native-factor check on
-        the member's own cell factor fractions, and restricted to the primary
-        rules' source -> target pairs."""
+        the member's own cell factor fractions (and, with ``position``, the
+        thresholds of the position check, by the pooled position check on
+        the member's own labels), and restricted to the primary rules'
+        source -> target pairs."""
         from ._score_utils import rules_from_annotation, score_annotation
 
         self._score_members([m for m in members if m != selected], num_threads)
@@ -741,6 +776,9 @@ class CellAdmixCollectionScore:
                         member_df = self._pooled_native_check(
                             member_df, 0.1, 0.05, 0.1, 15,
                             cell_factors_fn=lambda fit, m=member: self._member_cell_factors(fit, m))
+                        member_df = member_df[member_df["keep"].fillna(True).astype(bool)]
+                    if position is not None and len(member_df):
+                        member_df = self._pooled_position_check(member_df, member=int(member), **position)
                         member_df = member_df[member_df["keep"].fillna(True).astype(bool)]
             if len(member_df):
                 keys = list(zip(member_df["source_cell_type"].astype(str), member_df["target_cell_type"].astype(str)))
@@ -773,6 +811,38 @@ class CellAdmixCollectionScore:
         rules["sample_support"] = support
         rules["samples_significant"] = names
         return rules
+
+    def position_stats(self, member: int = -1) -> pd.DataFrame:
+        """Positions of factor molecules within the cells of each type, over
+        all samples together.
+
+        One row per cell type and factor under the runs' own labels
+        (``member=-1``) or one member of the shared pool, with the columns
+        of the single-sample statistics. Molecule counts are summed over the
+        samples; the shares over the nucleus are taken over the summed
+        molecules of the samples that carry nucleus-overlap flags; the
+        relative distance from the centroid is averaged over the factor's
+        molecules of all samples.
+        """
+        from ._score_utils import factor_position_stats
+
+        if int(member) >= 0:
+            # A member's statistics need its labels of every sample's molecules.
+            self._prepare_members()
+        return _pool_position_stats([
+            factor_position_stats(fit, member=int(member)) for fit in self.consensus.fits.values()
+        ])
+
+    def _pooled_position_check(self, rules, *, max_nuclear_ratio, min_relative_distance, min_molecules,
+                               member: int = -1):
+        """The position check on the statistics of all samples together, so a
+        rule is kept or vetoed alike in every sample."""
+        from ._score_utils import apply_position_check
+
+        stats = pd.DataFrame() if rules.empty else self.position_stats(member=member)
+        return apply_position_check(rules, None, max_nuclear_ratio=max_nuclear_ratio,
+                                    min_relative_distance=min_relative_distance,
+                                    min_molecules=min_molecules, member=member, stats=stats)
 
     def _pooled_native_check(self, rules, median_thresh, expr_thresh, outlier_min_frac, neighbor_k,
                              cell_factors_fn=None):
@@ -2001,6 +2071,69 @@ def _matrix_hash(frame: pd.DataFrame) -> str:
     # computations of the same consensus does not change the id.
     values = np.round(frame.to_numpy(dtype=float), 5)
     return hashlib.sha1(values.tobytes()).hexdigest()[:8]
+
+
+def _pool_position_stats(frames) -> pd.DataFrame:
+    """Pool per-sample position statistics (the tables of
+    ``factor_position_stats``, one per sample, in sample order) into one
+    table per cell type and factor.
+
+    Molecule counts are summed. The shares over the nucleus are ratios of
+    summed counts over the samples that carry nucleus-overlap flags: for
+    the factor over the samples in which the type carries it, for the type
+    over all samples with cells of the type. The relative distance is the
+    mean over samples weighted by the factor's molecule count. Sums of
+    products are accumulated in sample order, so the pooled values do not
+    depend on how a library sums an array.
+    """
+    columns = ["cell_type", "factor", "n_molecules", "nuclear_fraction",
+               "type_n_molecules", "type_nuclear_fraction", "relative_distance"]
+    any_flagged = False
+    type_total: dict = {}
+    pooled: dict = {}
+    for frame in frames:
+        if frame is None:
+            continue
+        flagged = bool(frame.attrs.get("has_overlaps_nucleus",
+                                       len(frame) > 0 and frame["nuclear_fraction"].notna().any()))
+        any_flagged = any_flagged or flagged
+        seen = set()
+        for row in frame[columns].itertuples(index=False):
+            cell_type, factor, n = str(row.cell_type), int(row.factor), float(row.n_molecules)
+            if cell_type not in seen:
+                seen.add(cell_type)
+                total = type_total.setdefault(cell_type, {"n": 0.0, "nuclear": 0.0, "nuclear_n": 0.0})
+                type_n, share = float(row.type_n_molecules), float(row.type_nuclear_fraction)
+                total["n"] += type_n
+                if flagged and np.isfinite(share):
+                    total["nuclear"] += float(np.round(share * type_n))
+                    total["nuclear_n"] += type_n
+            entry = pooled.setdefault((cell_type, factor), {
+                "n": 0.0, "nuclear": 0.0, "nuclear_n": 0.0, "distance": 0.0, "distance_n": 0.0})
+            entry["n"] += n
+            share, distance = float(row.nuclear_fraction), float(row.relative_distance)
+            if flagged and np.isfinite(share):
+                entry["nuclear"] += float(np.round(share * n))
+                entry["nuclear_n"] += n
+            if np.isfinite(distance):
+                entry["distance"] += distance * n
+                entry["distance_n"] += n
+    rows = []
+    for (cell_type, factor) in sorted(pooled):
+        entry, total = pooled[(cell_type, factor)], type_total[cell_type]
+        rows.append({
+            "cell_type": cell_type,
+            "factor": factor,
+            "n_molecules": entry["n"],
+            "nuclear_fraction": entry["nuclear"] / entry["nuclear_n"] if entry["nuclear_n"] > 0 else np.nan,
+            "type_n_molecules": total["n"],
+            "type_nuclear_fraction": total["nuclear"] / total["nuclear_n"] if total["nuclear_n"] > 0 else np.nan,
+            "relative_distance": entry["distance"] / entry["distance_n"] if entry["distance_n"] > 0 else np.nan,
+        })
+    out = pd.DataFrame(rows, columns=columns)
+    out["factor"] = out["factor"].astype(int)
+    out.attrs["has_overlaps_nucleus"] = any_flagged
+    return out
 
 
 def _pool_score_summaries(summaries: pd.DataFrame) -> pd.DataFrame:
