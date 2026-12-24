@@ -103,6 +103,14 @@ Two candidate discovery modes are implemented:
 For each ordered candidate pair, bridge scoring constructs a local spatial kNN
 index from the molecules in both cells.
 
+`cell_center` candidates are chosen from quantities per cell: the number of
+molecules of the cell, the mean position of its molecules, and the largest
+distance of one of its molecules from that position. At most
+`candidate_pairs_per_type_pair` pairs are kept per ordered pair of cell types,
+and the score reads the molecules of the cells of those pairs only (see
+[Memory Use and Run Size](#memory-use-and-run-size)). `molecule_global`
+candidates need the nearest neighbors of every molecule of the run.
+
 ### Per-Pair Formula
 
 For ordered pair $(a,b)$ and factor $f$, the target factor count is:
@@ -216,7 +224,10 @@ where $c_a$ and $c_b$ are cell centroids, $r_a$ and $r_b$ are estimated cell
 radii, and $h$ is the halo distance.
 
 Candidates are grouped by ordered target/source cell type and capped by
-`candidate_pairs_per_type_pair`.
+`candidate_pairs_per_type_pair`. They are chosen from quantities per cell
+(number of molecules, centroid, radius); the score then reads the molecules
+of the target cells of the chosen pairs only, and the source cell of a pair
+enters through its centroid.
 
 ### Image Preprocessing
 
@@ -751,10 +762,57 @@ Cell centroids are those recorded for the cells of the run.
 
 In the ensemble correction each member's rules are vetted with the
 positions of that member's own labels, as for the native-factor check.
-The position statistics are computed by streaming the molecules once per
-labeling and are kept in the run's `scores` directory
-(`position_stats_own.parquet`, `position_stats_m<k>.parquet`), so repeated
-calls with the same cell-type assignment reuse them.
+The position statistics of the run's own labels and of every ensemble
+member with labels on disk are computed in one pass over the molecules and
+are kept in the run's `scores` directory (`position_stats_own.parquet`,
+`position_stats_m<k>.parquet`), so repeated calls with the same cell-type
+assignment reuse them.
+
+## Memory Use and Run Size
+
+Scoring, the rule checks and the ensemble correction work on the molecules
+of a fitted run without holding all of them in memory. The molecule table of
+the run is read in row groups, which are decoded on the dataset's threads,
+and molecule rows and counts are 64-bit numbers, so these steps set no limit
+on the number of molecules of a run. Their results are those a single table
+of all molecules gives. Each step holds the following.
+
+- **Member labels of the ensemble.** The molecules are read, projected and
+  smoothed in blocks of about four million, for all members that still need
+  labels in one pass over the run, and the labels are written as they are
+  computed.
+- **Bridge and membrane scores.** The candidate pairs are chosen from a table
+  with one row per cell (number of molecules, first and last row of the
+  cell's molecules, mean molecule position, largest distance of a molecule
+  from the centroid), which takes one or two passes over the molecule
+  coordinates and is kept in the run's `scores` directory
+  (`cell_molecule_summary.parquet`) for the scores of all ensemble members.
+  Only the row groups that hold molecules of the sampled cells are then
+  read: the cells of the candidate pairs and, for the bridge score, the
+  replacement source cells its null draws. Their number is bounded by the
+  candidate limit per pair of cell types and the number of such pairs, not
+  by the size of the run. The bridge score also counts the molecules per
+  cell and factor of the labeling it scores, in one pass over the labels.
+- **Position statistics and cell factor fractions.** Sums per cell type and
+  factor, or per cell and factor, accumulated while the molecules are read.
+- **Correction.** One bit per molecule and a bounded buffer of output rows.
+
+A table of all molecules of the run in memory is still used by bridge
+scoring with `candidate_mode = "molecule_global"`, by a score restricted
+with `analysis_crop` or `analysis_bbox` (which loads the molecules that pass
+the filter), by coherence scoring, by the accessors that return molecule
+tables, and by the correction that realizes the count-level removal of the
+generative model. Such a table holds at most 2^31 - 1 molecules; on a
+larger run these calls stop with an error that names the limit. The
+generative model started from a fit's factors (`init`) reads the run's
+whole molecule table once, without that limit but with memory in
+proportion to it.
+
+The fit reads the input store in blocks of cells and trains on a sample of
+neighborhoods, but it numbers the rows of the store's molecule table in 32
+bits when it draws that sample: an input store with more than 2^31 - 1
+molecule rows is refused with an error, and such a section is fitted in
+parts (`cell_filter`).
 
 ## Strengths and Weaknesses
 

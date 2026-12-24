@@ -7,7 +7,12 @@ and returns a dataset object.
 
 The R layer keeps small cell-level state in memory, such as annotations and
 metadata. Large molecule tables and fitted run artifacts are handled by the C++
-core through file-backed stores.
+core through file-backed stores. The core reads the molecules of a run in
+blocks: scoring loads the molecules of the cells it samples, and the
+ensemble correction labels, scores and votes without a table of all
+molecules, so a whole section goes through the same calls as a small region
+(see [Memory Use and Run Size](scoring_methods.md#memory-use-and-run-size)
+for what each step holds and for the calls that still need all molecules).
 
 See [install.md](install.md) for R package installation and system
 dependencies.

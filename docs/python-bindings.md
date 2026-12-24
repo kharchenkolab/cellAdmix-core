@@ -36,7 +36,13 @@ counts, genes, cells = correction.counts()
 
 `CellAdmix()` validates configuration and owns an on-disk output/cache
 directory. The full molecule table is not loaded into Python memory. Fitting,
-scoring, and correction call the C++ core through pybind11.
+scoring, and correction call the C++ core through pybind11. The core reads
+the molecules of a run in blocks: scoring loads the molecules of the cells
+it samples, and the ensemble correction labels, scores and votes without a
+table of all molecules, so a whole section goes through the same calls as a
+small region (see
+[Memory Use and Run Size](scoring_methods.md#memory-use-and-run-size) for
+what each step holds and for the calls that still need all molecules).
 
 An Atera output directory is passed in place of the Xenium bundle. Its Zarr
 stores are written once as Xenium-layout tables under `out/atera_xenium`

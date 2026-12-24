@@ -3,7 +3,7 @@ name: celladmix-scoring-and-correction
 description: How cellAdmix scores factors for admixture evidence (bridge, membrane, coherence, factor sources), derives and thresholds removal rules, applies the native-factor check, and corrects molecules by the molecule-vote ensemble; how to read the resulting tables. Use when tuning, interpreting, or modifying scoring or correction.
 ---
 
-Use this skill when choosing a scoring method, interpreting a score summary or a rule table, deciding why a rule was vetoed, tuning the ensemble vote, or changing the scoring and correction code. The authoritative definitions with formulas are in `docs/scoring_methods.md`; the code is `src/bridge.cpp`, `src/membrane.cpp`, `src/coherence.cpp`, `src/pipeline.cpp` (`apply_removal_rule`), `src/run_store.cpp` (ensemble labels and voting), `r/R/api.R` (`celladmix_score_*`, `celladmix_*_rules`), `r/R/score.R` (`.celladmix_apply_native_check`, ensemble member rules), `python/src/celladmix/score.py`, `python/src/celladmix/_score_utils.py`.
+Use this skill when choosing a scoring method, interpreting a score summary or a rule table, deciding why a rule was vetoed, tuning the ensemble vote, or changing the scoring and correction code. The authoritative definitions with formulas are in `docs/scoring_methods.md`; the code is `src/bridge.cpp`, `src/membrane.cpp`, `src/coherence.cpp`, `src/run_scoring.cpp` (scores of a run on the molecules of the sampled cells), `src/run_stream.cpp` (row-group passes: cell summary, member labels by blocks, position accumulators), `src/pipeline.cpp` (`apply_removal_rule`), `src/run_store.cpp` (ensemble labels, position statistics and voting), `r/R/api.R` (`celladmix_score_*`, `celladmix_*_rules`), `r/R/score.R` (`.celladmix_apply_native_check`, ensemble member rules), `python/src/celladmix/score.py`, `python/src/celladmix/_score_utils.py`.
 
 ## What scoring asks
 
@@ -43,7 +43,7 @@ Evidence columns: `native_distant_n`, `native_exposed_n`, `native_distant_median
 
 ## Position check
 
-An optional second veto (`position_check = TRUE` / `position_check=True` in `rules()` and `correct()`, off by default) for samples with rich intracellular structure, such as whole-transcriptome panels, where factors of intracellular compartments (transcripts retained in the nucleus, nuclear parts of cell-type programs) are called as admixture and pass the native-factor check in types where they are rare. Admixed molecules lie toward the edge of the target cell and are depleted over its nucleus; compartment factors show the opposite. For the molecules of factor f in cells of type T (`factor_position_stats` in `src/run_store.cpp`, streamed per labeling and cached as `scores/position_stats_own.parquet` / `position_stats_m<k>.parquet`, keyed by the cell-type assignment and the molecule and label files), a rule is flagged `keep = FALSE` with the reason in `position_check`:
+An optional second veto (`position_check = TRUE` / `position_check=True` in `rules()` and `correct()`, off by default) for samples with rich intracellular structure, such as whole-transcriptome panels, where factors of intracellular compartments (transcripts retained in the nucleus, nuclear parts of cell-type programs) are called as admixture and pass the native-factor check in types where they are rare. Admixed molecules lie toward the edge of the target cell and are depleted over its nucleus; compartment factors show the opposite. For the molecules of factor f in cells of type T (`factor_position_stats` in `src/run_store.cpp`, one pass over the molecules for the run's own labels and every member with labels on disk, cached as `scores/position_stats_own.parquet` / `position_stats_m<k>.parquet`, keyed by the cell-type assignment and the molecule and label files), a rule is flagged `keep = FALSE` with the reason in `position_check`:
 
 - `too_few_molecules`: fewer than `position_min_molecules` (2000) factor molecules in T; unverifiable.
 - `over_nucleus`: share over the nucleus (`overlaps_nucleus`) at least `position_max_nuclear_ratio` (0.9) times the share of all molecules of T; skipped when the run has no nucleus flags.
@@ -55,12 +55,16 @@ Evidence columns: `position_n_molecules`, `position_nuclear_fraction`, `position
 
 `score$correct(rules = NULL, ensemble = NULL, vote = 0.3, name = NULL, ...)`:
 
-1. Members are the fit's NMF restarts (the `ensemble_h.parquet` pool), the selected restart first, up to `ensemble` (default 10). Each member's molecule labels are computed once by projection and within-cell smoothing and cached as `ensemble_labels_m<k>.parquet` (`ensure_ensemble_labels` in the core).
+1. Members are the fit's NMF restarts (the `ensemble_h.parquet` pool), the selected restart first, up to `ensemble` (default 10). Each member's molecule labels are computed once by projection and within-cell smoothing, block by block for all members in one pass over the run, and cached as `ensemble_labels_m<k>.parquet` (`ensure_ensemble_labels` in the core).
 2. Each member is scored with the same method and parameters (`ensemble_member = k`), its rules derived at the same `p_thresh`, and vetted by its own native-factor check on its own cell factor fractions (and, with `position_check`, by the position check on its own labels). When `rules` is passed explicitly, every member is restricted to those source/target pairs.
 3. A molecule is removed when at least `min_votes = ceil(vote * n_members)` members remove it (default 3 of 10). `ensemble = 1`, a single-restart fit, or a run without a stored pool gives the single-fit correction with a message.
 4. The returned rules carry `support`, the fraction of members that kept each source/target pair; `correction$ensemble()` reports `members`, `min_votes`, `n_removed`, and the vote histogram.
 
 Single-fit corrections are seed-dependent (two seeds share about half their removed molecules); the vote removes that dependence and its threshold is a sensitivity/specificity dial: lower `vote` removes more, higher `vote` protects more (`docs/audit.md`, Figure 3). Majority voting discards genuine cleanup because the factor structure that cleans a given pair arises in a minority of restarts.
+
+## Memory and run size
+
+Member labeling, bridge (`cell_center`) and membrane scoring, the position statistics, cell factor fractions and the correction read `molecules.parquet` by row groups with 64-bit rows and hold per-cell tables, one block, or the molecules of the sampled cells; results equal those from one table of all molecules (`docs/scoring_methods.md`, Memory Use and Run Size). A table of all molecules (at most 2^31 - 1, error above) is still loaded for `molecule_global` bridge candidates, crop- or region-filtered scores, coherence scoring, molecule-table accessors and `realize_run`; the fit refuses input stores above 2^31 - 1 molecule rows.
 
 ## Reading the outputs
 
