@@ -699,6 +699,39 @@ void require_same_rows(const ParquetFileInfo& labels, const ParquetFileInfo& mol
 
 }  // namespace
 
+int run_labeling_max_label(
+    const std::string& run_path_or_dir,
+    int ensemble_member,
+    int num_threads) {
+  const RunManifest manifest = read_run_manifest(run_path_or_dir);
+  const ParquetFileInfo molecules(manifest.paths.molecules_parquet);
+  std::unique_ptr<ParquetFileInfo> label_file;
+  if (ensemble_member >= 0) {
+    label_file = std::make_unique<ParquetFileInfo>(labeling_path(run_path_or_dir, manifest, ensemble_member));
+    require_same_rows(*label_file, molecules);
+  }
+  const ParquetFileInfo& file = label_file ? *label_file : molecules;
+  const int column = file.column(label_file ? "label" : "factor_label");
+  const int threads = std::max(1, num_threads);
+  // One reader per thread on the one file.
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+  int largest = -1;
+  ordered_parallel<int>(
+      file.layout.num_groups(), threads,
+      [&](int worker, int group) {
+        auto& reader = readers[static_cast<std::size_t>(worker)];
+        if (!reader) reader = file.open();
+        const auto table = read_row_group(*reader, group, {column});
+        std::vector<int> labels;
+        copy_numeric(table->column(0), labels);
+        int group_largest = -1;
+        for (const int label : labels) group_largest = std::max(group_largest, label);
+        return group_largest;
+      },
+      [&](int, int& group_largest) { largest = std::max(largest, group_largest); });
+  return largest;
+}
+
 RunCellFactorCounts run_cell_factor_counts(
     const std::string& run_path_or_dir,
     int ensemble_member,

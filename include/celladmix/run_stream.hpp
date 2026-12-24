@@ -135,6 +135,15 @@ struct RunCellFactorCounts {
   std::vector<std::int64_t> cell_molecules;  // all molecules of the cell
 };
 
+// The largest factor label of any molecule under the run's own labels
+// (ensemble_member < 0) or a member's persisted labels: one pass over the
+// label column, decoded on num_threads threads. -1 for a run without
+// molecules or with labels below zero only.
+int run_labeling_max_label(
+    const std::string& run_path_or_dir,
+    int ensemble_member = -1,
+    int num_threads = 1);
+
 // Molecules per cell and factor label under the run's own labels
 // (ensemble_member < 0) or a member's persisted labels. Labels below zero
 // count toward the cell's molecules only.

@@ -1430,3 +1430,61 @@ TEST_CASE("The end of a label block is the same when the scan is resumed") {
     }
   }
 }
+
+TEST_CASE("A labeling with labels below zero only is refused by the membrane test on sampled cells as on all molecules") {
+  const auto& f = stream_fixture();
+  const auto dir = fresh_run_copy("celladmix_stream_negative_labels");
+  const std::string run = dir.string();
+  REQUIRE(ensure_ensemble_labels(run, 2) == 4);
+  const auto cells = load_run_cells(run);
+  MembraneImageOptions image;
+  image.image_path = f.image.string();
+  image.pixel_size = f.pixel_size;
+  MembraneTestOptions options;
+  options.min_factor_molecules = 1;
+  options.min_pairs = 1;
+  options.num_threads = 2;
+  const int row_group = read_run_manifest(run).storage_options.parquet_row_group_size;
+
+  // The largest label of each labeling is that of its labels read whole.
+  for (const int member : {-1, 0, 2}) {
+    RunLoadOptions load;
+    load.ensemble_member = member;
+    const auto labels = load_run_bridge_data(run, load).labels;
+    for (const int threads : {1, 3}) {
+      REQUIRE(run_labeling_max_label(run, member, threads) == *std::max_element(labels.begin(), labels.end()));
+    }
+  }
+
+  // Member 1 with every label below zero.
+  const auto n = read_labels(ensemble_labels_parquet_path(run, 1)).size();
+  write_label_file(ensemble_labels_parquet_path(run, 1), std::vector<int>(n, -1), row_group);
+  REQUIRE(run_labeling_max_label(run, 1, 2) == -1);
+  RunLoadOptions load;
+  load.ensemble_member = 1;
+  const auto on_all = thrown_message([&] { whole_table_membrane(run, cells, 1, image, options); });
+  const auto on_sampled = thrown_message([&] { score_membrane_run(run, cells, load, image, options); });
+  REQUIRE(on_all == "Membrane scoring requires non-negative factor labels");
+  REQUIRE(on_sampled == on_all);
+
+  // Member 2, whose labels do not reach the last factor of the run once the
+  // largest label is replaced: the number of factors follows the labels on
+  // both paths, and the scores are equal.
+  {
+    auto labels = read_labels(ensemble_labels_parquet_path(run, 2));
+    const int largest = *std::max_element(labels.begin(), labels.end());
+    REQUIRE(largest > 0);
+    for (auto& label : labels) {
+      if (label == largest) label = 0;
+    }
+    write_label_file(ensemble_labels_parquet_path(run, 2), labels, row_group);
+    REQUIRE(run_labeling_max_label(run, 2, 2) < largest);
+    RunLoadOptions member_load;
+    member_load.ensemble_member = 2;
+    const auto want = whole_table_membrane(run, cells, 2, image, options);
+    REQUIRE(!want.pair_scores.empty());
+    REQUIRE(same_membrane(score_membrane_run(run, cells, member_load, image, options), want));
+  }
+  std::filesystem::remove_all(dir);
+}
+

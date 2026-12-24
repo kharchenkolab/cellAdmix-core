@@ -126,8 +126,10 @@ MembraneTestResult run_membrane_test(
 // Cell-level quantities of every cell of a molecule table, as the membrane
 // test derives them from all molecules: the number of molecules, the
 // centroid the test uses (that of the cell table), and the largest distance
-// in x and y of a molecule from it. n_factors bounds the factor labels from
-// above (the number of factors of the run).
+// in x and y of a molecule from it. n_factors is the largest factor label of
+// the labeling plus one, as the test on a table of all molecules takes it
+// from the labels; a labeling without a label of zero or more gives 0 and
+// is refused by both.
 struct MembraneCellSummary {
   std::vector<std::int64_t> cell_molecules;
   std::vector<double> centroid_x;

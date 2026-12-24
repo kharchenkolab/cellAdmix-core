@@ -97,7 +97,10 @@ MembraneTestResult score_membrane_run(
     summary.centroid_z = with_radius.mean_z;
     summary.radius = with_radius.mean_radius;
   }
-  summary.n_factors = static_cast<int>(read_run_manifest(run_path_or_dir).n_factors);
+  // The number of factors is the largest label of the labeling plus one, as
+  // on a table of all molecules; a labeling with labels below zero only
+  // gives none, which the test refuses there and here.
+  summary.n_factors = run_labeling_max_label(run_path_or_dir, load.ensemble_member, threads) + 1;
   const auto loader = make_run_cell_molecule_loader(
       run_path_or_dir, cell_summary, load.ensemble_member, threads);
   return run_membrane_test(cells, summary, loader, image_options, options);
