@@ -257,10 +257,14 @@ CellAdmixDataset <- R6::R6Class(
       ann_vec <- ann$labels
       store <- self$ensure_store(required = "counts", store_mode = "counts",
         verbose = FALSE)
-      raw <- .celladmix_collect_input_store_counts(store$path)
-      counts <- .celladmix_sparse_counts_from_raw(raw)
-      cells <- data.frame(cell_id = raw$cells, x = raw$cell_x,
-        y = raw$cell_y, stringsAsFactors = FALSE)
+      # the counts of the store are held in the core, where the audit takes
+      # its sums (R/counts.R)
+      threads <- suppressWarnings(as.integer(self$num_threads %||% 1L))
+      if (length(threads) != 1L || is.na(threads) || threads < 1L) threads <- 1L
+      counts <- .celladmix_store_core_counts(store$path, threads, matrix_source = function()
+        .celladmix_sparse_counts_from_raw(.celladmix_collect_input_store_counts(store$path)))
+      cells <- data.frame(cell_id = counts$cells, x = counts$cell_x,
+        y = counts$cell_y, stringsAsFactors = FALSE)
       .celladmix_audit_from_data(counts = counts, cells = cells,
         annotation = ann_vec, ...)
     },
