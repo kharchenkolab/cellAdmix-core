@@ -40,6 +40,7 @@
 #include "celladmix/ncv.hpp"
 #include "celladmix/nmf_kl.hpp"
 #include "celladmix/pipeline_common.hpp"
+#include "celladmix/run_stream.hpp"
 #include "celladmix/version.hpp"
 #include "celladmix/workflow.hpp"
 
@@ -65,6 +66,14 @@ NmfRunDiagnostics nmf_diagnostics_from_fit(const SparseNmfResult& fit) {
 // Persisted run I/O for molecules, cells, factors, manifests, and cropped reloads.
 
 namespace {
+
+// Named in the error raised when a loader of all molecules of a run meets
+// more molecules than one table holds.
+constexpr const char* kWholeTableStep =
+    "Loading the molecules of the run into one table (membrane scoring and bridge "
+    "scoring with cell_center candidates read only the molecules of the cells they "
+    "sample; a crop or region filter, molecule_global bridge candidates, coherence "
+    "scoring and molecule-level tables load them all)";
 
 // Unwrap an Arrow result and attach context to any error.
 template <class T>
@@ -1751,74 +1760,11 @@ BridgeRunData load_run_bridge_data(const std::string& path_or_dir, const RunLoad
           ? member_labels.label_for(static_cast<std::int64_t>(obs_view.value(i)))
           : label_view.int_value(i));
     }
+    require_molecule_table_capacity(
+        static_cast<std::int64_t>(out.transcripts.x.size()), kWholeTableStep);
   }
 
   out.transcripts.cells = out.cells.cell_ids;
-  return out;
-}
-
-// Load only coordinates, integer indices, and labels for member labeling.
-LabelingRunData load_run_labeling_data(const std::string& path_or_dir) {
-  LabelingRunData out;
-  out.manifest = read_run_manifest(path_or_dir);
-  const auto cells = load_run_cells(path_or_dir);
-
-  auto input = arrow_unwrap(
-      arrow::io::ReadableFile::Open(out.manifest.paths.molecules_parquet),
-      "Open molecules parquet");
-  parquet::arrow::FileReaderBuilder builder;
-  arrow_check(builder.Open(input), "Open molecules reader");
-  auto reader = arrow_unwrap(builder.Build(), "Build molecules reader");
-  std::shared_ptr<arrow::Schema> schema;
-  arrow_check(reader->GetSchema(&schema), "Get molecules schema");
-
-  const std::vector<int> projected = {
-      find_column_index(schema, "x"),
-      find_column_index(schema, "y"),
-      find_column_index(schema, "z"),
-      find_column_index(schema, "gene_idx"),
-      find_column_index(schema, "cell_idx"),
-      find_column_index(schema, "factor_label"),
-  };
-  std::vector<int> row_groups(static_cast<std::size_t>(reader->num_row_groups()));
-  std::iota(row_groups.begin(), row_groups.end(), 0);
-  auto batch_reader = arrow_unwrap(
-      reader->GetRecordBatchReader(row_groups, projected),
-      "Get labeling molecule record batch reader");
-
-  const std::size_t n_rows = static_cast<std::size_t>(out.manifest.n_transcripts);
-  out.transcripts.x.reserve(n_rows);
-  out.transcripts.y.reserve(n_rows);
-  out.transcripts.z.reserve(n_rows);
-  out.transcripts.gene_index.reserve(n_rows);
-  out.transcripts.cell_index.reserve(n_rows);
-  out.labels.reserve(n_rows);
-
-  std::shared_ptr<arrow::RecordBatch> batch;
-  while (true) {
-    arrow_check(batch_reader->ReadNext(&batch), "Read labeling molecule record batch");
-    if (!batch) {
-      break;
-    }
-    int col = 0;
-    NumericArrayView x_view(batch->column(col++));
-    NumericArrayView y_view(batch->column(col++));
-    NumericArrayView z_view(batch->column(col++));
-    NumericArrayView gene_view(batch->column(col++));
-    NumericArrayView cell_view(batch->column(col++));
-    NumericArrayView label_view(batch->column(col++));
-    for (int64_t i = 0; i < batch->num_rows(); ++i) {
-      out.transcripts.x.push_back(x_view.value(i));
-      out.transcripts.y.push_back(y_view.value(i));
-      out.transcripts.z.push_back(z_view.value(i));
-      out.transcripts.gene_index.push_back(gene_view.int_value(i));
-      out.transcripts.cell_index.push_back(cell_view.int_value(i));
-      out.labels.push_back(label_view.int_value(i));
-    }
-  }
-
-  out.transcripts.genes = out.manifest.genes;
-  out.transcripts.cells = cells.cell_ids;
   return out;
 }
 
@@ -2085,6 +2031,8 @@ RunData load_run_data(const std::string& path_or_dir, const RunLoadOptions& opti
       source_gene_indices.push_back(gene_idx);
       source_cell_indices.push_back(cell_idx);
     }
+    require_molecule_table_capacity(
+        static_cast<std::int64_t>(out.transcripts.x.size()), kWholeTableStep);
   }
 
   if (options.ensemble_member >= 0) {
@@ -4164,182 +4112,127 @@ FactorPositionStats factor_position_stats(
   // Cache: one file per labeling, valid for the same cell types and the same
   // molecule and label files.
   const bool member = options.ensemble_member >= 0;
-  const std::string label_path = member
-      ? ensemble_labels_parquet_path(run_path_or_dir, options.ensemble_member)
-      : manifest.paths.molecules_parquet;
-  if (member && !std::filesystem::exists(label_path)) {
+  if (member && !std::filesystem::exists(
+          ensemble_labels_parquet_path(run_path_or_dir, options.ensemble_member))) {
     throw std::runtime_error(
         "ensemble member " + std::to_string(options.ensemble_member) +
         " has no persisted labels; run ensure_ensemble_labels first");
   }
   std::vector<std::string> key_parts = cells.cell_ids;
   key_parts.insert(key_parts.end(), types.begin(), types.end());
-  const std::string key = std::string(kPositionStatsFormat) + "|member=" +
-      std::to_string(options.ensemble_member) + "|types=" +
-      std::to_string(fnv1a_strings(key_parts)) + "|molecules=" +
-      file_identity(manifest.paths.molecules_parquet) + "|cells=" +
-      file_identity(manifest.paths.cells_parquet) + "|labels=" + file_identity(label_path);
-  const std::string cache_path =
-      factor_position_stats_cache_path(run_path_or_dir, options.ensemble_member);
+  const std::string types_key = std::to_string(fnv1a_strings(key_parts));
+  auto key_of = [&](int labeling) {
+    const std::string label_path = labeling >= 0
+        ? ensemble_labels_parquet_path(run_path_or_dir, labeling)
+        : manifest.paths.molecules_parquet;
+    return std::string(kPositionStatsFormat) + "|member=" +
+        std::to_string(labeling) + "|types=" + types_key + "|molecules=" +
+        file_identity(manifest.paths.molecules_parquet) + "|cells=" +
+        file_identity(manifest.paths.cells_parquet) + "|labels=" + file_identity(label_path);
+  };
   if (options.use_cache) {
-    if (auto cached = read_position_stats_cache(cache_path, key)) return *cached;
+    if (auto cached = read_position_stats_cache(
+            factor_position_stats_cache_path(run_path_or_dir, options.ensemble_member),
+            key_of(options.ensemble_member))) {
+      return *cached;
+    }
   }
 
-  auto reader = open_parquet_file_reader(manifest.paths.molecules_parquet);
-  reader->set_use_threads(true);
-  std::shared_ptr<arrow::Schema> schema;
-  arrow_check(reader->GetSchema(&schema), "Get molecules schema");
-  const int n_row_groups = reader->num_row_groups();
-  const std::int64_t n_rows = reader->parquet_reader()->metadata()->num_rows();
-  const bool has_nucleus = has_column(schema, "overlaps_nucleus");
+  // The pass over the molecules costs mostly the reading of their
+  // coordinates, so with the cache in use it also covers every other
+  // labeling of the run (its own labels and each member with labels on disk)
+  // whose cached table is missing or out of date: checking the rules of all
+  // ensemble members then takes one pass instead of one per member.
+  std::vector<int> labelings = {options.ensemble_member};
+  if (options.use_cache) {
+    std::vector<int> others;
+    if (member) others.push_back(-1);
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(resolve_run_dir(run_path_or_dir), ec)) {
+      const std::string name = entry.path().filename().string();
+      const std::string prefix = "ensemble_labels_m";
+      const std::string suffix = ".parquet";
+      if (name.size() <= prefix.size() + suffix.size() ||
+          name.compare(0, prefix.size(), prefix) != 0 ||
+          name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        continue;
+      }
+      const std::string digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+      if (digits.empty() || digits.size() > 9 ||
+          !std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        continue;
+      }
+      const int other = std::stoi(digits);
+      if (other != options.ensemble_member) others.push_back(other);
+    }
+    std::sort(others.begin(), others.end());
+    for (const int other : others) {
+      if (!read_position_stats_cache(
+              factor_position_stats_cache_path(run_path_or_dir, other), key_of(other))) {
+        labelings.push_back(other);
+      }
+    }
+  }
 
-  // Pass 1: each cell's mean distance of its molecules from its centroid, and
-  // each type's share of molecules over the nucleus.
-  std::vector<double> cell_distance_sum(n_cells, 0.0);
-  std::vector<std::int64_t> cell_n(n_cells, 0);
+  // Per cell: its molecules, those over the nucleus, and the mean distance
+  // of its molecules from its centroid (the cell summary of the molecule
+  // table); per type the sums of the first two.
+  RunCellSummaryOptions summary_options;
+  summary_options.num_threads = std::max(1, options.num_threads);
+  summary_options.use_cache = options.use_cache;
+  const RunCellSummary summary = run_cell_summary(run_path_or_dir, summary_options);
+  const bool has_nucleus = summary.has_overlaps_nucleus;
   const std::size_t n_types = type_names.size();
   std::vector<std::int64_t> type_n(n_types, 0);
   std::vector<std::int64_t> type_nuclear(n_types, 0);
-  std::vector<int> projected = {
-      find_column_index(schema, "cell_idx"),
-      find_column_index(schema, "x"),
-      find_column_index(schema, "y"),
-  };
-  if (has_nucleus) projected.push_back(find_column_index(schema, "overlaps_nucleus"));
-  auto distance = [&](int cell, double x, double y) {
-    const double dx = x - cells.centroid_x[static_cast<std::size_t>(cell)];
-    const double dy = y - cells.centroid_y[static_cast<std::size_t>(cell)];
-    return std::sqrt(dx * dx + dy * dy);
-  };
-  auto check_cell = [&](int cell) {
-    if (cell < 0 || cell >= static_cast<int>(n_cells)) {
-      throw std::runtime_error("cell_idx out of range in molecules.parquet");
-    }
-  };
-  for (int rg = 0; rg < n_row_groups; ++rg) {
-    auto batches = arrow_unwrap(
-        reader->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
-    std::shared_ptr<arrow::RecordBatch> batch;
-    while (true) {
-      arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
-      if (!batch) break;
-      NumericArrayView cell_view(batch->column(0));
-      NumericArrayView x_view(batch->column(1));
-      NumericArrayView y_view(batch->column(2));
-      std::shared_ptr<arrow::Array> nucleus_array;
-      if (has_nucleus) nucleus_array = batch->column(3);
-      NumericArrayView nucleus_view(nucleus_array);
-      for (std::int64_t i = 0; i < batch->num_rows(); ++i) {
-        const int cell = cell_view.int_value(i);
-        check_cell(cell);
-        cell_distance_sum[static_cast<std::size_t>(cell)] += distance(cell, x_view.value(i), y_view.value(i));
-        cell_n[static_cast<std::size_t>(cell)] += 1;
-        const int code = cell_code[static_cast<std::size_t>(cell)];
-        if (code < 0) continue;
-        type_n[static_cast<std::size_t>(code)] += 1;
-        if (has_nucleus && nucleus_view.int_value(i) > 0) type_nuclear[static_cast<std::size_t>(code)] += 1;
-      }
-    }
-  }
-  std::vector<double> cell_mean_distance(n_cells, 0.0);
   for (std::size_t c = 0; c < n_cells; ++c) {
-    if (cell_n[c] > 0) cell_mean_distance[c] = cell_distance_sum[c] / static_cast<double>(cell_n[c]);
+    const int code = cell_code[c];
+    if (code < 0) continue;
+    type_n[static_cast<std::size_t>(code)] += summary.cell_molecules[c];
+    type_nuclear[static_cast<std::size_t>(code)] += summary.cell_nuclear[c];
   }
-  cell_distance_sum = {};
-  cell_n = {};
 
-  // Pass 2: per (type, factor label) the molecule count, the count over the
-  // nucleus, and the sum of distances relative to the cell's mean distance.
-  struct Accumulator {
-    std::int64_t n = 0;
-    std::int64_t nuclear = 0;
-    std::int64_t n_relative = 0;
-    double relative_sum = 0.0;
-  };
-  std::vector<std::vector<Accumulator>> acc(n_types);
-  std::unique_ptr<IntColumnStream> label_stream;
-  projected = {
-      find_column_index(schema, "cell_idx"),
-      find_column_index(schema, "x"),
-      find_column_index(schema, "y"),
-  };
-  if (has_nucleus) projected.push_back(find_column_index(schema, "overlaps_nucleus"));
-  int label_col = -1;
-  if (member) {
-    label_stream = std::make_unique<IntColumnStream>(label_path, "label");
-    if (label_stream->num_rows() != n_rows) {
-      throw std::runtime_error("ensemble member labels do not match molecules.parquet row count");
-    }
-  } else {
-    label_col = static_cast<int>(projected.size());
-    projected.push_back(find_column_index(schema, "factor_label"));
-  }
-  std::vector<int> member_labels;
-  for (int rg = 0; rg < n_row_groups; ++rg) {
-    auto batches = arrow_unwrap(
-        reader->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
-    std::shared_ptr<arrow::RecordBatch> batch;
-    while (true) {
-      arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
-      if (!batch) break;
-      const std::int64_t n = batch->num_rows();
-      NumericArrayView cell_view(batch->column(0));
-      NumericArrayView x_view(batch->column(1));
-      NumericArrayView y_view(batch->column(2));
-      std::shared_ptr<arrow::Array> nucleus_array;
-      std::shared_ptr<arrow::Array> label_array;
-      if (has_nucleus) nucleus_array = batch->column(3);
-      if (label_col >= 0) label_array = batch->column(label_col);
-      NumericArrayView nucleus_view(nucleus_array);
-      NumericArrayView label_view(label_array);
-      if (label_stream) label_stream->read(n, member_labels);
-      for (std::int64_t i = 0; i < n; ++i) {
-        const int cell = cell_view.int_value(i);
-        const int code = cell_code[static_cast<std::size_t>(cell)];
-        if (code < 0) continue;
-        const int label = label_stream ? member_labels[static_cast<std::size_t>(i)] : label_view.int_value(i);
-        if (label < 0) continue;
-        auto& row = acc[static_cast<std::size_t>(code)];
-        if (static_cast<std::size_t>(label) >= row.size()) row.resize(static_cast<std::size_t>(label) + 1);
-        auto& a = row[static_cast<std::size_t>(label)];
-        a.n += 1;
-        if (has_nucleus && nucleus_view.int_value(i) > 0) a.nuclear += 1;
-        const double mean = cell_mean_distance[static_cast<std::size_t>(cell)];
-        if (mean > 0.0) {
-          a.relative_sum += distance(cell, x_view.value(i), y_view.value(i)) / mean;
-          a.n_relative += 1;
-        }
+  // Per (type, factor label) the molecule count, the count over the nucleus,
+  // and the sum of distances relative to the cell's mean distance, for all
+  // labelings in one pass over the molecules.
+  const auto accumulated = accumulate_factor_positions(
+      run_path_or_dir, summary, cell_code, static_cast<int>(n_types), labelings,
+      std::max(1, options.num_threads));
+
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  FactorPositionStats requested;
+  for (std::size_t l = 0; l < labelings.size(); ++l) {
+    const auto& acc = accumulated[l];
+    FactorPositionStats out;
+    out.has_overlaps_nucleus = has_nucleus;
+    for (std::size_t t = 0; t < n_types; ++t) {
+      for (std::size_t f = 0; f < acc[t].size(); ++f) {
+        const auto& a = acc[t][f];
+        if (a.n == 0) continue;
+        out.cell_type.push_back(type_names[t]);
+        out.factor.push_back(static_cast<int>(f));
+        out.n_molecules.push_back(a.n);
+        out.nuclear_fraction.push_back(
+            has_nucleus ? static_cast<double>(a.nuclear) / static_cast<double>(a.n) : nan);
+        out.type_n_molecules.push_back(type_n[t]);
+        out.type_nuclear_fraction.push_back(
+            has_nucleus && type_n[t] > 0
+                ? static_cast<double>(type_nuclear[t]) / static_cast<double>(type_n[t])
+                : nan);
+        out.relative_distance.push_back(
+            a.n_relative > 0 ? a.relative_sum / static_cast<double>(a.n_relative) : nan);
       }
     }
-  }
-
-  FactorPositionStats out;
-  out.has_overlaps_nucleus = has_nucleus;
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-  for (std::size_t t = 0; t < n_types; ++t) {
-    for (std::size_t f = 0; f < acc[t].size(); ++f) {
-      const auto& a = acc[t][f];
-      if (a.n == 0) continue;
-      out.cell_type.push_back(type_names[t]);
-      out.factor.push_back(static_cast<int>(f));
-      out.n_molecules.push_back(a.n);
-      out.nuclear_fraction.push_back(
-          has_nucleus ? static_cast<double>(a.nuclear) / static_cast<double>(a.n) : nan);
-      out.type_n_molecules.push_back(type_n[t]);
-      out.type_nuclear_fraction.push_back(
-          has_nucleus && type_n[t] > 0
-              ? static_cast<double>(type_nuclear[t]) / static_cast<double>(type_n[t])
-              : nan);
-      out.relative_distance.push_back(
-          a.n_relative > 0 ? a.relative_sum / static_cast<double>(a.n_relative) : nan);
+    if (options.use_cache) {
+      const std::string cache_path = factor_position_stats_cache_path(run_path_or_dir, labelings[l]);
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::path(cache_path).parent_path(), ec);
+      write_position_stats_cache(
+          cache_path, key_of(labelings[l]), out, manifest.storage_options.parquet_row_group_size);
     }
+    if (l == 0) requested = std::move(out);
   }
-  if (options.use_cache) {
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(cache_path).parent_path(), ec);
-    write_position_stats_cache(cache_path, key, out, manifest.storage_options.parquet_row_group_size);
-  }
-  return out;
+  return requested;
 }
 
 // --- Ensemble member pool (per-restart factorizations and labelings) ---
@@ -4556,20 +4449,10 @@ int ensure_ensemble_labels(
     return n_members;
   }
 
-  const auto run = load_run_labeling_data(run_path_or_dir);
-  const auto& opts = run.manifest.pipeline_options;
-  NcvOptions ncv_options;
-  ncv_options.k = opts.ncv_k + 1;
-  ncv_options.include_self = true;
-  ncv_options.within_cell = true;
-  const std::string molecule_scoring = resolve_molecule_scoring(opts);
-  NcvFeatureTransform transform;
-  transform.mode = opts.nmf_variant;
-  transform.gene_weights = run.manifest.nmf_gene_weights;
-  transform.target_row_sum = run.manifest.nmf_transform_target_row_sum;
-  const int threads = std::max(1, num_threads);
-  const int selected = run.manifest.nmf_diagnostics.selected_run;
-
+  // The run's own labels are those of the selected restart; the other
+  // members are projected and smoothed. Molecules are read and labeled block
+  // by block (run_stream.cpp), all pending members in one pass.
+  const int selected = read_run_manifest(run_path_or_dir).nmf_diagnostics.selected_run;
   std::vector<int> pending;
   for (const int m : wanted) {
     if (m != selected &&
@@ -4577,80 +4460,10 @@ int ensure_ensemble_labels(
       pending.push_back(m);
     }
   }
-
-  // Members are assigned chunk by chunk: projection scores for the whole run
-  // at once would need n_molecules x rank doubles, which is both too large
-  // and overflows int indexing on 5K-panel datasets. Run rows are written
-  // cell-contiguously and both projection and smoothing operate per cell, so
-  // chunking on cell boundaries reproduces the unchunked labels.
-  const std::size_t n_rows = run.transcripts.size();
-  std::vector<std::pair<std::size_t, std::size_t>> chunks;
-  const std::size_t target_rows = std::size_t(4) * 1024 * 1024;
-  std::size_t chunk_start = 0;
-  while (chunk_start < n_rows) {
-    std::size_t chunk_end = std::min(n_rows, chunk_start + target_rows);
-    while (chunk_end > 0 && chunk_end < n_rows &&
-           run.transcripts.cell_index[chunk_end] ==
-               run.transcripts.cell_index[chunk_end - 1]) {
-      ++chunk_end;
-    }
-    chunks.emplace_back(chunk_start, chunk_end);
-    chunk_start = chunk_end;
-  }
-
-  std::vector<std::vector<int>> computed(pending.size());
-  for (auto& labels : computed) {
-    labels.resize(n_rows);
-  }
-  const bool has_z = run.transcripts.z.size() == n_rows;
-  for (const auto& [row_start, row_end] : chunks) {
-    TranscriptTable local;
-    local.genes = run.transcripts.genes;
-    local.cells = run.transcripts.cells;
-    local.x.assign(run.transcripts.x.begin() + row_start,
-        run.transcripts.x.begin() + row_end);
-    local.y.assign(run.transcripts.y.begin() + row_start,
-        run.transcripts.y.begin() + row_end);
-    if (has_z) {
-      local.z.assign(run.transcripts.z.begin() + row_start,
-          run.transcripts.z.begin() + row_end);
-    }
-    local.gene_index.assign(run.transcripts.gene_index.begin() + row_start,
-        run.transcripts.gene_index.begin() + row_end);
-    local.cell_index.assign(run.transcripts.cell_index.begin() + row_start,
-        run.transcripts.cell_index.begin() + row_end);
-    // The smoothing graphs depend only on coordinates, so they are shared
-    // across the chunk's members instead of being rebuilt per member.
-    const CellGraphs cell_graphs = build_cell_graphs(local, opts.graph_k, threads);
-    for (std::size_t p = 0; p < pending.size(); ++p) {
-      const auto& member_h = pool[static_cast<std::size_t>(pending[p])];
-      const DenseMatrix scores = molecule_scoring == "gene_loadings"
-          ? project_gene_loadings_to_factors(local, member_h, ncv_options, threads)
-          : is_weighted_ls_variant(opts.nmf_variant)
-              ? project_ncv_to_factors(local, member_h, ncv_options, threads)
-              : project_ncv_to_factors_kl(
-                    local, member_h, ncv_options, threads, 10, 1e-4, 1e-10, transform);
-      const auto labels = assign_factors_per_cell(
-          local, scores, cell_graphs, opts.same_label_ratio, 20, threads);
-      std::copy(labels.begin(), labels.end(), computed[p].begin() + row_start);
-    }
-  }
-
-  const auto write_member = [&](int member, const std::vector<int>& labels) {
-    const auto table_out = arrow::Table::Make(
-        arrow::schema({arrow::field("label", arrow::int32())}),
-        {build_int32_array(labels)});
-    write_parquet_table(
-        table_out,
-        std::filesystem::path(ensemble_labels_parquet_path(run_path_or_dir, member)),
-        run.manifest.storage_options.parquet_row_group_size);
-  };
-  if (!std::filesystem::exists(ensemble_labels_parquet_path(run_path_or_dir, selected))) {
-    write_member(selected, run.labels);
-  }
-  for (std::size_t p = 0; p < pending.size(); ++p) {
-    write_member(pending[p], computed[p]);
-  }
+  const bool write_selected =
+      !std::filesystem::exists(ensemble_labels_parquet_path(run_path_or_dir, selected));
+  write_ensemble_member_labels(
+      run_path_or_dir, pool, pending, selected, write_selected, std::max(1, num_threads));
   return n_members;
 }
 
@@ -4691,37 +4504,27 @@ EnsembleMemberLabels load_ensemble_member_labels(
 
 DenseMatrix ensemble_member_cell_fractions(
     const std::string& run_path_or_dir,
-    int member) {
+    int member,
+    int num_threads) {
   const auto manifest = read_run_manifest(run_path_or_dir);
-  const auto labels = read_int32_parquet_column(
-      ensemble_labels_parquet_path(run_path_or_dir, member), "label");
-  const auto cell_idx = read_int32_parquet_column(
-      manifest.paths.molecules_parquet, "cell_idx");
-  if (labels.size() != cell_idx.size()) {
+  if (!std::filesystem::exists(ensemble_labels_parquet_path(run_path_or_dir, member))) {
     throw std::runtime_error(
-        "ensemble member labels do not match molecules.parquet row count");
+        "ensemble member " + std::to_string(member) +
+        " has no persisted labels; run ensure_ensemble_labels first");
   }
-  const auto cells = load_run_cells(run_path_or_dir);
-  const int n_cells = static_cast<int>(cells.size());
   const int rank = static_cast<int>(manifest.n_factors);
+  // Molecules per cell and label, counted row group by row group; labels
+  // outside the run's factors count toward the cell's total only.
+  const auto counted = run_cell_factor_counts(run_path_or_dir, member, num_threads, rank);
+  const int n_cells = counted.n_cells;
   DenseMatrix out(n_cells, rank, 0.0);
-  std::vector<double> totals(static_cast<std::size_t>(n_cells), 0.0);
-  for (std::size_t i = 0; i < labels.size(); ++i) {
-    const int cell = cell_idx[i];
-    if (cell < 0 || cell >= n_cells) {
-      continue;
-    }
-    totals[static_cast<std::size_t>(cell)] += 1.0;
-    const int factor = labels[i];
-    if (factor >= 0 && factor < rank) {
-      out(cell, factor) += 1.0;
-    }
-  }
   for (int cell = 0; cell < n_cells; ++cell) {
-    const double total = totals[static_cast<std::size_t>(cell)];
+    const double total = static_cast<double>(counted.cell_molecules[static_cast<std::size_t>(cell)]);
     if (total <= 0.0) continue;
     for (int factor = 0; factor < rank; ++factor) {
-      out(cell, factor) /= total;
+      out(cell, factor) = static_cast<double>(
+          counted.counts[static_cast<std::size_t>(cell) * static_cast<std::size_t>(counted.n_factors) +
+                         static_cast<std::size_t>(factor)]) / total;
     }
   }
   return out;

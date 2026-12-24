@@ -146,17 +146,6 @@ struct BridgeRunData {
   std::vector<int> labels;
 };
 
-// Minimal run subset for ensemble member labeling: coordinates and integer
-// gene/cell indices only — no per-molecule strings, obs ids, or margins.
-struct LabelingRunData {
-  RunManifest manifest;
-  TranscriptTable transcripts;
-  std::vector<int> labels;
-};
-
-// Load only the columns needed to project and smooth member labels.
-LabelingRunData load_run_labeling_data(const std::string& path_or_dir);
-
 // Minimal run subset needed to rebuild sampled-training NCV report sidecars.
 struct TrainingRunData {
   RunManifest manifest;
@@ -495,6 +484,8 @@ struct FactorPositionOptions {
   std::vector<std::string> annotation_labels;
   // Reuse and write the table cached in the run's scores directory.
   bool use_cache = true;
+  // Threads that decode the row groups of the molecule file.
+  int num_threads = 1;
 };
 
 // Per (cell type, factor) statistics of the molecules labeled with the
@@ -522,6 +513,9 @@ struct FactorPositionStats {
 // label file) in row groups; cell centroids are those of cells.parquet. The
 // table is cached per labeling under the run's scores directory with a key
 // built from the cell types in use and the molecule, cell and label files.
+// With the cache in use, the pass over the molecules also computes and
+// caches the tables of the run's other labelings (its own labels and every
+// member with persisted labels) that are not cached yet.
 FactorPositionStats factor_position_stats(
     const std::string& run_path_or_dir,
     const FactorPositionOptions& options = {});
@@ -553,7 +547,10 @@ std::vector<DenseMatrix> load_ensemble_h(const std::string& run_path_or_dir);
 int ensemble_member_count(const std::string& run_path_or_dir);
 
 // Compute (or reuse) molecule labels for restarts in the member pool and
-// persist them aligned row-for-row with molecules.parquet. Members are taken
+// persist them aligned row-for-row with molecules.parquet. The molecules are
+// read, projected and smoothed in blocks of about four million rows, all
+// pending members per block, and the labels are written as they are
+// computed, so memory does not grow with the size of the run. Members are taken
 // in the order the ensemble correction uses them: the selected restart
 // first, then the others by index; max_members limits the work to the first
 // max_members of that order (0 or less: every member). Returns the size of
@@ -577,6 +574,7 @@ EnsembleMemberLabels load_ensemble_member_labels(
 // follow cells.parquet order, columns are factors.
 DenseMatrix ensemble_member_cell_fractions(
     const std::string& run_path_or_dir,
-    int member);
+    int member,
+    int num_threads = 1);
 
 }  // namespace celladmix
