@@ -36,11 +36,13 @@ CellGeneCounts to_cell_gene_counts(const CellCountMatrix& counts) {
   out.genes = counts.genes;
   out.cell_x = counts.cells.centroid_x;
   out.cell_y = counts.cells.centroid_y;
-  out.indptr = counts.indptr;
-  if (out.indptr.empty()) out.indptr.assign(out.cell_ids.size() + 1, 0);
-  if (out.indptr.size() != out.cell_ids.size() + 1) {
+  std::vector<std::int64_t> indptr = counts.indptr;
+  if (indptr.empty()) indptr.assign(out.cell_ids.size() + 1, 0);
+  if (indptr.size() != out.cell_ids.size() + 1) {
     throw std::runtime_error("count matrix row pointer does not match its cells");
   }
+  out.begin.assign(indptr.begin(), indptr.end() - 1);
+  out.end.assign(indptr.begin() + 1, indptr.end());
   out.gene.reserve(counts.indices.size());
   out.count.reserve(counts.values.size());
   for (std::size_t i = 0; i < counts.indices.size(); ++i) {
@@ -55,10 +57,33 @@ CellGeneCounts to_cell_gene_counts(const CellCountMatrix& counts) {
   return out;
 }
 
+std::vector<std::int64_t> cell_row_pointer(const CellGeneCounts& counts) {
+  std::vector<std::int64_t> indptr(counts.n_cells() + 1, 0);
+  for (std::size_t c = 0; c < counts.n_cells(); ++c) indptr[c + 1] = indptr[c] + counts.cell_entries(c);
+  return indptr;
+}
+
+void ordered_entries(
+    const CellGeneCounts& counts,
+    std::vector<std::int32_t>& gene,
+    std::vector<double>& value) {
+  gene.clear();
+  value.clear();
+  gene.reserve(counts.gene.size());
+  value.reserve(counts.count.size());
+  for (std::size_t c = 0; c < counts.n_cells(); ++c) {
+    for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+      gene.push_back(counts.gene[static_cast<std::size_t>(p)]);
+      value.push_back(static_cast<double>(counts.count[static_cast<std::size_t>(p)]));
+    }
+  }
+}
+
 void fill_count_matrix(const CellGeneCounts& counts, CellCountMatrix& out) {
-  out.indptr = counts.indptr;
-  out.indices.assign(counts.gene.begin(), counts.gene.end());
-  out.values.assign(counts.count.begin(), counts.count.end());
+  out.indptr = cell_row_pointer(counts);
+  std::vector<std::int32_t> gene;
+  ordered_entries(counts, gene, out.values);
+  out.indices.assign(gene.begin(), gene.end());
 }
 
 CellGeneCounts collect_store_cell_gene_counts(const std::string& store_dir) {
@@ -71,8 +96,8 @@ std::vector<double> cell_totals(const CellGeneCounts& counts, int num_threads) {
   parallelize_on_demand(std::max(1, num_threads), n_cells, kCellChunk * 16, [&](int, int start, int length) {
     for (int c = start; c < start + length; ++c) {
       std::int64_t total = 0;
-      for (std::int64_t p = counts.indptr[static_cast<std::size_t>(c)];
-           p < counts.indptr[static_cast<std::size_t>(c) + 1]; ++p) {
+      for (std::int64_t p = counts.begin[static_cast<std::size_t>(c)];
+           p < counts.end[static_cast<std::size_t>(c)]; ++p) {
         total += counts.count[static_cast<std::size_t>(p)];
       }
       out[static_cast<std::size_t>(c)] = static_cast<double>(total);
@@ -97,7 +122,7 @@ std::vector<double> gene_sums_over_cells(
     for (int i = start; i < start + length; ++i) {
       const std::size_t c = static_cast<std::size_t>(
           checked_index(cells[static_cast<std::size_t>(i)], counts.n_cells(), "cell"));
-      for (std::int64_t p = counts.indptr[c]; p < counts.indptr[c + 1]; ++p) {
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
         sums[static_cast<std::size_t>(counts.gene[static_cast<std::size_t>(p)])] +=
             counts.count[static_cast<std::size_t>(p)];
       }
@@ -127,7 +152,7 @@ std::vector<double> gene_set_sums_by_cell(
     for (int i = start; i < start + length; ++i) {
       const std::size_t c = static_cast<std::size_t>(cells[static_cast<std::size_t>(i)]);
       std::int64_t sum = 0;
-      for (std::int64_t p = counts.indptr[c]; p < counts.indptr[c + 1]; ++p) {
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
         const std::uint32_t times = listed[static_cast<std::size_t>(counts.gene[static_cast<std::size_t>(p)])];
         if (times != 0) sum += static_cast<std::int64_t>(times) * counts.count[static_cast<std::size_t>(p)];
       }

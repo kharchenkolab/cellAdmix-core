@@ -337,14 +337,31 @@ MembraneTestResult whole_table_membrane(const std::string& run, const CellTable&
   return run_membrane_test(data.transcripts, cells, data.labels, image, options);
 }
 
-// Rewrite a run's molecules.parquet with its rows in a random order.
-void shuffle_run_molecules(const std::filesystem::path& run_dir, unsigned int seed, int row_group_size) {
+// Rewrite a run's molecules.parquet with its rows in a random order. With
+// cell_blocks the rows of each cell are then brought together, the cells in
+// an order other than that of the cell table (as a run written tile by tile
+// holds them).
+void shuffle_run_molecules(const std::filesystem::path& run_dir, unsigned int seed, int row_group_size,
+                           bool cell_blocks = false, bool split_some_cells = false) {
   const auto path = (run_dir / "molecules.parquet").string();
   const auto table = read_parquet(path);
   std::vector<std::int64_t> order(static_cast<std::size_t>(table->num_rows()));
   std::iota(order.begin(), order.end(), 0);
   std::mt19937 rng(seed);
   std::shuffle(order.begin(), order.end(), rng);
+  if (cell_blocks) {
+    const auto cells = std::static_pointer_cast<arrow::Int32Array>(table->GetColumnByName("cell_idx")->chunk(0));
+    // With split_some_cells every tenth cell has the second half of its rows
+    // (by row number) in a block of its own, placed after all others.
+    auto block_of = [&](std::int64_t row) {
+      const std::int64_t cell = cells->Value(row);
+      const std::int64_t key = (cell * 7919) % 104729;
+      return split_some_cells && cell % 10 == 3 && row % 2 == 1 ? key + 200000 : key;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](std::int64_t a, std::int64_t b) {
+      return block_of(a) < block_of(b);
+    });
+  }
   std::vector<std::shared_ptr<arrow::Array>> arrays;
   for (int c = 0; c < table->num_columns(); ++c) {
     const auto column = table->column(c)->chunk(0);
@@ -1502,12 +1519,16 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     return by_cell;
   };
   auto same_as_table = [](const CellGeneCounts& counts, const std::vector<std::map<int, std::uint32_t>>& by_cell) {
-    if (counts.n_cells() != by_cell.size() || counts.indptr.size() != by_cell.size() + 1) return false;
+    if (counts.n_cells() != by_cell.size() || counts.begin.size() != by_cell.size() ||
+        counts.end.size() != by_cell.size()) return false;
     if (counts.gene.size() != counts.count.size() ||
-        counts.n_entries() != static_cast<std::int64_t>(counts.gene.size())) return false;
+        counts.n_entries() > static_cast<std::int64_t>(counts.gene.size())) return false;
+    std::int64_t entries = 0;
+    for (const auto& cell : by_cell) entries += static_cast<std::int64_t>(cell.size());
+    if (entries != counts.n_entries()) return false;
     for (std::size_t c = 0; c < by_cell.size(); ++c) {
-      std::int64_t p = counts.indptr[c];
-      if (counts.indptr[c + 1] - p != static_cast<std::int64_t>(by_cell[c].size())) return false;
+      std::int64_t p = counts.begin[c];
+      if (counts.end[c] - p != static_cast<std::int64_t>(by_cell[c].size())) return false;
       for (const auto& [gene, n] : by_cell[c]) {   // a map iterates in ascending gene order
         if (counts.gene[static_cast<std::size_t>(p)] != gene || counts.count[static_cast<std::size_t>(p)] != n) return false;
         ++p;
@@ -1516,12 +1537,51 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     return true;
   };
 
-  // A run stored cell by cell, and the same run with its rows in random
-  // order (every cell in many stretches, small row groups).
+  // A run stored cell by cell in the order of its cell table; the same run
+  // with its rows in random order (every cell in many stretches, small row
+  // groups); with each cell's rows together but the cells in another
+  // order; and, below, with some of those cells split in two.
   const auto ordered = fresh_run_copy("celladmix_counts_ordered");
   const auto shuffled = fresh_run_copy("celladmix_counts_shuffled");
+  const auto blocks = fresh_run_copy("celladmix_counts_blocks");
   shuffle_run_molecules(shuffled, 77U, 97);
-  for (const auto& dir : {ordered, shuffled}) {
+  shuffle_run_molecules(blocks, 78U, 97, true);
+  // ... and with a tenth of the cells split in two stretches, as tiles split them.
+  const auto split = fresh_run_copy("celladmix_counts_split");
+  shuffle_run_molecules(split, 79U, 97, true, true);
+  {
+    // The first three layouts are what they are meant to be.
+    auto stretches_and_order = [](const std::string& run) {
+      const auto cells = load_run_data(run).transcripts.cell_index;
+      std::size_t stretches = cells.empty() ? 0 : 1;
+      bool ascending = true;
+      for (std::size_t i = 1; i < cells.size(); ++i) {
+        if (cells[i] != cells[i - 1]) ++stretches;
+        if (cells[i] < cells[i - 1]) ascending = false;
+      }
+      return std::make_pair(stretches, ascending);
+    };
+    const std::size_t n_with_molecules = stretches_and_order(ordered.string()).first;
+    REQUIRE(stretches_and_order(ordered.string()).second);
+    REQUIRE(stretches_and_order(shuffled.string()).first > 5 * n_with_molecules);
+    REQUIRE(stretches_and_order(blocks.string()).first == n_with_molecules);
+    REQUIRE(!stretches_and_order(blocks.string()).second);
+  }
+  {
+    const auto cells = load_run_data(split.string()).transcripts.cell_index;
+    std::map<int, int> stretches_of;
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+      if (i == 0 || cells[i] != cells[i - 1]) stretches_of[cells[i]] += 1;
+    }
+    int in_two = 0;
+    for (const auto& [cell, n] : stretches_of) {
+      REQUIRE(n <= 2);
+      if (n == 2) ++in_two;
+    }
+    REQUIRE(in_two >= 5);
+    REQUIRE(in_two * 4 < static_cast<int>(stretches_of.size()));
+  }
+  for (const auto& dir : {ordered, shuffled, blocks, split}) {
     const std::string run = dir.string();
     const auto want = table_counts(run);
     std::size_t n_entries = 0;
@@ -1535,11 +1595,16 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
       REQUIRE(counts.cell_x == load_run_cells(run).centroid_x);
       // The count matrix of the accessors: the same entries as double values.
       const CellCountMatrix matrix = collect_run_counts(run, {}, threads);
-      REQUIRE(matrix.indptr == counts.indptr);
-      REQUIRE(matrix.indices.size() == counts.gene.size());
-      for (std::size_t i = 0; i < counts.gene.size(); ++i) {
-        REQUIRE(matrix.indices[i] == counts.gene[i]);
-        REQUIRE(matrix.values[i] == static_cast<double>(counts.count[i]));
+      REQUIRE(matrix.indptr == cell_row_pointer(counts));
+      REQUIRE(static_cast<std::int64_t>(matrix.indices.size()) == counts.n_entries());
+      for (std::size_t c = 0; c < want.size(); ++c) {
+        std::int64_t p = matrix.indptr[c];
+        for (const auto& [gene, n] : want[c]) {
+          REQUIRE(matrix.indices[static_cast<std::size_t>(p)] == gene);
+          REQUIRE(matrix.values[static_cast<std::size_t>(p)] == static_cast<double>(n));
+          ++p;
+        }
+        REQUIRE(p == matrix.indptr[c + 1]);
       }
       for (std::size_t c = 0; c < want.size(); ++c) {
         std::int64_t total = 0;
@@ -1548,9 +1613,7 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
       }
       // The compact form made from the matrix is the collected one.
       const CellGeneCounts back = to_cell_gene_counts(matrix);
-      REQUIRE(back.indptr == counts.indptr);
-      REQUIRE(back.gene == counts.gene);
-      REQUIRE(back.count == counts.count);
+      REQUIRE(same_as_table(back, want));
     }
   }
 
@@ -1600,7 +1663,7 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     const CellGeneCounts counts = collect_store_cell_gene_counts(store);
     REQUIRE(counts.cell_ids == matrix.cells.cell_ids);
     REQUIRE(counts.genes == matrix.genes);
-    REQUIRE(counts.indptr == matrix.indptr);
+    REQUIRE(cell_row_pointer(counts) == matrix.indptr);
     REQUIRE(counts.n_entries() == static_cast<std::int64_t>(matrix.values.size()));
     double total = 0.0;
     for (const double v : matrix.values) total += v;
@@ -1612,5 +1675,7 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
   }
   std::filesystem::remove_all(ordered);
   std::filesystem::remove_all(shuffled);
+  std::filesystem::remove_all(blocks);
+  std::filesystem::remove_all(split);
 }
 

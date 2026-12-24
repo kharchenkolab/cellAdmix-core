@@ -1783,9 +1783,9 @@ CellCountMatrix collect_run_counts(const std::string& path_or_dir, const RunLoad
     // cell. The entries of a cell are in ascending gene order, as below.
     const CellGeneCounts compact = collect_run_cell_gene_counts(path_or_dir, std::max(1, num_threads));
     fill_count_matrix(compact, out);
-    for (std::size_t cell = 0; cell + 1 < out.indptr.size(); ++cell) {
+    for (std::size_t cell = 0; cell < compact.n_cells(); ++cell) {
       std::int64_t total = 0;
-      for (std::int64_t p = out.indptr[cell]; p < out.indptr[cell + 1]; ++p) {
+      for (std::int64_t p = compact.begin[cell]; p < compact.end[cell]; ++p) {
         total += static_cast<std::int64_t>(compact.count[static_cast<std::size_t>(p)]);
       }
       out.transcript_counts[cell] = static_cast<int>(total);

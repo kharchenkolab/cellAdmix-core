@@ -7,7 +7,10 @@
 // counts once, by cell, in 8 bytes per nonzero entry (a 32-bit gene index
 // and a 32-bit count; the positions of the cells' first entries are
 // 64-bit, so the number of entries is not limited to 2^31), and answers
-// these sums on several threads. A binding keeps a handle to it and
+// these sums on several threads. The entries of a cell lie together, the
+// cells in the order in which the molecule file holds them (a corrected run
+// is written tile by tile, not in the order of its cell table), so a run
+// is counted without a second copy to reorder it. A binding keeps a handle to it and
 // receives vectors per cell or per gene; neither binding has to hold the
 // matrix. The counts are whole molecules and the sums are accumulated as
 // integers, so a sum does not depend on the order in which entries are
@@ -29,21 +32,36 @@ struct CellGeneCounts {
   std::vector<std::string> genes;     // one per gene
   std::vector<double> cell_x;         // centroid of each cell (empty when not read)
   std::vector<double> cell_y;
-  std::vector<std::int64_t> indptr;   // n_cells + 1 positions into gene and count
+  std::vector<std::int64_t> begin;    // per cell: its first entry in gene and count
+  std::vector<std::int64_t> end;      // per cell: one past its last entry (begin == end: no molecules)
   std::vector<std::int32_t> gene;     // gene index of each entry, ascending within a cell
   std::vector<std::uint32_t> count;   // molecules of the entry (at least 1)
 
   std::size_t n_cells() const { return cell_ids.size(); }
   std::size_t n_genes() const { return genes.size(); }
-  std::int64_t n_entries() const { return indptr.empty() ? 0 : indptr.back(); }
+  // Nonzero cell-gene entries: the sum of the cells' entries. gene and count
+  // can hold more (the stretches of cells that were merged, left unused).
+  std::int64_t n_entries() const {
+    std::int64_t n = 0;
+    for (std::size_t c = 0; c < begin.size(); ++c) n += end[c] - begin[c];
+    return n;
+  }
+  std::int64_t cell_entries(std::size_t cell) const { return end[cell] - begin[cell]; }
 };
+
+// The row pointer of the counts as a matrix by cell in the order of the
+// cell table (n_cells + 1 positions).
+std::vector<std::int64_t> cell_row_pointer(const CellGeneCounts& counts);
 
 // Counts of a run (a fit run or a corrected run) from its molecules.parquet,
 // read by row groups on num_threads threads and reduced in row order. Each
 // stretch of rows of one cell is turned into sorted (gene, count) entries as
-// it is read; a cell whose molecules lie in several stretches (a run not
-// stored cell by cell) has them merged at the end. No structure per
-// molecule is kept.
+// it is read and stays where it was appended. The stretches of a cell that
+// lies in several (the cells that reach over a tile border in a run written
+// tile by tile) are merged into entries appended at the end; when such
+// cells hold most of the entries (a run in no order of cells), the entries
+// are copied once into the order of the cells. No structure per molecule
+// is kept.
 //   run_path_or_dir: the run directory or its run.json.
 CellGeneCounts collect_run_cell_gene_counts(const std::string& run_path_or_dir, int num_threads = 1);
 
@@ -55,8 +73,15 @@ CellGeneCounts collect_store_cell_gene_counts(const std::string& store_dir);
 CellGeneCounts to_cell_gene_counts(const CellCountMatrix& counts);
 
 // The counts as a matrix by cell with double values (12 bytes per entry),
-// as the count accessors return it.
+// cells in the order of the cell table, as the count accessors return it.
 void fill_count_matrix(const CellGeneCounts& counts, CellCountMatrix& out);
+
+// The entries in the order of the cell table: the gene index and the count
+// of every entry, cell after cell (for a sparse matrix of a binding).
+void ordered_entries(
+    const CellGeneCounts& counts,
+    std::vector<std::int32_t>& gene,
+    std::vector<double>& value);
 
 // Molecules of each cell.
 std::vector<double> cell_totals(const CellGeneCounts& counts, int num_threads = 1);
