@@ -442,6 +442,58 @@ TEST_CASE("Rows and molecule counts beyond 2^31 are handled in 64 bits or refuse
   }
 }
 
+TEST_CASE("The fit refuses an input store whose molecule rows exceed 32 bits") {
+  // The fixture's store with the row range of its last cell moved beyond
+  // 2^31: the fit numbers store rows in 32 bits when it samples training
+  // neighborhoods, and must stop before reading any molecule.
+  const auto& f = stream_fixture();
+  const auto dir = stream_dir("celladmix_stream_large_store");
+  std::filesystem::remove_all(dir);
+  std::filesystem::copy(f.root / "input_store", dir, std::filesystem::copy_options::recursive);
+  const auto offsets_path = (dir / "cell_offsets.parquet").string();
+  const auto table = read_parquet(offsets_path);
+  const std::int64_t n = table->num_rows();
+  const std::int64_t shift = (std::int64_t(1) << 31) + 12345;
+  std::vector<std::shared_ptr<arrow::Array>> arrays;
+  for (int c = 0; c < table->num_columns(); ++c) {
+    const auto column = table->column(c)->chunk(0);
+    const std::string name = table->field(c)->name();
+    if (name != "start" && name != "end") {
+      arrays.push_back(column);
+      continue;
+    }
+    const auto& in = static_cast<const arrow::Int64Array&>(*column);
+    arrow::Int64Builder builder;
+    for (std::int64_t i = 0; i < n; ++i) {
+      (void)builder.Append(i + 1 == n && in.Value(i) >= 0 ? in.Value(i) + shift : in.Value(i));
+    }
+    arrays.push_back(builder.Finish().ValueOrDie());
+  }
+  {
+    const auto moved = arrow::Table::Make(table->schema(), arrays);
+    auto sink = arrow::io::FileOutputStream::Open(offsets_path).ValueOrDie();
+    REQUIRE(parquet::arrow::WriteTable(*moved, arrow::default_memory_pool(), sink, 512).ok());
+    (void)sink->Close();
+  }
+  BasicPipelineOptions options;
+  options.ncv_k = 6;
+  options.rank = 4;
+  options.nmf_n_runs = 1;
+  options.nmf_train_max_rows = 400;
+  RunSourceInfo info;
+  info.type = "tabular";
+  std::string message;
+  try {
+    run_basic_pipeline_store(dir.string(), info, options, RunStorageOptions{}, (dir / "run").string());
+  } catch (const std::runtime_error& e) {
+    message = e.what();
+  }
+  REQUIRE(message.find("Sampling the training neighborhoods") != std::string::npos);
+  REQUIRE(message.find("2147483647") != std::string::npos);
+  REQUIRE(!std::filesystem::exists(dir / "run" / "molecules.parquet"));
+  std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("Label blocks end where the cell index changes") {
   // Five rows of cell 0, three of cell 1, four of cell 2.
   const std::vector<int> cells = {0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2};
