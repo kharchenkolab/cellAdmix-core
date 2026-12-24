@@ -119,6 +119,7 @@ add_library(celladmix_core
   src/pipeline_store.cpp
   src/report_embedding.cpp
   src/run_store.cpp
+  src/run_stream.cpp
   src/simulation.cpp
   src/tabular.cpp
   src/tabular_mask.cpp

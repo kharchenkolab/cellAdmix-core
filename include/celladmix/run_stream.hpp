@@ -1,0 +1,203 @@
+// Streaming access to the molecules of a persisted run.
+//
+// The steps that follow a fit (ensemble member labels, scoring, position
+// statistics, cell factor fractions) read molecules.parquet row group by row
+// group. Rows and molecule counts are 64-bit throughout; what is held in
+// memory is per cell, per block of row groups, or the molecules of the cells
+// a score samples. The row groups are decoded on several threads and reduced
+// in row order, so floating-point sums are accumulated in the order of the
+// rows, exactly as a pass over one table of all molecules would.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "celladmix/matrix.hpp"
+#include "celladmix/types.hpp"
+
+namespace celladmix {
+
+// --- Limits of tables indexed by int ---
+
+// Largest number of molecules one in-memory molecule table can hold: its
+// rows, the within-cell graphs and the spatial index are addressed by int.
+inline constexpr std::int64_t kMaxTableMolecules =
+    static_cast<std::int64_t>(std::numeric_limits<int>::max());
+
+// Throw when a step that needs n_molecules in one in-memory table cannot
+// hold them. `what` names the step and the way around it.
+void require_molecule_table_capacity(std::int64_t n_molecules, const std::string& what);
+
+// --- Row arithmetic on row groups (64-bit) ---
+
+// First row of each row group and the total number of rows.
+struct RowGroupLayout {
+  std::vector<std::int64_t> start;  // one per row group
+  std::int64_t n_rows = 0;
+
+  int num_groups() const { return static_cast<int>(start.size()); }
+  std::int64_t rows_in(int group) const {
+    const std::size_t g = static_cast<std::size_t>(group);
+    return (g + 1 < start.size() ? start[g + 1] : n_rows) - start[g];
+  }
+  // Row group holding a row (0 <= row < n_rows).
+  int group_of(std::int64_t row) const;
+};
+
+// Layout from the row counts of the groups, in order.
+RowGroupLayout make_row_group_layout(const std::vector<std::int64_t>& rows_per_group);
+
+// Row groups that hold at least one row of the given closed row ranges
+// [first, last]; ranges with first < 0 are skipped. Ascending, unique.
+std::vector<int> row_groups_for_ranges(
+    const RowGroupLayout& layout,
+    std::vector<std::pair<std::int64_t, std::int64_t>> ranges);
+
+// End (exclusive, relative to the first buffered row) of the next block of
+// molecules to label: target_rows rows, extended while the following row
+// belongs to the same cell as the one before it. cell_index holds the
+// buffered rows; at_end tells that no rows follow them. Returns -1 when more
+// rows must be buffered before the end is known.
+std::int64_t label_block_end(
+    const std::vector<int>& cell_index,
+    std::int64_t target_rows,
+    bool at_end);
+
+// Rows per block of molecules when ensemble member labels are computed.
+// The value is fixed (4 x 2^20) because on a run whose molecules are not
+// stored cell by cell the labels depend on where blocks end. Tests of the
+// block logic set CELLADMIX_LABEL_BLOCK_ROWS or call the setter (0 restores
+// the default); on runs stored cell by cell, as every fit of an input store
+// is, the labels do not depend on it.
+std::int64_t label_block_rows();
+void set_label_block_rows(std::int64_t rows);
+
+// --- Per-cell summary of the molecule table ---
+
+// Quantities of every cell (rows as in cells.parquet) that the scores and
+// the position statistics derive from all molecules of a run.
+struct RunCellSummary {
+  std::int64_t n_molecules = 0;               // rows of molecules.parquet
+  bool has_overlaps_nucleus = false;
+  std::vector<std::int64_t> cell_molecules;   // molecules of the cell
+  std::vector<std::int64_t> cell_nuclear;     // of them flagged overlaps_nucleus
+  std::vector<std::int64_t> first_row;        // first and last row of the cell
+  std::vector<std::int64_t> last_row;         // in molecules.parquet; -1 if none
+  // Mean molecule position of the cell (0 for a cell without molecules).
+  std::vector<double> mean_x;
+  std::vector<double> mean_y;
+  std::vector<double> mean_z;
+  // Relative to the centroid stored in cells.parquet: the largest and the
+  // summed distance (x and y) of the cell's molecules.
+  std::vector<double> stored_radius;
+  std::vector<double> stored_distance_sum;
+  // Largest distance (x and y) from the mean molecule position; empty until
+  // requested.
+  std::vector<double> mean_radius;
+  bool from_cache = false;
+};
+
+struct RunCellSummaryOptions {
+  int num_threads = 1;
+  // Also compute mean_radius (a second pass over the coordinates).
+  bool mean_radius = false;
+  // Reuse and write scores/cell_molecule_summary.parquet, valid for the
+  // molecule and cell files it was computed from.
+  bool use_cache = true;
+};
+
+RunCellSummary run_cell_summary(
+    const std::string& run_path_or_dir,
+    const RunCellSummaryOptions& options = {});
+
+std::string run_cell_summary_cache_path(const std::string& run_path_or_dir);
+
+// --- Per-cell factor counts under one labeling ---
+
+struct RunCellFactorCounts {
+  int n_cells = 0;
+  int n_factors = 0;                      // columns: max(largest label + 1, min_factors)
+  int max_label = -1;                     // largest label of any molecule
+  std::vector<int> counts;                // n_cells x n_factors, row-major
+  std::vector<std::int64_t> cell_molecules;  // all molecules of the cell
+};
+
+// Molecules per cell and factor label under the run's own labels
+// (ensemble_member < 0) or a member's persisted labels. Labels below zero
+// count toward the cell's molecules only.
+RunCellFactorCounts run_cell_factor_counts(
+    const std::string& run_path_or_dir,
+    int ensemble_member,
+    int num_threads = 1,
+    int min_factors = 0);
+
+// --- Molecules of chosen cells ---
+
+// The molecules of some cells of a run in one table. Rows keep the order of
+// molecules.parquet among the cells loaded together; cell indices are those
+// of cells.parquet, and source_row is the row in molecules.parquet.
+struct CellMoleculeSubset {
+  TranscriptTable table;                          // x, y, z, cell_index; cells = all cell ids
+  std::vector<int> labels;
+  std::vector<std::int64_t> source_row;
+  std::vector<std::vector<int>> members_by_cell;  // rows of `table`; empty if not loaded
+  std::vector<char> loaded;                       // per cell
+};
+
+// Appends the molecules of the cells that are not loaded yet.
+using CellMoleculeLoader =
+    std::function<void(const std::vector<int>& cells, CellMoleculeSubset& subset)>;
+
+// Loader over a run: reads only the row groups that hold rows of the
+// requested cells, on num_threads threads, with the run's own labels or a
+// member's. The summary must outlive the loader.
+CellMoleculeLoader make_run_cell_molecule_loader(
+    const std::string& run_path_or_dir,
+    const RunCellSummary& summary,
+    int ensemble_member,
+    int num_threads);
+
+// --- Ensemble member labels by blocks ---
+
+// Label the molecules of a run under the given member profiles block by
+// block and write one ensemble_labels_m<k>.parquet per member, row for row
+// with molecules.parquet. `pending` are the members to project and smooth;
+// when write_selected is set, the run's own labels are also written as the
+// labels of member `selected`. Files are written under temporary names and
+// renamed when complete.
+void write_ensemble_member_labels(
+    const std::string& run_path_or_dir,
+    const std::vector<DenseMatrix>& pool,
+    const std::vector<int>& pending,
+    int selected,
+    bool write_selected,
+    int num_threads);
+
+// --- Position statistics under several labelings in one pass ---
+
+struct PositionAccumulator {
+  std::int64_t n = 0;
+  std::int64_t nuclear = 0;
+  std::int64_t n_relative = 0;
+  double relative_sum = 0.0;
+};
+
+// For each requested labeling (-1: the run's own labels, otherwise a member
+// with persisted labels) the accumulators per cell-type code and factor
+// label; cell_code gives the type code of every cell (-1: left out).
+// Distances are relative to the cell's mean distance from the centroid
+// stored in cells.parquet (summary.stored_distance_sum / cell_molecules).
+std::vector<std::vector<std::vector<PositionAccumulator>>> accumulate_factor_positions(
+    const std::string& run_path_or_dir,
+    const RunCellSummary& summary,
+    const std::vector<int>& cell_code,
+    int n_codes,
+    const std::vector<int>& labelings,
+    int num_threads);
+
+}  // namespace celladmix
