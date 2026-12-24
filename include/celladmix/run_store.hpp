@@ -548,9 +548,11 @@ int ensemble_member_count(const std::string& run_path_or_dir);
 
 // Compute (or reuse) molecule labels for restarts in the member pool and
 // persist them aligned row-for-row with molecules.parquet. The molecules are
-// read, projected and smoothed in blocks of about four million rows, all
-// pending members per block, and the labels are written as they are
-// computed, so memory does not grow with the size of the run. Members are taken
+// read, projected and smoothed in blocks of about four million rows, the
+// pending members of a block side by side on the given threads, and the
+// labels are written as they are computed, so memory does not grow with the
+// size of the run (a block holds one score matrix of rows x factors doubles
+// per member labeled at a time). Members are taken
 // in the order the ensemble correction uses them: the selected restart
 // first, then the others by index; max_members limits the work to the first
 // max_members of that order (0 or less: every member). Returns the size of

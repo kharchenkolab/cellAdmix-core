@@ -35,6 +35,7 @@
 
 #include "celladmix/graph.hpp"
 #include "celladmix/ncv.hpp"
+#include "celladmix/parallel.hpp"
 #include "celladmix/pipeline_common.hpp"
 #include "celladmix/run_store.hpp"
 
@@ -1071,18 +1072,27 @@ void write_ensemble_member_labels(
     if (selected_writer) selected_writer->append(block_labels.data(), static_cast<std::size_t>(end));
     if (!pending.empty()) {
       const CellGraphs cell_graphs = build_cell_graphs(local, opts.graph_k, threads);
-      for (std::size_t p = 0; p < pending.size(); ++p) {
-        const auto& member_h = pool[static_cast<std::size_t>(pending[p])];
-        const DenseMatrix scores = molecule_scoring == "gene_loadings"
-            ? project_gene_loadings_to_factors(local, member_h, ncv_options, threads)
-            : is_weighted_ls_variant(opts.nmf_variant)
-                ? project_ncv_to_factors(local, member_h, ncv_options, threads)
-                : project_ncv_to_factors_kl(
-                      local, member_h, ncv_options, threads, 10, 1e-4, 1e-10, transform);
-        const auto labels = assign_factors_per_cell(
-            local, scores, cell_graphs, opts.same_label_ratio, 20, threads);
-        writers[p]->append(labels.data(), labels.size());
-      }
+      // Given the graphs the members are independent: they are labeled side
+      // by side, each with its share of the threads, and each writes its
+      // own file. One member's work is partly serial (its score matrix, its
+      // file), so members one after another would leave most threads idle.
+      const int n_pending = static_cast<int>(pending.size());
+      const int side_by_side = std::min(threads, n_pending);
+      const int member_threads = std::max(1, threads / side_by_side);
+      parallelize_on_demand(side_by_side, n_pending, 1, [&](int, int start, int length) {
+        for (int p = start; p < start + length; ++p) {
+          const auto& member_h = pool[static_cast<std::size_t>(pending[static_cast<std::size_t>(p)])];
+          const DenseMatrix scores = molecule_scoring == "gene_loadings"
+              ? project_gene_loadings_to_factors(local, member_h, ncv_options, member_threads)
+              : is_weighted_ls_variant(opts.nmf_variant)
+                  ? project_ncv_to_factors(local, member_h, ncv_options, member_threads)
+                  : project_ncv_to_factors_kl(
+                        local, member_h, ncv_options, member_threads, 10, 1e-4, 1e-10, transform);
+          const auto labels = assign_factors_per_cell(
+              local, scores, cell_graphs, opts.same_label_ratio, 20, member_threads);
+          writers[static_cast<std::size_t>(p)]->append(labels.data(), labels.size());
+        }
+      });
     }
     block.x.erase(block.x.begin(), block.x.begin() + take);
     block.y.erase(block.y.begin(), block.y.begin() + take);
