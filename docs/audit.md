@@ -359,6 +359,35 @@ The Python bindings expose the same objects and methods, such as
 see [python-bindings.md](python-bindings.md) and the example notebooks for
 both languages.
 
+### Memory and run size
+
+Everything the audit takes from the counts is a sum: the molecules of a
+marker panel in each cell of a type, and the molecules of each gene over a
+group of cells. For a fit, a dataset and a correction stored as a run, the
+counts of cells by genes are therefore held once in the core, in 8 bytes per
+nonzero cell-gene entry (a whole-transcriptome panel gives about 0.65
+entries per molecule), and both bindings receive only the sums, computed on
+the dataset's threads; neither R nor Python builds a sparse matrix. The
+counts of a run are read from its molecule table by row groups, without a
+structure per molecule. `evaluate()`, and `exposure()` and `remaining()`
+when given a correction, hold the counts of the corrected run in the same
+form while they run, so the audit with its evaluation needs about 16 to 19
+bytes per nonzero entry (the entries of a corrected run, which is stored
+tile by tile, take up to a third more than 8 bytes each), whatever the
+number of molecules. The counts are whole molecules and their sums are
+accumulated as integers, so each sum is the one a sparse matrix of the same
+counts gives, on any number of threads. The number of entries is not limited
+to what a sparse matrix of R holds (2^31 - 1).
+
+A sparse matrix is still built where a step needs one: the generative model
+(`audit$fit_generative()`), `plot_annotation_tree()`, and the count
+accessors (`fit$counts()`, `correction$counts()`). A correction that exists
+as a matrix of fractional counts, the count-level correction of the
+generative model, is evaluated on that matrix, and so is every correction
+when the audit itself was built from a matrix; in R such a matrix is limited
+to 2^31 - 1 entries, and a request beyond that stops with an error that
+names the limit.
+
 ## Seed dependence of factorization and scoring
 
 The comparisons in the rest of this page score cleanup against the

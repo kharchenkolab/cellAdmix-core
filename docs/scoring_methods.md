@@ -808,6 +808,10 @@ of all molecules gives. Each step holds the following.
   column by column: one state (one byte) per molecule of the input store,
   in store order and in input order, and one per row of the source file.
 
+The admixture audit and its evaluation of a correction hold the counts of
+cells by genes in the core, 8 bytes per nonzero entry, and no table of
+molecules; see [audit.md](audit.md#memory-and-run-size).
+
 These passes keep few files open. A thread that decodes row groups holds
 the run's molecule file and, one at a time, a file of member labels, so at
 most two files per thread are open at once (128 on 64 threads) whatever the

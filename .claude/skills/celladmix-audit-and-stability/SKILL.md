@@ -52,6 +52,10 @@ Warnings are raised from the corrected counts themselves: a detected pair whose 
 
 Reading the two headline numbers: sensitivity samples leakage carried by source-specific genes, the easiest to attribute, so it is optimistic; own-marker false removal samples the molecules easiest to keep, so it is optimistic the other way. Shared genes between source and target lie in the unmeasured middle. A correction that deletes every molecule of a marker gene still reaches sensitivity 1; the damage shows up in false removal, not in sensitivity.
 
+### Where the counts are held
+
+The audit is implemented in each binding (`r/R/audit.R`, `python/src/celladmix/audit.py`) and takes from the counts only sums: a gene set in each cell of a type, each gene over a group of cells, each cell's total. For a fit, a dataset and a correction stored as a run those sums come from the counts held in the core (`cell_gene_counts.hpp`, 8 bytes per nonzero entry; R `r/R/counts.R`, Python `_CoreCounts`), on the dataset's threads, and no sparse matrix is built; an audit built from a matrix and the count-level correction of the generative model use the matrix expressions (`_MatrixCounts` in Python, the `dgCMatrix` branch of the `.celladmix_held_*` functions in R). Counts are whole molecules and the core adds them as integers, so both forms give identical tables. The matrix is built on demand for the generative model and the annotation tree. Quantiles, tests and regressions stay in the bindings' own code. See `docs/audit.md`, "Memory and run size".
+
 ### What the audit established
 
 Single-fit corrections are irreproducible across seeds (removed-molecule sets overlap by about half), the molecule-vote ensemble at 3 of 10 votes is uniformly in the upper range of single fits at 0.03-3.2% own-marker false removal, and the factorization variant should follow the scoring method (`invsqrt_kl` with membrane, `ls_nmf` with bridge). The audit also fits the generative model (`audit$fit_generative()`, `celladmix-generative`).
