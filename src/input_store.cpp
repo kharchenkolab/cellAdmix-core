@@ -17,20 +17,24 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cctype>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1433,6 +1437,55 @@ struct EncodedMoleculeStore {
   bool has_nucleus_distance = false;
   std::int64_t scanned_rows = 0;
   std::int64_t kept_rows = 0;
+  // For every row of the source molecule file, whether it became a molecule
+  // of the store (the molecule with obs_id p is the p-th row marked).
+  bool has_source_rows = false;
+  std::vector<bool> source_rows;
+};
+
+// The rows of a Parquet file that a batch reader over some of its row groups
+// delivers, in the order of delivery: next() gives the row in the file
+// (zero-based) of the next delivered row.
+class SourceRowCursor {
+ public:
+  SourceRowCursor(const std::string& parquet_path, const std::vector<int>& row_groups) {
+    auto reader = parquet::ParquetFileReader::OpenFile(parquet_path, false);
+    const auto metadata = reader->metadata();
+    n_source_rows_ = metadata->num_rows();
+    std::vector<std::int64_t> first(static_cast<std::size_t>(metadata->num_row_groups()), 0);
+    std::vector<std::int64_t> rows(first.size(), 0);
+    std::int64_t offset = 0;
+    for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+      first[static_cast<std::size_t>(rg)] = offset;
+      rows[static_cast<std::size_t>(rg)] = metadata->RowGroup(rg)->num_rows();
+      offset += rows[static_cast<std::size_t>(rg)];
+    }
+    for (const int rg : row_groups) {
+      if (rows[static_cast<std::size_t>(rg)] > 0) {
+        ranges_.emplace_back(first[static_cast<std::size_t>(rg)], rows[static_cast<std::size_t>(rg)]);
+      }
+    }
+  }
+
+  std::int64_t n_source_rows() const { return n_source_rows_; }
+
+  std::int64_t next() {
+    if (range_ >= ranges_.size()) {
+      throw std::runtime_error("The molecule file reader delivered more rows than its row groups hold");
+    }
+    const std::int64_t row = ranges_[range_].first + within_;
+    if (++within_ >= ranges_[range_].second) {
+      ++range_;
+      within_ = 0;
+    }
+    return row;
+  }
+
+ private:
+  std::int64_t n_source_rows_ = 0;
+  std::vector<std::pair<std::int64_t, std::int64_t>> ranges_;  // first row, rows
+  std::size_t range_ = 0;
+  std::int64_t within_ = 0;
 };
 
 class CellGeneCountAccumulator {
@@ -1929,6 +1982,9 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
   // The high-performance store keeps a stable integer obs_id and avoids
   // materializing per-molecule transcript_id strings.
   out.has_transcript_id = false;
+  SourceRowCursor source_rows(path, row_groups);
+  out.has_source_rows = true;
+  out.source_rows.assign(static_cast<std::size_t>(source_rows.n_source_rows()), false);
   if (row_groups.empty()) {
     return out;
   }
@@ -1971,6 +2027,7 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
     if (use_is_gene_filter) is_gene_view.emplace(batch->column(col++));
 
     for (int64_t row = 0; row < batch->num_rows(); ++row) {
+      const std::int64_t source_row = source_rows.next();
       const double x = x_view.value(row);
       const double y = y_view.value(row);
       const double z = z_view.has_value() ? z_view->value(row) : 0.0;
@@ -2008,6 +2065,7 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
       if (!passes_string_filter(gene, gene_filter)) {
         continue;
       }
+      out.source_rows[static_cast<std::size_t>(source_row)] = true;
       accumulator.add_transcript(
           cell_id,
           gene,
@@ -2042,6 +2100,8 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
   encoded.has_nucleus_distance = out.has_nucleus_distance;
   encoded.scanned_rows = out.scanned_rows;
   encoded.kept_rows = out.kept_rows;
+  encoded.has_source_rows = out.has_source_rows;
+  encoded.source_rows = std::move(out.source_rows);
   emit_progress(
       "Finished full-store transcript scan: rows=" + std::to_string(encoded.scanned_rows) +
       ", kept=" + std::to_string(encoded.kept_rows) +
@@ -2058,6 +2118,8 @@ struct TabularStreamSource {
   std::shared_ptr<parquet::arrow::FileReader> parquet_reader;
   std::shared_ptr<arrow::RecordBatchReader> reader;
   bool used_parquet = false;
+  // For a Parquet source, the row groups the reader delivers.
+  std::vector<int> row_groups;
   bool has_z = false;
   bool has_qv = false;
   bool has_cell_type = false;
@@ -2174,6 +2236,7 @@ TabularStreamSource make_tabular_stream_source(
     out.has_cell_type = cell_type_col.has_value();
     out.has_sample_id = sample_id_col.has_value() || !source.sample_id.empty();
     out.has_fov_id = fov_id_col.has_value() || !source.fov_id.empty();
+    out.row_groups = row_groups;
     if (row_groups.empty()) {
       return out;
     }
@@ -2352,6 +2415,14 @@ EncodedMoleculeStore build_tabular_encoded_store_from_stream(
   out.has_z = stream.has_z;
   out.has_qv = stream.has_qv;
   out.has_transcript_id = false;
+  // Rows of the molecule file: those of the row groups read for a Parquet
+  // file, the records in order for a delimited text file.
+  std::optional<SourceRowCursor> parquet_rows;
+  if (stream.used_parquet) {
+    parquet_rows.emplace(source.molecules_path, stream.row_groups);
+    out.source_rows.assign(static_cast<std::size_t>(parquet_rows->n_source_rows()), false);
+  }
+  out.has_source_rows = true;
   if (!stream.reader) {
     return out;
   }
@@ -2406,6 +2477,13 @@ EncodedMoleculeStore build_tabular_encoded_store_from_stream(
     if (fov_id_col.has_value()) fov_id_view.emplace(batch->column(*fov_id_col));
 
     for (int64_t row = 0; row < batch->num_rows(); ++row) {
+      std::size_t source_row = 0;
+      if (parquet_rows.has_value()) {
+        source_row = static_cast<std::size_t>(parquet_rows->next());
+      } else {
+        source_row = out.source_rows.size();
+        out.source_rows.push_back(false);
+      }
       const double x = x_view.value(row);
       const double y = y_view.value(row);
       const double z = z_view.has_value() ? z_view->value(row) : 0.0;
@@ -2437,6 +2515,7 @@ EncodedMoleculeStore build_tabular_encoded_store_from_stream(
       const std::string cell_type = cell_type_view.has_value()
           ? cell_type_view->value(row)
           : cell_type_for_cell(cell_type_by_cell, cell_id);
+      out.source_rows[source_row] = true;
       accumulator.add_transcript(
           cell_id,
           gene_view.value(row),
@@ -2460,6 +2539,8 @@ EncodedMoleculeStore build_tabular_encoded_store_from_stream(
   encoded.has_transcript_id = out.has_transcript_id;
   encoded.scanned_rows = out.scanned_rows;
   encoded.kept_rows = out.kept_rows;
+  encoded.has_source_rows = out.has_source_rows;
+  encoded.source_rows = std::move(out.source_rows);
   return encoded;
 }
 
@@ -2746,6 +2827,68 @@ void write_encoded_molecules(
   write_parquet_table(offsets, offsets_path, row_group_size);
 }
 
+// Compression of the files that hold one flag or state per source row.
+arrow::Compression::type row_flag_compression() {
+  return arrow::util::Codec::IsAvailable(arrow::Compression::ZSTD)
+      ? arrow::Compression::ZSTD
+      : arrow::Compression::UNCOMPRESSED;
+}
+
+constexpr std::int64_t kSourceRowGroupRows = std::int64_t{1} << 24;
+
+// source_rows.parquet: one boolean column in_store, one row per row of the
+// source molecule file.
+void write_source_rows(const std::filesystem::path& path, const std::vector<bool>& rows) {
+  ensure_directory(path.parent_path());
+  const auto schema = arrow::schema({arrow::field("in_store", arrow::boolean(), /*nullable=*/false)});
+  auto sink = arrow_unwrap(arrow::io::FileOutputStream::Open(path.string()), "Open source rows output");
+  const auto properties = parquet::WriterProperties::Builder()
+      .compression(row_flag_compression())
+      ->max_row_group_length(kSourceRowGroupRows)
+      ->build();
+  auto writer = arrow_unwrap(
+      parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, properties),
+      "Open source rows writer");
+  const auto n = static_cast<std::int64_t>(rows.size());
+  for (std::int64_t start = 0; start < n || start == 0; start += kSourceRowGroupRows) {
+    const std::int64_t end = std::min(n, start + kSourceRowGroupRows);
+    arrow::BooleanBuilder builder;
+    arrow_check(builder.Reserve(end - start), "Reserve source rows");
+    for (std::int64_t row = start; row < end; ++row) {
+      builder.UnsafeAppend(rows[static_cast<std::size_t>(row)]);
+    }
+    std::shared_ptr<arrow::Array> array;
+    arrow_check(builder.Finish(&array), "Build source rows");
+    arrow_check(
+        writer->WriteTable(*arrow::Table::Make(schema, {array}), std::max<std::int64_t>(end - start, 1)),
+        "Write source rows");
+    if (n == 0) break;
+  }
+  arrow_check(writer->Close(), "Close source rows writer");
+  arrow_check(sink->Close(), "Close source rows output");
+}
+
+// Records the molecule file of a store in its manifest and writes the rows
+// the store kept, when the builder recorded them.
+void record_molecule_source(
+    InputStoreManifest& manifest,
+    const InputStorePaths& paths,
+    const std::string& molecule_file,
+    const std::vector<bool>* source_rows) {
+  std::error_code ec;
+  std::filesystem::remove(paths.source_rows_parquet, ec);
+  manifest.molecule_source_file = normalize_path_for_store(molecule_file);
+  if (!molecule_file.empty() && file_exists(molecule_file)) {
+    manifest.molecule_source_size = static_cast<std::uint64_t>(file_size_or_zero(molecule_file));
+    manifest.molecule_source_signature = input_file_content_signature(molecule_file);
+  }
+  if (source_rows != nullptr) {
+    write_source_rows(paths.source_rows_parquet, *source_rows);
+    manifest.n_source_rows = static_cast<std::int64_t>(source_rows->size());
+    manifest.has_source_rows = true;
+  }
+}
+
 nlohmann::json manifest_to_json(const InputStoreManifest& manifest) {
   auto normalized = manifest;
   normalized.has_molecule_rows = normalized.has_molecule_rows || normalized.has_molecules;
@@ -2778,7 +2921,12 @@ nlohmann::json manifest_to_json(const InputStoreManifest& manifest) {
       {"has_sample_id", normalized.has_sample_id},
       {"has_fov_id", normalized.has_fov_id},
       {"has_overlaps_nucleus", normalized.has_overlaps_nucleus},
-      {"has_nucleus_distance", normalized.has_nucleus_distance}};
+      {"has_nucleus_distance", normalized.has_nucleus_distance},
+      {"molecule_source_file", normalized.molecule_source_file},
+      {"molecule_source_size", normalized.molecule_source_size},
+      {"molecule_source_signature", normalized.molecule_source_signature},
+      {"n_source_rows", normalized.n_source_rows},
+      {"has_source_rows", normalized.has_source_rows}};
 }
 
 InputStoreManifest manifest_from_json(const nlohmann::json& json, const std::filesystem::path& root) {
@@ -2809,6 +2957,11 @@ InputStoreManifest manifest_from_json(const nlohmann::json& json, const std::fil
   manifest.has_fov_id = json.value("has_fov_id", false);
   manifest.has_overlaps_nucleus = json.value("has_overlaps_nucleus", false);
   manifest.has_nucleus_distance = json.value("has_nucleus_distance", false);
+  manifest.molecule_source_file = json.value("molecule_source_file", "");
+  manifest.molecule_source_size = json.value("molecule_source_size", static_cast<std::uint64_t>(0));
+  manifest.molecule_source_signature = json.value("molecule_source_signature", "");
+  manifest.n_source_rows = json.value("n_source_rows", static_cast<std::int64_t>(0));
+  manifest.has_source_rows = json.value("has_source_rows", false);
   manifest.has_molecule_rows = manifest.has_molecule_rows || manifest.has_molecules;
   manifest.has_molecules = manifest.has_molecules || manifest.has_molecule_rows;
   if (manifest.store_mode.empty()) {
@@ -2941,7 +3094,9 @@ InputStoreManifest write_store_from_table(
     const TranscriptTable& table,
     const CellTable& cells,
     const std::vector<std::string>* transcript_crop_ids,
-    const InputStoreBuildOptions& options) {
+    const InputStoreBuildOptions& options,
+    const std::string& molecule_file = {},
+    const std::vector<bool>* source_rows = nullptr) {
   const auto paths = make_input_store_paths(options.store_dir);
   ensure_directory(paths.root_dir);
   const auto counts = build_counts_from_table(table, cells, transcript_crop_ids);
@@ -2980,6 +3135,8 @@ InputStoreManifest write_store_from_table(
   manifest.has_fov_id = !counts.cells.fov_ids.empty();
   manifest.has_overlaps_nucleus = options.materialize_molecules && !table.overlaps_nucleus.empty();
   manifest.has_nucleus_distance = options.materialize_molecules && !table.nucleus_distance.empty();
+  record_molecule_source(
+      manifest, paths, molecule_file, options.materialize_molecules ? source_rows : nullptr);
   write_manifest(manifest);
   return manifest;
 }
@@ -3036,7 +3193,8 @@ InputStoreManifest write_encoded_full_store(
     const std::string& source_signature,
     const std::string& filter_signature,
     const EncodedMoleculeStore& encoded,
-    const InputStoreBuildOptions& options) {
+    const InputStoreBuildOptions& options,
+    const std::string& molecule_file) {
   const auto paths = make_input_store_paths(options.store_dir);
   ensure_directory(paths.root_dir);
   write_genes(paths.genes_parquet, encoded.counts.genes, options.parquet_row_group_size);
@@ -3071,6 +3229,8 @@ InputStoreManifest write_encoded_full_store(
   manifest.has_fov_id = !encoded.counts.cells.fov_ids.empty();
   manifest.has_overlaps_nucleus = encoded.has_overlaps_nucleus;
   manifest.has_nucleus_distance = encoded.has_nucleus_distance;
+  record_molecule_source(
+      manifest, paths, molecule_file, encoded.has_source_rows ? &encoded.source_rows : nullptr);
   write_manifest(manifest);
   return manifest;
 }
@@ -3086,7 +3246,8 @@ InputStorePaths make_input_store_paths(const std::string& root_dir) {
       (root / "cells.parquet").string(),
       (root / "cell_gene_counts.parquet").string(),
       (root / "molecules.parquet").string(),
-      (root / "cell_offsets.parquet").string()};
+      (root / "cell_offsets.parquet").string(),
+      (root / "source_rows.parquet").string()};
 }
 
 InputStoreManifest read_input_store_manifest(const std::string& store_dir) {
@@ -3234,7 +3395,8 @@ InputStoreManifest build_xenium_input_store(
         source_signature,
         filter_signature,
         encoded,
-        store_options);
+        store_options,
+        transcripts_parquet);
   }
 
   auto bundle = load_xenium_bundle(manifest_path, load_options);
@@ -3252,6 +3414,15 @@ InputStoreManifest build_xenium_input_store(
         candidate_counts,
         "Xenium counts-to-full store upgrade");
   }
+  // The rows of a delimited transcript file that became molecules, in the
+  // order of the transcript table.
+  std::vector<bool> source_rows;
+  if (bundle.has_transcript_source_rows) {
+    source_rows.assign(static_cast<std::size_t>(bundle.n_transcript_source_rows), false);
+    for (const auto row : bundle.transcript_source_rows) {
+      source_rows[static_cast<std::size_t>(row)] = true;
+    }
+  }
   return write_store_from_table(
       "xenium",
       manifest_path,
@@ -3261,7 +3432,9 @@ InputStoreManifest build_xenium_input_store(
       bundle.transcripts,
       cells,
       bundle.transcript_crop_ids.empty() ? nullptr : &bundle.transcript_crop_ids,
-      store_options);
+      store_options,
+      bundle.used_parquet ? transcripts_parquet : transcripts_csv,
+      bundle.has_transcript_source_rows ? &source_rows : nullptr);
 }
 
 InputStoreManifest build_tabular_input_store(
@@ -3332,7 +3505,8 @@ InputStoreManifest build_tabular_input_store(
         source_signature,
         filter_signature,
         encoded,
-        store_options);
+        store_options,
+        source.molecules_path);
   }
 
   auto bundle = load_tabular_bundle(source, load_options);
@@ -3356,7 +3530,8 @@ InputStoreManifest build_tabular_input_store(
       bundle.transcripts,
       cells,
       bundle.transcript_crop_ids.empty() ? nullptr : &bundle.transcript_crop_ids,
-      store_options);
+      store_options,
+      source.molecules_path);
 }
 
 std::vector<std::string> load_input_store_gene_names(const InputStorePaths& paths) {
@@ -3785,6 +3960,534 @@ CellControlCounts load_xenium_cell_controls(
       }
     }
   }
+  return out;
+}
+
+// --- Rows of the source file that a store holds ---
+
+namespace {
+
+// A 64-bit mark of the gene and cell of a molecule (the finalizer of
+// splitmix64 over the two indices).
+std::uint64_t molecule_mark(std::int64_t gene_idx, std::int64_t cell_idx) {
+  std::uint64_t v = (static_cast<std::uint64_t>(gene_idx) << 32) ^
+      static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell_idx));
+  v += 0x9E3779B97F4A7C15ULL;
+  v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  v = (v ^ (v >> 27)) * 0x94D049BB133111EBULL;
+  return v ^ (v >> 31);
+}
+
+// Calls fn(row_group, reader) for every row group of a Parquet file, on up
+// to num_threads threads, each with a reader of its own. The first exception
+// of a thread stops the others and is thrown again here.
+template <class Fn>
+void for_each_row_group(
+    const std::string& path,
+    int num_threads,
+    const std::vector<int>& dictionary_columns,
+    Fn&& fn) {
+  // The file's metadata is read once and shared by the readers of the threads.
+  std::shared_ptr<parquet::FileMetaData> metadata;
+  {
+    auto reader = parquet::ParquetFileReader::OpenFile(path, false);
+    metadata = reader->metadata();
+  }
+  const int n_groups = metadata->num_row_groups();
+  const int threads = std::max(1, std::min(num_threads, n_groups));
+  std::atomic<int> next{0};
+  std::exception_ptr error;
+  std::mutex error_mutex;
+  auto work = [&]() {
+    try {
+      auto input = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open parquet input");
+      parquet::ArrowReaderProperties properties;
+      properties.set_use_threads(false);
+      properties.set_batch_size(1 << 16);
+      for (const int column : dictionary_columns) properties.set_read_dictionary(column, true);
+      parquet::arrow::FileReaderBuilder builder;
+      arrow_check(builder.Open(input, parquet::default_reader_properties(), metadata), "Open parquet reader");
+      builder.properties(properties);
+      auto reader = arrow_unwrap(builder.Build(), "Build parquet reader");
+      while (true) {
+        const int group = next.fetch_add(1);
+        if (group >= n_groups) break;
+        fn(group, *reader);
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(error_mutex);
+      if (!error) error = std::current_exception();
+      next.store(n_groups);
+    }
+  };
+  if (threads == 1) {
+    work();
+  } else {
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
+    for (auto& thread : pool) thread.join();
+  }
+  if (error) std::rethrow_exception(error);
+}
+
+// First row of every row group of a Parquet file, then the number of rows.
+std::vector<std::int64_t> parquet_row_group_starts(const std::string& path) {
+  auto reader = parquet::ParquetFileReader::OpenFile(path, false);
+  const auto metadata = reader->metadata();
+  std::vector<std::int64_t> starts;
+  std::int64_t offset = 0;
+  for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+    starts.push_back(offset);
+    offset += metadata->RowGroup(rg)->num_rows();
+  }
+  starts.push_back(offset);
+  return starts;
+}
+
+// One integer code per row of a string column of a batch, computed once per
+// distinct value: per dictionary entry when the column is read as a
+// dictionary, per distinct string otherwise.
+class StringCodes {
+ public:
+  template <class Coder>
+  StringCodes(const std::shared_ptr<arrow::Array>& array, Coder&& coder) : view_(array) {
+    const std::int64_t n = array->length();
+    codes_.resize(static_cast<std::size_t>(n));
+    if (view_.dict_arr != nullptr) {
+      constexpr std::int32_t kUnset = std::numeric_limits<std::int32_t>::min();
+      std::vector<std::int32_t> by_entry(static_cast<std::size_t>(view_.dict_arr->dictionary()->length()), kUnset);
+      std::int32_t null_code = kUnset;
+      for (std::int64_t i = 0; i < n; ++i) {
+        if (view_.dict_arr->IsNull(i)) {
+          if (null_code == kUnset) null_code = coder(std::string());
+          codes_[static_cast<std::size_t>(i)] = null_code;
+          continue;
+        }
+        auto& code = by_entry[static_cast<std::size_t>(view_.dict_indices.int64_value(i))];
+        if (code == kUnset) code = coder(view_.value(i));
+        codes_[static_cast<std::size_t>(i)] = code;
+      }
+      return;
+    }
+    std::unordered_map<std::string, std::int32_t> by_value;
+    for (std::int64_t i = 0; i < n; ++i) {
+      const std::string value = view_.value(i);
+      auto it = by_value.find(value);
+      if (it == by_value.end()) it = by_value.emplace(value, coder(value)).first;
+      codes_[static_cast<std::size_t>(i)] = it->second;
+    }
+  }
+
+  std::int32_t operator[](std::int64_t i) const { return codes_[static_cast<std::size_t>(i)]; }
+
+ private:
+  StringArrayView view_;
+  std::vector<std::int32_t> codes_;
+};
+
+// The size a store recorded for one of its source files, by file name: from
+// the content signature when the store has one, else from the fingerprint.
+// The content signature of the file is returned when recorded.
+struct RecordedSourceFile {
+  bool found = false;
+  std::uint64_t size = 0;
+  std::string signature;
+};
+
+RecordedSourceFile recorded_source_file(const InputStoreManifest& manifest, const std::string& file_name) {
+  RecordedSourceFile out;
+  for (const auto& line : split_lines(manifest.source_signature)) {
+    // name|size|signature
+    const auto first = line.find('|');
+    const auto second = first == std::string::npos ? std::string::npos : line.find('|', first + 1);
+    if (second == std::string::npos) continue;
+    if (std::filesystem::path(line.substr(0, first)).filename().generic_string() != file_name) continue;
+    try {
+      out.size = static_cast<std::uint64_t>(std::stoull(line.substr(first + 1, second - first - 1)));
+    } catch (...) {
+      continue;
+    }
+    out.signature = line.substr(second + 1);
+    out.found = true;
+    return out;
+  }
+  for (const auto& [name, size] : fingerprint_names_and_sizes(manifest.source_fingerprint)) {
+    if (name != file_name) continue;
+    try {
+      out.size = static_cast<std::uint64_t>(std::stoull(size));
+    } catch (...) {
+      continue;
+    }
+    out.found = true;
+    return out;
+  }
+  return out;
+}
+
+// The transcript file a Xenium store was built from, as the store recorded
+// it: the source file listed after the manifest.
+std::string recorded_xenium_transcript_file(const InputStoreManifest& manifest) {
+  if (!manifest.molecule_source_file.empty()) return manifest.molecule_source_file;
+  const auto lines = split_lines(manifest.source_fingerprint);
+  if (lines.size() >= 2) {
+    const auto& line = lines[1];
+    const auto last = line.rfind('|');
+    if (last != std::string::npos) {
+      if (line.compare(last + 1, std::string::npos, "missing") == 0) return line.substr(0, last);
+      const auto middle = line.rfind('|', last == 0 ? 0 : last - 1);
+      if (middle != std::string::npos) return line.substr(0, middle);
+    }
+  }
+  return (std::filesystem::path(manifest.source_path).parent_path() / "transcripts.parquet").string();
+}
+
+// The row filters a Xenium store recorded in its filter signature.
+struct RecordedRowFilters {
+  std::vector<CropBox> crops;
+  double min_qv = -1.0;
+  bool keep_unassigned = false;
+  std::unordered_set<std::string> cell_filter;
+};
+
+RecordedRowFilters recorded_row_filters(const InputStoreManifest& manifest) {
+  RecordedRowFilters out;
+  nlohmann::json json;
+  try {
+    json = nlohmann::json::parse(manifest.filter_signature);
+  } catch (const std::exception&) {
+    throw std::runtime_error(
+        "input store " + manifest.root_dir + " records no readable row filters; the rows of the source file "
+        "that it holds cannot be derived");
+  }
+  for (const auto& entry : json.value("crops", nlohmann::json::array())) {
+    CropBox crop;
+    crop.crop_id = entry.value("crop_id", "");
+    crop.xmin = entry.value("xmin", 0.0);
+    crop.xmax = entry.value("xmax", 0.0);
+    crop.ymin = entry.value("ymin", 0.0);
+    crop.ymax = entry.value("ymax", 0.0);
+    crop.zmin = entry.value("zmin", 0.0);
+    crop.zmax = entry.value("zmax", 0.0);
+    crop.has_z = entry.value("has_z", false);
+    out.crops.push_back(crop);
+  }
+  out.min_qv = json.value("min_qv", -1.0);
+  out.keep_unassigned = json.value("keep_unassigned", false);
+  out.cell_filter = make_string_filter_set(json.value("cell_filter", std::vector<std::string>{}));
+  return out;
+}
+
+// source_rows.parquet of a store.
+std::vector<bool> read_source_rows(const std::string& path, std::int64_t expected_rows) {
+  auto input = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open source rows");
+  parquet::arrow::FileReaderBuilder builder;
+  arrow_check(builder.Open(input), "Open source rows reader");
+  auto reader = arrow_unwrap(builder.Build(), "Build source rows reader");
+  const std::int64_t n = reader->parquet_reader()->metadata()->num_rows();
+  if (n != expected_rows) {
+    throw std::runtime_error(
+        path + " holds " + std::to_string(n) + " rows, the store's manifest records " +
+        std::to_string(expected_rows) + " rows of the source file");
+  }
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Read source rows schema");
+  const int column = schema->GetFieldIndex("in_store");
+  if (column < 0) throw std::runtime_error(path + " has no column in_store");
+  std::vector<bool> out(static_cast<std::size_t>(n), false);
+  std::int64_t row = 0;
+  for (int rg = 0; rg < reader->num_row_groups(); ++rg) {
+    auto batches = arrow_unwrap(reader->GetRecordBatchReader({rg}, {column}), "Read source rows");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    while (true) {
+      arrow_check(batches->ReadNext(&batch), "Read source rows batch");
+      if (!batch) break;
+      const auto flags = std::static_pointer_cast<arrow::BooleanArray>(batch->column(0));
+      for (std::int64_t i = 0; i < flags->length(); ++i, ++row) {
+        if (flags->Value(i)) out[static_cast<std::size_t>(row)] = true;
+      }
+    }
+  }
+  return out;
+}
+
+// The sum, over the molecules of a store, of the mark of the molecule's gene
+// and cell times its position in the input plus one (modulo 2^64): equal for
+// two orderings of molecules only when they place the same gene and cell at
+// every position, up to coincidences of a 64-bit sum.
+std::uint64_t store_order_mark(const InputStorePaths& paths, int num_threads) {
+  std::shared_ptr<arrow::Schema> schema;
+  {
+    auto input = arrow_unwrap(arrow::io::ReadableFile::Open(paths.molecules_parquet), "Open store molecules");
+    parquet::arrow::FileReaderBuilder builder;
+    arrow_check(builder.Open(input), "Open store molecules reader");
+    auto reader = arrow_unwrap(builder.Build(), "Build store molecules reader");
+    arrow_check(reader->GetSchema(&schema), "Read store molecules schema");
+  }
+  std::vector<int> columns;
+  for (const char* name : {"obs_id", "gene_idx", "cell_idx"}) {
+    const int column = schema->GetFieldIndex(name);
+    if (column < 0) {
+      throw std::runtime_error(paths.molecules_parquet + " has no column " + name);
+    }
+    columns.push_back(column);
+  }
+  std::mutex mutex;
+  std::uint64_t total = 0;
+  for_each_row_group(paths.molecules_parquet, num_threads, {}, [&](int group, parquet::arrow::FileReader& reader) {
+    auto batches = arrow_unwrap(reader.GetRecordBatchReader({group}, columns), "Read store molecules");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    std::uint64_t sum = 0;
+    while (true) {
+      arrow_check(batches->ReadNext(&batch), "Read store molecule batch");
+      if (!batch) break;
+      NumericArrayView obs(batch->GetColumnByName("obs_id"));
+      NumericArrayView gene(batch->GetColumnByName("gene_idx"));
+      NumericArrayView cell(batch->GetColumnByName("cell_idx"));
+      for (std::int64_t i = 0; i < batch->num_rows(); ++i) {
+        sum += molecule_mark(gene.int64_value(i), cell.int64_value(i)) *
+            (static_cast<std::uint64_t>(obs.int64_value(i)) + 1U);
+      }
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    total += sum;
+  });
+  return total;
+}
+
+// The rows of a Xenium Parquet transcript file that pass the row filters
+// and the gene list a store recorded, with the check that they reproduce
+// the store's molecules.
+std::vector<bool> replay_xenium_source_rows(
+    const InputStoreManifest& manifest,
+    const InputStorePaths& paths,
+    const std::string& transcripts,
+    int num_threads) {
+  const auto filters = recorded_row_filters(manifest);
+  const UnionBounds bounds = union_bounds(filters.crops);
+  std::unordered_map<std::string, std::int32_t> gene_index;
+  {
+    const auto genes = load_input_store_gene_names(paths);
+    for (std::size_t g = 0; g < genes.size(); ++g) gene_index.emplace(genes[g], static_cast<std::int32_t>(g));
+  }
+  std::unordered_map<std::string, std::int32_t> cell_index;
+  {
+    const auto cells = read_string_column(read_parquet_table(paths.cells_parquet), "cell_id");
+    cell_index.reserve(cells.size());
+    for (std::size_t c = 0; c < cells.size(); ++c) cell_index.emplace(cells[c], static_cast<std::int32_t>(c));
+  }
+
+  std::shared_ptr<arrow::Schema> schema;
+  {
+    auto input = arrow_unwrap(arrow::io::ReadableFile::Open(transcripts), "Open Xenium transcript parquet");
+    parquet::arrow::FileReaderBuilder builder;
+    arrow_check(builder.Open(input), "Open Xenium transcript parquet reader");
+    auto reader = arrow_unwrap(builder.Build(), "Build Xenium transcript parquet reader");
+    arrow_check(reader->GetSchema(&schema), "Read Xenium transcript parquet schema");
+  }
+  const auto gene_col = find_first_field(schema, {"feature_name", "gene", "gene_name", "gene_id"}, "gene");
+  const auto cell_col = find_first_field(schema, {"cell_id", "cell"}, "cell id");
+  const auto x_col = find_first_field(schema, {"x_location", "x"}, "x");
+  const auto y_col = find_first_field(schema, {"y_location", "y"}, "y");
+  const auto z_col = find_optional_field(schema, {"z_location", "z"});
+  const auto qv_col = find_optional_field(schema, {"qv"});
+  std::vector<int> projected = {static_cast<int>(x_col), static_cast<int>(y_col)};
+  if (z_col.has_value()) projected.push_back(static_cast<int>(*z_col));
+  if (qv_col.has_value()) projected.push_back(static_cast<int>(*qv_col));
+  projected.push_back(static_cast<int>(gene_col));
+  projected.push_back(static_cast<int>(cell_col));
+  std::vector<int> dictionary_columns;
+  for (const auto column : {gene_col, cell_col}) {
+    const auto type = schema->field(static_cast<int>(column))->type()->id();
+    if (type == arrow::Type::STRING || type == arrow::Type::LARGE_STRING) {
+      dictionary_columns.push_back(static_cast<int>(column));
+    }
+  }
+
+  // Codes: a gene of the store's gene list has its index, any other feature
+  // -1; a cell that passes the cell filters has its index in the store (-2
+  // when the store has no such cell), any other cell -1.
+  const auto gene_code = [&](const std::string& gene) -> std::int32_t {
+    const auto it = gene.empty() ? gene_index.end() : gene_index.find(gene);
+    return it == gene_index.end() ? -1 : it->second;
+  };
+  const auto cell_code = [&](const std::string& cell) -> std::int32_t {
+    if (!filters.keep_unassigned && is_unassigned_cell_id(cell)) return -1;
+    if (!passes_string_filter(cell, filters.cell_filter)) return -1;
+    const auto it = cell_index.find(cell);
+    return it == cell_index.end() ? -2 : it->second;
+  };
+
+  // Per row group: the rows kept, their number, and the two sums from which
+  // the order mark follows once the number of rows kept before the group is
+  // known (sum of marks times rank within the group plus one; sum of marks).
+  struct Group {
+    std::vector<bool> kept;
+    std::int64_t n_kept = 0;
+    std::uint64_t ranked = 0;
+    std::uint64_t plain = 0;
+  };
+  const auto starts = parquet_row_group_starts(transcripts);
+  std::vector<Group> groups(starts.size() - 1);
+  for_each_row_group(transcripts, num_threads, dictionary_columns, [&](int g, parquet::arrow::FileReader& reader) {
+    auto& group = groups[static_cast<std::size_t>(g)];
+    group.kept.assign(static_cast<std::size_t>(starts[static_cast<std::size_t>(g) + 1] - starts[static_cast<std::size_t>(g)]), false);
+    auto batches = arrow_unwrap(reader.GetRecordBatchReader({g}, projected), "Read Xenium transcript row group");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    std::size_t row_in_group = 0;
+    while (true) {
+      arrow_check(batches->ReadNext(&batch), "Read Xenium transcript batch");
+      if (!batch) break;
+      int col = 0;
+      NumericArrayView x_view(batch->column(col++));
+      NumericArrayView y_view(batch->column(col++));
+      std::optional<NumericArrayView> z_view;
+      if (z_col.has_value()) z_view.emplace(batch->column(col++));
+      std::optional<NumericArrayView> qv_view;
+      if (qv_col.has_value()) qv_view.emplace(batch->column(col++));
+      const StringCodes genes(batch->column(col++), gene_code);
+      const StringCodes cells(batch->column(col++), cell_code);
+      for (std::int64_t row = 0; row < batch->num_rows(); ++row, ++row_in_group) {
+        const double x = x_view.value(row);
+        const double y = y_view.value(row);
+        const double z = z_view.has_value() ? z_view->value(row) : 0.0;
+        if (!passes_union_bounds(x, y, z, bounds)) continue;
+        if (filters.min_qv >= 0.0 && qv_view.has_value()) {
+          const double qv = qv_view->value(row);
+          if (!std::isfinite(qv) || qv < filters.min_qv) continue;
+        }
+        if (!filters.crops.empty() && assign_crop_id(x, y, z, filters.crops).empty()) continue;
+        const std::int32_t cell = cells[row];
+        if (cell == -1) continue;
+        const std::int32_t gene = genes[row];
+        if (gene < 0) continue;
+        group.kept[row_in_group] = true;
+        ++group.n_kept;
+        const std::uint64_t mark = molecule_mark(gene, cell);
+        group.ranked += mark * static_cast<std::uint64_t>(group.n_kept);
+        group.plain += mark;
+      }
+    }
+  });
+
+  std::vector<bool> out(static_cast<std::size_t>(starts.back()), false);
+  std::int64_t n_kept = 0;
+  std::uint64_t mark = 0;
+  for (std::size_t g = 0; g < groups.size(); ++g) {
+    const auto& group = groups[g];
+    mark += group.ranked + static_cast<std::uint64_t>(n_kept) * group.plain;
+    n_kept += group.n_kept;
+    const auto first = static_cast<std::size_t>(starts[g]);
+    for (std::size_t i = 0; i < group.kept.size(); ++i) {
+      if (group.kept[i]) out[first + i] = true;
+    }
+    groups[g].kept = std::vector<bool>();
+  }
+  const std::string what =
+      "the row filters and gene list recorded by input store " + manifest.root_dir + ", applied to " + transcripts;
+  if (n_kept != static_cast<std::int64_t>(manifest.n_molecules)) {
+    throw std::runtime_error(
+        what + ", keep " + std::to_string(n_kept) + " rows, but the store holds " +
+        std::to_string(manifest.n_molecules) + " molecules: the file is not the one the store was built "
+        "from, or the store was built with filters that it does not record");
+  }
+  if (mark != store_order_mark(paths, num_threads)) {
+    throw std::runtime_error(
+        what + ", keep as many rows as the store holds molecules, but not the same gene and cell at every "
+        "position in the input: the file is not the one the store was built from");
+  }
+  return out;
+}
+
+}  // namespace
+
+InputStoreSourceRows read_input_store_source_rows(
+    const std::string& store_dir,
+    const InputStoreSourceRowsOptions& options) {
+  const auto manifest = read_input_store_manifest(store_dir);
+  const auto paths = make_input_store_paths(store_dir);
+  if (!manifest.has_molecule_rows) {
+    throw std::runtime_error("input store " + store_dir + " holds no molecule rows");
+  }
+  InputStoreSourceRows out;
+  out.store_dir = std::filesystem::absolute(std::filesystem::path(store_dir)).string();
+  out.n_molecules = static_cast<std::int64_t>(manifest.n_molecules);
+
+  if (!options.rows) {
+    // What the store records about its molecule file.
+    if (manifest.has_source_rows || !manifest.molecule_source_file.empty()) {
+      out.source_file = manifest.molecule_source_file;
+      out.source_size = manifest.molecule_source_size;
+      out.source_signature = manifest.molecule_source_signature;
+    } else if (manifest.source_type == "xenium") {
+      out.source_file = recorded_xenium_transcript_file(manifest);
+      const auto known = recorded_source_file(
+          manifest, std::filesystem::path(out.source_file).filename().generic_string());
+      out.source_size = known.found ? known.size : 0;
+      out.source_signature = known.signature;
+    }
+    out.n_source_rows = manifest.has_source_rows ? manifest.n_source_rows : -1;
+    out.source_name = std::filesystem::path(out.source_file).filename().generic_string();
+    return out;
+  }
+
+  if (manifest.has_source_rows) {
+    if (!file_exists(paths.source_rows_parquet)) {
+      throw std::runtime_error(
+          "input store " + store_dir + " records source rows but has no " + paths.source_rows_parquet);
+    }
+    out.origin = "stored";
+    out.source_file = manifest.molecule_source_file;
+    out.source_size = manifest.molecule_source_size;
+    out.source_signature = manifest.molecule_source_signature;
+    out.n_source_rows = manifest.n_source_rows;
+    out.in_store = read_source_rows(paths.source_rows_parquet, manifest.n_source_rows);
+    const auto marked = static_cast<std::int64_t>(std::count(out.in_store.begin(), out.in_store.end(), true));
+    if (marked != out.n_molecules) {
+      throw std::runtime_error(
+          paths.source_rows_parquet + " marks " + std::to_string(marked) + " rows, the store holds " +
+          std::to_string(out.n_molecules) + " molecules");
+    }
+  } else {
+    if (manifest.source_type != "xenium") {
+      throw std::runtime_error(
+          "input store " + store_dir + " (source type \"" + manifest.source_type + "\") does not record "
+          "which rows of its source file it holds, and they can be derived only for a Xenium Parquet "
+          "transcript file");
+    }
+    const std::string recorded = recorded_xenium_transcript_file(manifest);
+    const std::string recorded_name = std::filesystem::path(recorded).filename().generic_string();
+    if (!is_parquet_extension(file_extension_lower(recorded))) {
+      throw std::runtime_error(
+          "input store " + store_dir + " was built from " + recorded_name + " and does not record which "
+          "rows of it it holds; they can be derived only for a Parquet transcript file");
+    }
+    const std::string transcripts = options.source_file.empty() ? recorded : options.source_file;
+    if (!file_exists(transcripts)) {
+      throw std::runtime_error(
+          "the transcript file of input store " + store_dir + " was not found at " + transcripts +
+          (options.source_file.empty() ? " (the path the store recorded); pass source_file" : ""));
+    }
+    const auto size = static_cast<std::uint64_t>(file_size_or_zero(transcripts));
+    const std::string signature = input_file_content_signature(transcripts);
+    const auto known = recorded_source_file(manifest, recorded_name);
+    if (known.found && known.size != size) {
+      throw std::runtime_error(
+          transcripts + " has " + std::to_string(size) + " bytes, the transcript file input store " + store_dir +
+          " was built from had " + std::to_string(known.size) + ": not the same file");
+    }
+    if (known.found && !known.signature.empty() && known.signature != signature) {
+      throw std::runtime_error(
+          "the content signature of " + transcripts + " differs from the one input store " + store_dir +
+          " recorded for its transcript file: not the same file");
+    }
+    out.origin = "replayed";
+    out.source_file = options.source_file.empty() ? recorded : normalize_path_for_store(transcripts);
+    out.source_size = size;
+    out.source_signature = signature;
+    out.in_store = replay_xenium_source_rows(manifest, paths, transcripts, std::max(options.num_threads, 1));
+    out.n_source_rows = static_cast<std::int64_t>(out.in_store.size());
+  }
+  out.source_name = std::filesystem::path(out.source_file).filename().generic_string();
   return out;
 }
 

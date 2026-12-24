@@ -210,6 +210,7 @@ if (CELLADMIX_BUILD_TESTS)
     tests/test_nmf_stability.cpp
     tests/test_run_store.cpp
     tests/test_simulation.cpp
+    tests/test_source_rows.cpp
     tests/test_tabular.cpp
     tests/test_workflow.cpp
     tests/test_xenium.cpp

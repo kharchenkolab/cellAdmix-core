@@ -308,6 +308,8 @@ struct CorrectionRemovalOptions {
   // position in the input (the store's obs_id), "store" by row of the
   // store's molecules.parquet (molecules grouped by cell).
   std::string order = "input";
+  // Threads that read the row groups of the obs_id columns.
+  int num_threads = 1;
 };
 
 struct CorrectionRemoval {
@@ -328,13 +330,106 @@ struct CorrectionRemoval {
 };
 
 // Read which molecules of the input a corrected run removed. Only the obs_id
-// columns of the runs and the store are read, one row group at a time;
+// columns of the runs and the store are read, row group by row group;
 // nothing is recomputed. Throws when the run is not a corrected run, a run
 // or the store cannot be found, or the obs_id columns are inconsistent
 // (repeated or out-of-range rows).
 CorrectionRemoval read_correction_removal(
     const std::string& corrected_run_path_or_dir,
     const CorrectionRemovalOptions& options = {});
+
+// --- The states of a correction by row of the source file ---
+//
+// read_correction_removal gives the states by position in the input. A tool
+// that reads the source molecule file itself (the transcript file of a
+// Xenium bundle, a tabular molecule file) needs them by row of that file:
+// read_correction_source_rows returns one state per row, 1 kept by the
+// correction, 0 removed by it, -1 not seen by it (the row is not a molecule
+// of the input store, or the molecule was not part of the fit run). The rows
+// of the file that the store holds come from the store
+// (read_input_store_source_rows in input_store.hpp).
+//
+// A removal file holds the same result in one Parquet file that can be read
+// without the runs and the store: a column `state` (int8) with one row per
+// row of the source file, and, under the key "celladmix_removal" of the
+// file's key-value metadata, a JSON object with the fields of
+// CorrectionSourceRows other than the states (format "celladmix_removal/1").
+// read_correction_source_rows accepts the directory of a corrected run or a
+// removal file.
+
+struct CorrectionSourceRowsOptions {
+  // As in CorrectionRemovalOptions; used when the path is a corrected run.
+  std::string parent_run;
+  std::string input_store;
+  // The source molecule file, for an input store that does not record which
+  // rows it holds and whose file is no longer at the recorded path
+  // (InputStoreSourceRowsOptions::source_file).
+  std::string source_file;
+  // false: only describe the correction and the source file; no states are
+  // read. The counts are then known only for a removal file, and the number
+  // of rows of the source file only when the file or the store records it.
+  bool states = true;
+  int num_threads = 1;
+};
+
+struct CorrectionSourceRows {
+  // "runs" when read from a corrected run, "file" when read from a removal
+  // file, and the absolute path that was read.
+  std::string origin;
+  std::string path;
+
+  // The correction. correction_id is a 64-bit FNV-1a hash (16 hexadecimal
+  // digits) over the sizes and content signatures of the molecules.parquet
+  // of every run from the corrected run to the fit run and of the input
+  // store; it does not depend on where the runs are, and a removal file
+  // carries the id of the runs it was written from. The directories are
+  // those used when the states were derived.
+  std::string correction_id;
+  std::string correction_name;  // directory name of the corrected run
+  std::string corrected_run;
+  std::string fit_run;
+  std::string input_store;
+  int chain_length = 0;
+  // How the rows of the source file that the store holds were obtained:
+  // "stored" or "replayed" (InputStoreSourceRows::origin); empty when no
+  // states were read from runs.
+  std::string source_rows_origin;
+
+  // The source molecule file: path (as recorded by the store, or as given),
+  // file name, size in bytes, content signature
+  // (input_file_content_signature) and number of rows. Size 0, an empty
+  // signature and -1 rows stand for values that are not known.
+  std::string source_file;
+  std::string source_name;
+  std::uint64_t source_size = 0;
+  std::string source_signature;
+  std::int64_t n_source_rows = -1;
+
+  // One state per row of the source file: 1 kept by the correction, 0
+  // removed by it, -1 not seen by it; the counts of the three states (-1
+  // when not known); and the 64-bit FNV-1a hash (16 hexadecimal digits) of
+  // the states as bytes (0x01, 0x00, 0xFF) in row order.
+  bool has_states = false;
+  std::vector<std::int8_t> state;
+  std::int64_t n_kept = -1;
+  std::int64_t n_removed = -1;
+  std::int64_t n_not_seen = -1;
+  std::string state_digest;
+};
+
+// Read the states of a correction by row of the source file, from the
+// directory of a corrected run or from a removal file. Throws as
+// read_correction_removal and read_input_store_source_rows do, and when a
+// removal file is not one, or its states do not have the recorded digest.
+CorrectionSourceRows read_correction_source_rows(
+    const std::string& corrected_run_or_removal_file,
+    const CorrectionSourceRowsOptions& options = {});
+
+// Write a removal file (see above). The result must hold a state of 1, 0 or
+// -1 for every row of the source file; the counts and the digest written are
+// computed from these states. The file is written under a temporary name and
+// renamed.
+void write_correction_removal_file(const CorrectionSourceRows& rows, const std::string& path);
 
 // --- Positions of factor molecules within their cells ---
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
@@ -65,6 +66,12 @@ struct XeniumBundleData {
   std::vector<std::string> transcript_crop_ids;
   std::vector<std::string> cell_crop_ids;
   bool used_parquet = false;
+  // When the transcript file was read as delimited text: the row of the file
+  // of every loaded transcript (zero-based among the records after the
+  // header, empty lines not counted) and the number of rows of the file.
+  bool has_transcript_source_rows = false;
+  std::vector<std::int64_t> transcript_source_rows;
+  std::int64_t n_transcript_source_rows = 0;
 };
 
 // Parse a Xenium experiment manifest from disk.

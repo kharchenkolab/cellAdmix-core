@@ -285,7 +285,12 @@ Behavior:
 The molecules of a bundle or table are read once into an encoded Parquet
 store under `<output_dir>/input_store` (`store.json`, `genes.parquet`,
 `cells.parquet`, `cell_gene_counts.parquet`, `molecules.parquet`,
-`cell_offsets.parquet`), which every later step reads. `store.json` records,
+`cell_offsets.parquet`, `source_rows.parquet`), which every later step
+reads. `source_rows.parquet` tells, for every row of the molecule file,
+whether the store holds it as a molecule, and `store.json` gives that file's
+path, size, content signature and number of rows; with them the molecules of
+the store, and the molecules a correction removed, can be named by row of
+the molecule file ([interface.md](interface.md)). `store.json` also records,
 for each source file (the Xenium manifest, the transcript table and the cell
 table; for tabular input the molecule table, the mask and the cell metadata),
 its absolute path, size and modification time, and a content signature that

@@ -3,6 +3,8 @@
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/result.h>
+#include <arrow/util/compression.h>
+#include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/file_reader.h>
@@ -11,18 +13,22 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,6 +40,7 @@
 #include "celladmix/ncv.hpp"
 #include "celladmix/nmf_kl.hpp"
 #include "celladmix/pipeline_common.hpp"
+#include "celladmix/version.hpp"
 #include "celladmix/workflow.hpp"
 
 namespace celladmix {
@@ -2211,10 +2218,14 @@ RunManifest write_corrected_run(
 
 namespace {
 
-std::unique_ptr<parquet::arrow::FileReader> open_parquet_file_reader(const std::string& path) {
+// metadata: the file's metadata when it has been read already; the readers
+// of several threads then share one copy instead of parsing the footer each.
+std::unique_ptr<parquet::arrow::FileReader> open_parquet_file_reader(
+    const std::string& path,
+    std::shared_ptr<parquet::FileMetaData> metadata = nullptr) {
   auto input = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open parquet file");
   parquet::arrow::FileReaderBuilder builder;
-  arrow_check(builder.Open(input), "Open parquet reader");
+  arrow_check(builder.Open(input, parquet::default_reader_properties(), std::move(metadata)), "Open parquet reader");
   return arrow_unwrap(builder.Build(), "Build parquet reader");
 }
 
@@ -2315,6 +2326,12 @@ class BitVector {
   void reset(std::uint64_t i) { words_[static_cast<std::size_t>(i / 64)] &= ~(1ULL << (i % 64)); }
   bool test(std::uint64_t i) const {
     return ((words_[static_cast<std::size_t>(i / 64)] >> (i % 64)) & 1ULL) != 0ULL;
+  }
+  // Set a bit while other threads set bits of the same vector; returns
+  // whether the bit was already set.
+  bool set_shared(std::uint64_t i) {
+    const std::uint64_t mask = 1ULL << (i % 64);
+    return (__atomic_fetch_or(&words_[static_cast<std::size_t>(i / 64)], mask, __ATOMIC_RELAXED) & mask) != 0ULL;
   }
 
  private:
@@ -3249,26 +3266,65 @@ namespace {
 
 // Call visit(row, value) for every row of one integer column, read one row
 // group at a time.
+// The row groups are read on up to num_threads threads, each with a reader
+// of its own, so visit is called from several threads at once and in no
+// fixed order of rows; the first exception of a thread stops the others and
+// is thrown again here.
 template <class Visit>
-void for_each_int64_value(const std::string& path, const std::string& column, Visit&& visit) {
-  auto reader = open_parquet_file_reader(path);
-  std::shared_ptr<arrow::Schema> schema;
-  arrow_check(reader->GetSchema(&schema), "Get parquet column schema");
-  const int col = find_column_index(schema, column);
-  std::int64_t row = 0;
-  for (int rg = 0; rg < reader->num_row_groups(); ++rg) {
-    auto batches = arrow_unwrap(
-        reader->GetRecordBatchReader({rg}, {col}), "Get parquet column batch reader");
-    std::shared_ptr<arrow::RecordBatch> batch;
-    while (true) {
-      arrow_check(batches->ReadNext(&batch), "Read parquet column batch");
-      if (!batch) break;
-      NumericArrayView view(batch->column(0));
-      for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
-        visit(row, static_cast<std::int64_t>(view.value(i)));
-      }
+void for_each_int64_value(const std::string& path, const std::string& column, int num_threads, Visit&& visit) {
+  int col = 0;
+  std::vector<std::int64_t> starts;
+  std::shared_ptr<parquet::FileMetaData> metadata;
+  {
+    auto reader = open_parquet_file_reader(path);
+    std::shared_ptr<arrow::Schema> schema;
+    arrow_check(reader->GetSchema(&schema), "Get parquet column schema");
+    col = find_column_index(schema, column);
+    metadata = reader->parquet_reader()->metadata();
+    std::int64_t offset = 0;
+    for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+      starts.push_back(offset);
+      offset += metadata->RowGroup(rg)->num_rows();
     }
   }
+  const int n_groups = static_cast<int>(starts.size());
+  const int threads = std::max(1, std::min(num_threads, n_groups));
+  std::atomic<int> next{0};
+  std::exception_ptr error;
+  std::mutex error_mutex;
+  auto work = [&]() {
+    try {
+      auto reader = open_parquet_file_reader(path, metadata);
+      while (true) {
+        const int rg = next.fetch_add(1);
+        if (rg >= n_groups) break;
+        auto batches = arrow_unwrap(
+            reader->GetRecordBatchReader({rg}, {col}), "Get parquet column batch reader");
+        std::shared_ptr<arrow::RecordBatch> batch;
+        std::int64_t row = starts[static_cast<std::size_t>(rg)];
+        while (true) {
+          arrow_check(batches->ReadNext(&batch), "Read parquet column batch");
+          if (!batch) break;
+          NumericArrayView view(batch->column(0));
+          for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
+            visit(row, static_cast<std::int64_t>(view.value(i)));
+          }
+        }
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(error_mutex);
+      if (!error) error = std::current_exception();
+      next.store(n_groups);
+    }
+  };
+  if (threads == 1) {
+    work();
+  } else {
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
+    for (auto& thread : pool) thread.join();
+  }
+  if (error) std::rethrow_exception(error);
 }
 
 std::int64_t parquet_row_count(const std::string& path) {
@@ -3344,22 +3400,266 @@ BitVector mark_parent_rows(
     const std::string& molecules_parquet,
     const BitVector* selected,
     std::int64_t n_parent_rows,
-    const std::string& what) {
+    const std::string& what,
+    int num_threads) {
   BitVector marked(static_cast<std::uint64_t>(std::max<std::int64_t>(n_parent_rows, 0)));
-  for_each_int64_value(molecules_parquet, "obs_id", [&](std::int64_t row, std::int64_t obs) {
+  for_each_int64_value(molecules_parquet, "obs_id", num_threads, [&](std::int64_t row, std::int64_t obs) {
     if (selected != nullptr && !selected->test(static_cast<std::uint64_t>(row))) return;
     if (obs < 0 || obs >= n_parent_rows) {
       throw std::runtime_error(
           "obs_id " + std::to_string(obs) + " of " + molecules_parquet + " is outside the " +
           std::to_string(n_parent_rows) + " rows of " + what);
     }
-    const auto bit = static_cast<std::uint64_t>(obs);
-    if (marked.test(bit)) {
+    if (marked.set_shared(static_cast<std::uint64_t>(obs))) {
       throw std::runtime_error("obs_id " + std::to_string(obs) + " is repeated in " + molecules_parquet);
     }
-    marked.set(bit);
   });
   return marked;
+}
+
+// The runs from a corrected run to its fit run, and the fit run's input
+// store, found from the manifests alone.
+struct CorrectionChain {
+  std::vector<std::filesystem::path> run_dirs;  // corrected run first, fit run last
+  std::vector<RunManifest> manifests;
+  std::filesystem::path store_dir;
+};
+
+CorrectionChain resolve_correction_chain(
+    const std::string& corrected_run_path_or_dir,
+    const std::string& given_parent_run,
+    const std::string& given_input_store) {
+  CorrectionChain chain;
+  auto run_dir = std::filesystem::absolute(resolve_run_dir(corrected_run_path_or_dir));
+  auto manifest = read_run_manifest(run_dir.string());
+  if (manifest.run_type != "corrected") {
+    throw std::runtime_error(
+        run_dir.string() + " is not a corrected run (run_type \"" + manifest.run_type + "\")");
+  }
+  std::string given_parent = given_parent_run;
+  while (true) {
+    chain.run_dirs.push_back(run_dir);
+    chain.manifests.push_back(manifest);
+    if (manifest.run_type != "corrected") break;
+    if (chain.run_dirs.size() >= 64) {
+      throw std::runtime_error("the chain of corrected runs is longer than 64 runs");
+    }
+    const auto parent_dir = std::filesystem::absolute(resolve_parent_run(run_dir, manifest, given_parent));
+    given_parent.clear();
+    manifest = read_run_manifest(parent_dir.string());
+    run_dir = parent_dir;
+  }
+  chain.store_dir = std::filesystem::absolute(
+      resolve_fit_input_store(chain.run_dirs.back(), chain.manifests.back(), given_input_store));
+  return chain;
+}
+
+// 64-bit FNV-1a hash, as 16 hexadecimal digits.
+class Fnv1a64Hex {
+ public:
+  void update(const void* data, std::size_t n) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    for (std::size_t i = 0; i < n; ++i) {
+      state_ ^= bytes[i];
+      state_ *= 1099511628211ULL;
+    }
+  }
+  void update(const std::string& text) { update(text.data(), text.size()); }
+  std::string hex() const {
+    static const char* digits = "0123456789abcdef";
+    std::string out(16, '0');
+    for (int i = 0; i < 16; ++i) out[static_cast<std::size_t>(15 - i)] = digits[(state_ >> (4 * i)) & 0xFULL];
+    return out;
+  }
+
+ private:
+  std::uint64_t state_ = 1469598103934665603ULL;
+};
+
+// "<size>|<content signature>" of a file.
+std::string size_and_signature(const std::string& path) {
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec) throw std::runtime_error("Could not read the size of " + path);
+  return std::to_string(size) + "|" + input_file_content_signature(path);
+}
+
+// The id of a correction: a hash over the molecule tables of its runs and
+// of its input store, independent of their location.
+std::string correction_id_of(const CorrectionChain& chain) {
+  Fnv1a64Hex hash;
+  for (const auto& manifest : chain.manifests) {
+    hash.update(size_and_signature(manifest.paths.molecules_parquet) + "\n");
+  }
+  hash.update(size_and_signature(make_input_store_paths(chain.store_dir.string()).molecules_parquet) + "\n");
+  return hash.hex();
+}
+
+constexpr const char* kRemovalFileFormat = "celladmix_removal/1";
+constexpr const char* kRemovalFileKey = "celladmix_removal";
+constexpr std::int64_t kRemovalRowGroupRows = std::int64_t{1} << 24;
+
+// Counts of the three states and their digest; throws on any other value.
+void summarize_states(const std::vector<std::int8_t>& states, CorrectionSourceRows& rows) {
+  std::int64_t counts[3] = {0, 0, 0};
+  for (const auto state : states) {
+    if (state < -1 || state > 1) {
+      throw std::runtime_error("a correction state is " + std::to_string(static_cast<int>(state)) +
+                               "; the states are 1, 0 and -1");
+    }
+    ++counts[state + 1];
+  }
+  rows.n_not_seen = counts[0];
+  rows.n_removed = counts[1];
+  rows.n_kept = counts[2];
+  Fnv1a64Hex hash;
+  hash.update(states.data(), states.size());
+  rows.state_digest = hash.hex();
+  rows.has_states = true;
+}
+
+nlohmann::json removal_record(const CorrectionSourceRows& rows) {
+  return nlohmann::json{
+      {"format", kRemovalFileFormat},
+      {"celladmix_version", kCelladmixVersion},
+      {"correction_id", rows.correction_id},
+      {"correction_name", rows.correction_name},
+      {"corrected_run", rows.corrected_run},
+      {"fit_run", rows.fit_run},
+      {"input_store", rows.input_store},
+      {"chain_length", rows.chain_length},
+      {"source_rows_origin", rows.source_rows_origin},
+      {"source_file", rows.source_file},
+      {"source_name", rows.source_name},
+      {"source_size", rows.source_size},
+      {"source_signature", rows.source_signature},
+      {"n_source_rows", rows.n_source_rows},
+      {"n_kept", rows.n_kept},
+      {"n_removed", rows.n_removed},
+      {"n_not_seen", rows.n_not_seen},
+      {"state_digest", rows.state_digest}};
+}
+
+CorrectionSourceRows read_removal_file(const std::string& path, bool states, int num_threads) {
+  CorrectionSourceRows out;
+  out.origin = "file";
+  out.path = std::filesystem::absolute(std::filesystem::path(path)).string();
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  try {
+    reader = open_parquet_file_reader(path);
+  } catch (const std::exception&) {
+    throw std::runtime_error(path + " is neither a corrected run directory nor a removal file");
+  }
+  const auto metadata = reader->parquet_reader()->metadata();
+  const auto key_values = metadata->key_value_metadata();
+  if (!key_values || !key_values->Contains(kRemovalFileKey)) {
+    throw std::runtime_error(path + " is not a removal file (it has no \"" + std::string(kRemovalFileKey) +
+                             "\" entry in its metadata)");
+  }
+  nlohmann::json record;
+  try {
+    record = nlohmann::json::parse(arrow_unwrap(key_values->Get(kRemovalFileKey), "Read removal record"));
+  } catch (const std::exception&) {
+    throw std::runtime_error("the removal record of " + path + " is not readable");
+  }
+  if (record.value("format", "") != kRemovalFileFormat) {
+    throw std::runtime_error(path + " has removal format \"" + record.value("format", "") +
+                             "\"; this version reads \"" + kRemovalFileFormat + "\"");
+  }
+  out.correction_id = record.value("correction_id", "");
+  out.correction_name = record.value("correction_name", "");
+  out.corrected_run = record.value("corrected_run", "");
+  out.fit_run = record.value("fit_run", "");
+  out.input_store = record.value("input_store", "");
+  out.chain_length = record.value("chain_length", 0);
+  out.source_rows_origin = record.value("source_rows_origin", "");
+  out.source_file = record.value("source_file", "");
+  out.source_name = record.value("source_name", "");
+  out.source_size = record.value("source_size", static_cast<std::uint64_t>(0));
+  out.source_signature = record.value("source_signature", "");
+  out.n_source_rows = record.value("n_source_rows", static_cast<std::int64_t>(-1));
+  out.n_kept = record.value("n_kept", static_cast<std::int64_t>(-1));
+  out.n_removed = record.value("n_removed", static_cast<std::int64_t>(-1));
+  out.n_not_seen = record.value("n_not_seen", static_cast<std::int64_t>(-1));
+  out.state_digest = record.value("state_digest", "");
+  if (metadata->num_rows() != out.n_source_rows) {
+    throw std::runtime_error(path + " holds " + std::to_string(metadata->num_rows()) +
+                             " states, its record gives " + std::to_string(out.n_source_rows) +
+                             " rows of the source file");
+  }
+  if (!states) return out;
+
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Get removal file schema");
+  const int column = find_column_index(schema, "state");
+  std::vector<std::int64_t> starts;
+  std::int64_t offset = 0;
+  for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+    starts.push_back(offset);
+    offset += metadata->RowGroup(rg)->num_rows();
+  }
+  const int n_groups = metadata->num_row_groups();
+  reader.reset();
+  out.state.assign(static_cast<std::size_t>(out.n_source_rows), std::int8_t(-1));
+  const std::shared_ptr<parquet::FileMetaData> shared_metadata = metadata;
+  // Row groups are read side by side into their own ranges of the states.
+  const int threads = std::max(1, std::min(num_threads, n_groups));
+  std::atomic<int> next{0};
+  std::exception_ptr error;
+  std::mutex error_mutex;
+  auto work = [&]() {
+    try {
+      auto own = open_parquet_file_reader(path, shared_metadata);
+      while (true) {
+        const int rg = next.fetch_add(1);
+        if (rg >= n_groups) break;
+        auto batches = arrow_unwrap(own->GetRecordBatchReader({rg}, {column}), "Read removal states");
+        std::shared_ptr<arrow::RecordBatch> batch;
+        std::size_t row = static_cast<std::size_t>(starts[static_cast<std::size_t>(rg)]);
+        while (true) {
+          arrow_check(batches->ReadNext(&batch), "Read removal state batch");
+          if (!batch) break;
+          const auto column_array = batch->column(0);
+          if (column_array->null_count() > 0) {
+            throw std::runtime_error("removal file " + path + " has missing states");
+          }
+          if (column_array->type_id() == arrow::Type::INT8) {
+            const auto values = std::static_pointer_cast<arrow::Int8Array>(column_array);
+            std::copy(values->raw_values(), values->raw_values() + values->length(), out.state.begin() + row);
+            row += static_cast<std::size_t>(values->length());
+          } else {
+            // A file rewritten by another tool may hold a wider integer type.
+            NumericArrayView view(column_array);
+            for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
+              out.state[row] = static_cast<std::int8_t>(view.value(i));
+            }
+          }
+        }
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(error_mutex);
+      if (!error) error = std::current_exception();
+      next.store(n_groups);
+    }
+  };
+  if (threads == 1) {
+    work();
+  } else {
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
+    for (auto& thread : pool) thread.join();
+  }
+  if (error) std::rethrow_exception(error);
+
+  const std::string recorded_digest = out.state_digest;
+  const std::int64_t recorded[3] = {out.n_kept, out.n_removed, out.n_not_seen};
+  summarize_states(out.state, out);
+  if (out.state_digest != recorded_digest || out.n_kept != recorded[0] || out.n_removed != recorded[1] ||
+      out.n_not_seen != recorded[2]) {
+    throw std::runtime_error("the states of removal file " + path +
+                             " do not have the digest and counts its record gives; the file is damaged");
+  }
+  return out;
 }
 
 }  // namespace
@@ -3372,44 +3672,31 @@ CorrectionRemoval read_correction_removal(
   }
   CorrectionRemoval out;
   out.order = options.order;
-  auto run_dir = std::filesystem::absolute(resolve_run_dir(corrected_run_path_or_dir));
-  auto manifest = read_run_manifest(run_dir.string());
-  if (manifest.run_type != "corrected") {
-    throw std::runtime_error(
-        run_dir.string() + " is not a corrected run (run_type \"" + manifest.run_type + "\")");
-  }
-  out.corrected_run = run_dir.string();
+  const int threads = std::max(options.num_threads, 1);
+  const auto chain = resolve_correction_chain(corrected_run_path_or_dir, options.parent_run, options.input_store);
+  out.corrected_run = chain.run_dirs.front().string();
+  out.fit_run = chain.run_dirs.back().string();
+  out.chain_length = static_cast<int>(chain.run_dirs.size());
 
   // Walk from the corrected run to the fit run; `kept` marks the rows of the
   // current run's molecules.parquet that the corrected run still holds.
-  std::int64_t n_rows = parquet_row_count(manifest.paths.molecules_parquet);
-  if (n_rows != static_cast<std::int64_t>(manifest.n_transcripts)) {
-    throw std::runtime_error("molecules.parquet of " + run_dir.string() +
+  std::int64_t n_rows = parquet_row_count(chain.manifests.front().paths.molecules_parquet);
+  if (n_rows != static_cast<std::int64_t>(chain.manifests.front().n_transcripts)) {
+    throw std::runtime_error("molecules.parquet of " + out.corrected_run +
                              " does not hold the run's recorded molecule count");
   }
   BitVector kept(static_cast<std::uint64_t>(n_rows));
   for (std::int64_t r = 0; r < n_rows; ++r) kept.set(static_cast<std::uint64_t>(r));
-  out.chain_length = 1;
-  std::string given_parent = options.parent_run;
-  while (manifest.run_type == "corrected") {
-    const auto parent_dir = std::filesystem::absolute(resolve_parent_run(run_dir, manifest, given_parent));
-    given_parent.clear();
-    const auto parent_manifest = read_run_manifest(parent_dir.string());
-    const std::int64_t n_parent_rows = parquet_row_count(parent_manifest.paths.molecules_parquet);
-    kept = mark_parent_rows(manifest.paths.molecules_parquet, &kept, n_parent_rows,
-                            "parent run " + parent_dir.string());
-    run_dir = parent_dir;
-    manifest = parent_manifest;
+  for (std::size_t i = 0; i + 1 < chain.run_dirs.size(); ++i) {
+    const std::int64_t n_parent_rows = parquet_row_count(chain.manifests[i + 1].paths.molecules_parquet);
+    kept = mark_parent_rows(chain.manifests[i].paths.molecules_parquet, &kept, n_parent_rows,
+                            "parent run " + chain.run_dirs[i + 1].string(), threads);
     n_rows = n_parent_rows;
-    ++out.chain_length;
-    if (out.chain_length > 64) {
-      throw std::runtime_error("the chain of corrected runs is longer than 64 runs");
-    }
   }
-  out.fit_run = run_dir.string();
+  const auto& manifest = chain.manifests.back();
 
   // The fit run's obs_id column: rows of the input store's molecules.parquet.
-  const auto store_dir = std::filesystem::absolute(resolve_fit_input_store(run_dir, manifest, options.input_store));
+  const auto& store_dir = chain.store_dir;
   out.input_store = store_dir.string();
   const auto store_manifest = read_input_store_manifest(store_dir.string());
   const auto store_paths = make_input_store_paths(store_dir.string());
@@ -3421,21 +3708,22 @@ CorrectionRemoval read_correction_removal(
     throw std::runtime_error("molecules.parquet of input store " + store_dir.string() +
                              " does not hold the store's recorded molecule count");
   }
+  // Every row of a column is written by one thread; a row met twice is
+  // found by the exchange, which returns what the slot held.
   std::vector<std::int8_t> by_store_row(static_cast<std::size_t>(n_store), std::int8_t(-1));
   for_each_int64_value(
-      manifest.paths.molecules_parquet, "obs_id", [&](std::int64_t row, std::int64_t store_row) {
+      manifest.paths.molecules_parquet, "obs_id", threads, [&](std::int64_t row, std::int64_t store_row) {
         if (store_row < 0 || store_row >= n_store) {
           throw std::runtime_error(
               "obs_id " + std::to_string(store_row) + " of fit run " + out.fit_run +
               " is outside the " + std::to_string(n_store) + " molecules of input store " +
               out.input_store + "; was the run fitted on this store?");
         }
-        auto& slot = by_store_row[static_cast<std::size_t>(store_row)];
-        if (slot >= 0) {
+        const std::int8_t state = kept.test(static_cast<std::uint64_t>(row)) ? std::int8_t(1) : std::int8_t(0);
+        if (__atomic_exchange_n(&by_store_row[static_cast<std::size_t>(store_row)], state, __ATOMIC_RELAXED) >= 0) {
           throw std::runtime_error("obs_id " + std::to_string(store_row) + " is repeated in fit run " +
                                    out.fit_run);
         }
-        slot = kept.test(static_cast<std::uint64_t>(row)) ? std::int8_t(1) : std::int8_t(0);
       });
 
   if (options.order == "store") {
@@ -3444,14 +3732,14 @@ CorrectionRemoval read_correction_removal(
     // The store's obs_id column gives each row's position in the input.
     out.state.assign(static_cast<std::size_t>(n_store), std::int8_t(-1));
     BitVector placed(static_cast<std::uint64_t>(n_store));
-    for_each_int64_value(store_paths.molecules_parquet, "obs_id", [&](std::int64_t row, std::int64_t input) {
-      if (input < 0 || input >= n_store || placed.test(static_cast<std::uint64_t>(input))) {
-        throw std::runtime_error("obs_id column of input store " + out.input_store +
-                                 " is not a permutation of its molecules");
-      }
-      placed.set(static_cast<std::uint64_t>(input));
-      out.state[static_cast<std::size_t>(input)] = by_store_row[static_cast<std::size_t>(row)];
-    });
+    for_each_int64_value(
+        store_paths.molecules_parquet, "obs_id", threads, [&](std::int64_t row, std::int64_t input) {
+          if (input < 0 || input >= n_store || placed.set_shared(static_cast<std::uint64_t>(input))) {
+            throw std::runtime_error("obs_id column of input store " + out.input_store +
+                                     " is not a permutation of its molecules");
+          }
+          out.state[static_cast<std::size_t>(input)] = by_store_row[static_cast<std::size_t>(row)];
+        });
   }
   for (const auto s : out.state) {
     if (s > 0) {
@@ -3463,6 +3751,123 @@ CorrectionRemoval read_correction_removal(
     }
   }
   return out;
+}
+
+CorrectionSourceRows read_correction_source_rows(
+    const std::string& corrected_run_or_removal_file,
+    const CorrectionSourceRowsOptions& options) {
+  const std::filesystem::path given(corrected_run_or_removal_file);
+  if (!std::filesystem::exists(given)) {
+    throw std::runtime_error("correction " + corrected_run_or_removal_file + " does not exist");
+  }
+  if (std::filesystem::is_regular_file(given) && given.filename() != "run.json") {
+    return read_removal_file(corrected_run_or_removal_file, options.states, std::max(options.num_threads, 1));
+  }
+
+  const auto chain = resolve_correction_chain(corrected_run_or_removal_file, options.parent_run, options.input_store);
+  CorrectionSourceRows out;
+  out.origin = "runs";
+  out.path = chain.run_dirs.front().string();
+  out.correction_id = correction_id_of(chain);
+  out.correction_name = chain.run_dirs.front().filename().string();
+  out.corrected_run = chain.run_dirs.front().string();
+  out.fit_run = chain.run_dirs.back().string();
+  out.input_store = chain.store_dir.string();
+  out.chain_length = static_cast<int>(chain.run_dirs.size());
+
+  InputStoreSourceRowsOptions store_options;
+  store_options.source_file = options.source_file;
+  store_options.num_threads = options.num_threads;
+  store_options.rows = options.states;
+  auto source = read_input_store_source_rows(chain.store_dir.string(), store_options);
+  out.source_file = source.source_file;
+  out.source_name = source.source_name;
+  out.source_size = source.source_size;
+  out.source_signature = source.source_signature;
+  out.n_source_rows = source.n_source_rows;
+  if (!options.states) return out;
+  out.source_rows_origin = source.origin;
+
+  CorrectionRemovalOptions removal_options;
+  removal_options.parent_run = options.parent_run;
+  removal_options.input_store = chain.store_dir.string();
+  removal_options.order = "input";
+  removal_options.num_threads = options.num_threads;
+  auto removal = read_correction_removal(chain.run_dirs.front().string(), removal_options);
+  if (static_cast<std::int64_t>(removal.state.size()) != source.n_molecules) {
+    throw std::runtime_error("input store " + out.input_store + " changed while its correction was read");
+  }
+  // The molecule at position p of the input is the p-th row the store holds.
+  out.state.assign(source.in_store.size(), std::int8_t(-1));
+  std::size_t position = 0;
+  for (std::size_t row = 0; row < source.in_store.size(); ++row) {
+    if (source.in_store[row]) out.state[row] = removal.state[position++];
+  }
+  summarize_states(out.state, out);
+  return out;
+}
+
+void write_correction_removal_file(const CorrectionSourceRows& given, const std::string& path) {
+  if (!given.has_states || static_cast<std::int64_t>(given.state.size()) != given.n_source_rows) {
+    throw std::runtime_error("a removal file needs the states of every row of the source file");
+  }
+  // The counts and the digest written are those of the states written.
+  CorrectionSourceRows record;
+  record.correction_id = given.correction_id;
+  record.correction_name = given.correction_name;
+  record.corrected_run = given.corrected_run;
+  record.fit_run = given.fit_run;
+  record.input_store = given.input_store;
+  record.chain_length = given.chain_length;
+  record.source_rows_origin = given.source_rows_origin;
+  record.source_file = given.source_file;
+  record.source_name = given.source_name;
+  record.source_size = given.source_size;
+  record.source_signature = given.source_signature;
+  record.n_source_rows = given.n_source_rows;
+  summarize_states(given.state, record);
+  const CorrectionSourceRows& rows = given;
+  const std::filesystem::path target(path);
+  if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
+  const std::string temporary = path + ".tmp";
+  const auto schema = arrow::schema(
+      {arrow::field("state", arrow::int8(), /*nullable=*/false)},
+      arrow::key_value_metadata({kRemovalFileKey}, {removal_record(record).dump()}));
+  auto sink = arrow_unwrap(arrow::io::FileOutputStream::Open(temporary), "Open removal file");
+  const auto compression = arrow::util::Codec::IsAvailable(arrow::Compression::ZSTD)
+      ? arrow::Compression::ZSTD
+      : arrow::Compression::UNCOMPRESSED;
+  const auto properties = parquet::WriterProperties::Builder()
+      .compression(compression)
+      ->max_row_group_length(kRemovalRowGroupRows)
+      ->build();
+  // The schema is stored with the file, and its metadata (the removal
+  // record) with it as key-value metadata of the file.
+  const auto arrow_properties = parquet::ArrowWriterProperties::Builder().store_schema()->build();
+  auto writer = arrow_unwrap(
+      parquet::arrow::FileWriter::Open(
+          *schema, arrow::default_memory_pool(), sink, properties, arrow_properties),
+      "Open removal file writer");
+  // The states are written from the vector's own memory, a row group at a time.
+  const auto n = static_cast<std::int64_t>(rows.state.size());
+  const auto buffer = arrow::Buffer::Wrap(rows.state.data(), rows.state.size());
+  const auto all = std::make_shared<arrow::Int8Array>(n, buffer);
+  for (std::int64_t start = 0; start < n || start == 0; start += kRemovalRowGroupRows) {
+    const std::int64_t length = std::min(kRemovalRowGroupRows, n - start);
+    arrow_check(
+        writer->WriteTable(*arrow::Table::Make(schema, {all->Slice(start, length)}),
+                           std::max<std::int64_t>(length, 1)),
+        "Write removal states");
+    if (n == 0) break;
+  }
+  arrow_check(writer->Close(), "Close removal file writer");
+  arrow_check(sink->Close(), "Close removal file");
+  std::error_code ec;
+  std::filesystem::rename(temporary, target, ec);
+  if (ec) {
+    std::filesystem::remove(temporary, ec);
+    throw std::runtime_error("Could not write removal file " + path);
+  }
 }
 
 // --- Positions of factor molecules within their cells ---

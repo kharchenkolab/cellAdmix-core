@@ -882,10 +882,14 @@ void load_xenium_transcripts_csv(
   const bool use_is_gene_filter = !options.keep_non_gene && !use_codeword_category_filter && is_gene_col.has_value();
   const UnionBounds bounds = union_bounds(options.crops);
 
+  data.has_transcript_source_rows = true;
+  std::int64_t source_row = -1;
   while (reader.next_line(line)) {
     if (line.empty()) {
       continue;
     }
+    ++source_row;
+    data.n_transcript_source_rows = source_row + 1;
     const auto fields = split_csv_line(line);
     if (fields.size() <= std::max({gene_col, cell_col, x_col, y_col})) {
       continue;
@@ -930,6 +934,7 @@ void load_xenium_transcripts_csv(
                 : std::string())) {
       continue;
     }
+    data.transcript_source_rows.push_back(source_row);
     data.transcripts.gene_key.push_back(gene);
     data.transcripts.orig_cell_id.push_back(cell_id);
     data.transcripts.x.push_back(x);
