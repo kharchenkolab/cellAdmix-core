@@ -1074,25 +1074,36 @@ void write_ensemble_member_labels(
       const CellGraphs cell_graphs = build_cell_graphs(local, opts.graph_k, threads);
       // Given the graphs the members are independent: they are labeled side
       // by side, each with its share of the threads, and each writes its
-      // own file. One member's work is partly serial (its score matrix, its
-      // file), so members one after another would leave most threads idle.
+      // own file (one member's score matrix and file are the work of one
+      // thread, so members one after another would leave threads idle).
+      // With two or more threads every member gets at least two, because
+      // the projections take a separate code path on one thread and a run
+      // must be labeled by the path its thread count selects for the fit;
+      // more members than half the threads are labeled in rounds of equal
+      // size.
       const int n_pending = static_cast<int>(pending.size());
-      const int side_by_side = std::min(threads, n_pending);
-      const int member_threads = std::max(1, threads / side_by_side);
-      parallelize_on_demand(side_by_side, n_pending, 1, [&](int, int start, int length) {
-        for (int p = start; p < start + length; ++p) {
-          const auto& member_h = pool[static_cast<std::size_t>(pending[static_cast<std::size_t>(p)])];
-          const DenseMatrix scores = molecule_scoring == "gene_loadings"
-              ? project_gene_loadings_to_factors(local, member_h, ncv_options, member_threads)
-              : is_weighted_ls_variant(opts.nmf_variant)
-                  ? project_ncv_to_factors(local, member_h, ncv_options, member_threads)
-                  : project_ncv_to_factors_kl(
-                        local, member_h, ncv_options, member_threads, 10, 1e-4, 1e-10, transform);
-          const auto labels = assign_factors_per_cell(
-              local, scores, cell_graphs, opts.same_label_ratio, 20, member_threads);
-          writers[static_cast<std::size_t>(p)]->append(labels.data(), labels.size());
-        }
-      });
+      const int most = threads >= 2 ? threads / 2 : 1;
+      const int rounds = (n_pending + most - 1) / most;
+      int first = 0;
+      for (int round = 0; round < rounds; ++round) {
+        const int size = (n_pending - first + (rounds - round) - 1) / (rounds - round);
+        parallelize_on_demand(size, size, 1, [&](int worker, int start, int length) {
+          const int member_threads = threads / size + (worker < threads % size ? 1 : 0);
+          for (int p = first + start; p < first + start + length; ++p) {
+            const auto& member_h = pool[static_cast<std::size_t>(pending[static_cast<std::size_t>(p)])];
+            const DenseMatrix scores = molecule_scoring == "gene_loadings"
+                ? project_gene_loadings_to_factors(local, member_h, ncv_options, member_threads)
+                : is_weighted_ls_variant(opts.nmf_variant)
+                    ? project_ncv_to_factors(local, member_h, ncv_options, member_threads)
+                    : project_ncv_to_factors_kl(
+                          local, member_h, ncv_options, member_threads, 10, 1e-4, 1e-10, transform);
+            const auto labels = assign_factors_per_cell(
+                local, scores, cell_graphs, opts.same_label_ratio, 20, member_threads);
+            writers[static_cast<std::size_t>(p)]->append(labels.data(), labels.size());
+          }
+        });
+        first += size;
+      }
     }
     block.x.erase(block.x.begin(), block.x.begin() + take);
     block.y.erase(block.y.begin(), block.y.begin() + take);

@@ -551,6 +551,61 @@ TEST_CASE("Label blocks end where the cell index changes") {
   REQUIRE(label_block_end(split, 4, false) == 5);
 }
 
+// The three ways a fit scores molecules (the gene's loadings, the weighted
+// least-squares projection of the neighborhood composition, its KL
+// projection) each on the fixture's store: the labels of every member,
+// written by blocks with the members of a block side by side, are those of
+// one table of all molecules labeled with the same number of threads.
+TEST_CASE("Member labels by blocks equal whole-table labels for every molecule scoring and thread count") {
+  const auto& f = stream_fixture();
+  struct Variant {
+    const char* nmf_variant;
+    const char* molecule_scoring;
+  };
+  for (const Variant v : {Variant{"invsqrt_kl", "ncv_projection"}, Variant{"ls_nmf", "ncv_projection"},
+                          Variant{"invsqrt_kl", "gene_loadings"}}) {
+    BasicPipelineOptions options;
+    options.ncv_k = 6;
+    options.rank = 4;
+    options.graph_k = 4;
+    options.nmf_iterations = 40;
+    options.nmf_n_runs = 4;
+    options.nmf_train_max_rows = 400;
+    options.seed = 5U;
+    options.nmf_variant = v.nmf_variant;
+    options.molecule_scoring = v.molecule_scoring;
+    RunStorageOptions storage;
+    storage.tile_size = 20.0;
+    storage.parquet_row_group_size = 211;
+    RunSourceInfo info;
+    info.type = "tabular";
+    info.path = (f.root / "molecules.csv").string();
+    const auto run = stream_dir(std::string("celladmix_stream_scoring_") + v.nmf_variant + "_" + v.molecule_scoring);
+    run_basic_pipeline_store((f.root / "input_store").string(), info, options, storage, run.string());
+    const auto manifest = read_run_manifest(run.string());
+    REQUIRE(manifest.pipeline_options.nmf_variant == v.nmf_variant);
+    REQUIRE(resolve_molecule_scoring(manifest.pipeline_options) == v.molecule_scoring);
+    const int selected = manifest.nmf_diagnostics.selected_run;
+    const int pool = static_cast<int>(load_ensemble_h(run.string()).size());
+    REQUIRE(pool == 4);
+    const auto own = load_run_data(run.string()).labels;
+    // One thread; two (one member at a time on both); three; six (the three
+    // pending members side by side with two threads each); seven (a member
+    // with three threads next to two with two).
+    for (const int threads : {1, 2, 3, 6, 7}) {
+      for (int m = 0; m < pool; ++m) std::filesystem::remove(ensemble_labels_parquet_path(run.string(), m));
+      set_label_block_rows(257);
+      REQUIRE(ensure_ensemble_labels(run.string(), threads) == pool);
+      set_label_block_rows(0);
+      for (int m = 0; m < pool; ++m) {
+        const auto expected = m == selected ? own : whole_table_member_labels(run.string(), m, threads);
+        REQUIRE(read_labels(ensemble_labels_parquet_path(run.string(), m)) == expected);
+      }
+    }
+    std::filesystem::remove_all(run);
+  }
+}
+
 TEST_CASE("Member labels written block by block equal the labels of one table of all molecules") {
   const auto& f = stream_fixture();
   const auto manifest = read_run_manifest(f.run.string());

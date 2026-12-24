@@ -5,6 +5,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "celladmix/parallel.hpp"
 #include "celladmix/spatial.hpp"
 #include "subpar/range.hpp"
 
@@ -620,7 +621,9 @@ DenseMatrix project_ncv_to_factors(
 
   auto& score_data = scores.data();
   const int workers = effective_threads(num_threads, static_cast<int>(by_cell.size()));
-  subpar::parallelize_range<true>(workers, static_cast<int>(by_cell.size()), [&](int, int start, int length) {
+  // Cells are handed out on demand (their cost grows with their number of
+  // molecules); each row of scores is written by the thread of its cell.
+  parallelize_on_demand(workers, static_cast<int>(by_cell.size()), 32, [&](int, int start, int length) {
     NcvScratch scratch(static_cast<int>(table.num_genes()));
     for (int cell = start; cell < start + length; ++cell) {
       const auto& members = by_cell[static_cast<std::size_t>(cell)];
@@ -744,7 +747,9 @@ DenseMatrix project_ncv_to_factors_kl(
 
   auto& score_data = scores.data();
   const int workers = effective_threads(num_threads, static_cast<int>(by_cell.size()));
-  subpar::parallelize_range<true>(workers, static_cast<int>(by_cell.size()), [&](int, int start, int length) {
+  // Cells are handed out on demand (their cost grows with their number of
+  // molecules); each row of scores is written by the thread of its cell.
+  parallelize_on_demand(workers, static_cast<int>(by_cell.size()), 32, [&](int, int start, int length) {
     NcvScratch scratch(static_cast<int>(table.num_genes()));
     for (int cell = start; cell < start + length; ++cell) {
       const auto& members = by_cell[static_cast<std::size_t>(cell)];

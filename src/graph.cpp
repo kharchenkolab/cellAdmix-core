@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "celladmix/parallel.hpp"
 #include "celladmix/spatial.hpp"
 #include "subpar/range.hpp"
 
@@ -14,6 +15,13 @@ namespace celladmix {
 // Within-cell graph construction and Potts-style smoothing for transcript labels.
 
 namespace {
+
+// Cells handed to a thread at a time in the loops over cells. The cost of a
+// cell grows with its number of molecules, so the cells are handed out on
+// demand: one equal range of cells per thread leaves threads idle while the
+// range with the largest cells is finished. Each cell's result is written
+// to its own place, so the outcome does not depend on the thread.
+constexpr int kCellChunk = 8;
 
 // Clamp the requested worker count to the available amount of work.
 int effective_threads(int requested, int num_tasks) {
@@ -247,7 +255,7 @@ CellGraphs build_cell_graphs(
     build_range(0, n_cells);
   } else {
     const int workers = effective_threads(num_threads, n_cells);
-    subpar::parallelize_range<true>(workers, n_cells, [&](int, int start, int length) {
+    parallelize_on_demand(workers, n_cells, kCellChunk, [&](int, int start, int length) {
       build_range(start, length);
     });
   }
@@ -296,7 +304,7 @@ std::vector<int> assign_factors_per_cell(
     assign_range(0, n_cells);
   } else {
     const int workers = effective_threads(num_threads, n_cells);
-    subpar::parallelize_range<true>(workers, n_cells, [&](int, int start, int length) {
+    parallelize_on_demand(workers, n_cells, kCellChunk, [&](int, int start, int length) {
       assign_range(start, length);
     });
   }
@@ -356,7 +364,7 @@ std::vector<int> assign_factors_per_cell(
   }
 
   const int workers = effective_threads(num_threads, static_cast<int>(by_cell.size()));
-  subpar::parallelize_range<true>(workers, static_cast<int>(by_cell.size()), [&](int, int start, int length) {
+  parallelize_on_demand(workers, static_cast<int>(by_cell.size()), kCellChunk, [&](int, int start, int length) {
     for (int cell = start; cell < start + length; ++cell) {
       const auto& members = by_cell[static_cast<std::size_t>(cell)];
       if (members.empty()) {
