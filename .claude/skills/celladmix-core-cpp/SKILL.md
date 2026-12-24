@@ -19,7 +19,7 @@ Loaders and stores:
 - `xenium.hpp`: manifest parsing, `load_xenium_bundle`, crop boxes, control-feature classification (`xenium_is_biological_feature`).
 - `tabular.hpp`, `tabular_mask.hpp`: `TabularSourceSpec` column mapping, CSV/Parquet loading, TIFF mask reading and cell assignment.
 - `input_store.hpp`: `build_xenium_input_store`, `build_tabular_input_store`, manifest and paths, block-wise molecule access (`load_input_store_molecule_range`, `load_input_store_cell_offsets`), counts and cells loaders, and `read_input_store_source_rows`, which tells for every row of the source molecule file whether the store holds it (from the store's `source_rows.parquet`, or for a Xenium Parquet store without it by applying the recorded row filters and the gene list to the transcript file and checking that the store's molecules are reproduced).
-- `run_store.hpp`: persisted run layout, `RunManifest`, `write_basic_run`, `write_corrected_run`, `load_run_data`, `collect_run_counts`, ensemble member pool and labels (`write_ensemble_h_parquet`, `ensure_ensemble_labels`, `load_ensemble_member_labels`), streaming rule correction (`correct_run`), and `read_correction_removal`, which follows the `obs_id` columns from a corrected run (rows of its parent run) through the fit run (rows of the input store) to the store (positions in the input) and returns a kept/removed/outside state per input molecule; `read_correction_source_rows` gives the states per row of the source molecule file (from a corrected run or a removal file) with the size, content signature and row count of that file and the correction's id, and `write_correction_removal_file` writes them as one Parquet file (column `state`, record under the metadata key `celladmix_removal`).
+- `run_store.hpp`: persisted run layout, `RunManifest`, `write_basic_run`, `write_corrected_run`, `load_run_data`, `collect_run_counts`, ensemble member pool and labels (`write_ensemble_h_parquet`, `ensure_ensemble_labels`, `load_ensemble_member_labels`), streaming rule correction (`correct_run`), and `read_correction_removal`, which follows the `obs_id` columns from a corrected run (rows of its parent run) through the fit run (rows of the input store) to the store (positions in the input) and returns a kept/removed/outside state per input molecule; `read_correction_source_rows` gives the states per row of the source molecule file (from a corrected run or a removal file) with the size, content signature and row count of that file and the correction's id, and `write_correction_removal_file` writes them as one Parquet file (column `state`, record under the metadata key `celladmix_removal`). `correct_run` (`RunCorrectionOptions::removal_file`, default true) and `write_corrected_run` (trailing `removal_file = true`) end with `write_run_removal_file`, which writes that file into the corrected run as `correction_removal.parquet` when the store holds `source_rows.parquet` (never replaying the source file), never throws, removes a stale file whenever it writes none, and records `removal_file_written` / `removal_file_reason` in run.json; `read_correction_source_rows(<corrected run>)` without `parent_run`, `input_store`, `source_file` answers from that file when its `n_kept` matches the run's molecules.parquet and its `correction_id` matches the chain (when the chain resolves).
 
 Factorization and labeling:
 - `ncv.hpp`: neighborhood composition vectors (`NcvOptions`: `k = 20`, `within_cell`, `include_self`), the KL feature transform (`make_ncv_feature_transform`), projections of rows or gene loadings onto fixed factors.
@@ -47,7 +47,8 @@ Vendored header libraries under `include/`: aarand, irlba, kmeans, knncolle, sub
                                corrected, annotation_hash, fixed_profiles, fixed_profile_members,
                                source, paths, pipeline_options, storage_options, genes,
                                nmf_gene_weights, nmf_diagnostics, n_transcripts, n_cells, n_factors,
-                               n_training_rows, has_* column flags, parent_run for corrected runs)
+                               n_training_rows, has_* column flags, parent_run, removal_file_written
+                               and removal_file_reason for corrected runs)
 <run>/factors.parquet          gene loadings per factor
 <run>/cells.parquet            per-cell summary: dominant factor, factor fractions, counts, centroid
 <run>/molecules.parquet        molecule rows with zero-based factor label and margin, tiled by tile_size
@@ -56,7 +57,7 @@ Vendored header libraries under `include/`: aarand, irlba, kmeans, knncolle, sub
 <run>/ensemble_labels_m<k>.parquet   member k's labels aligned row-for-row with molecules.parquet
 <run>/scores/                  score outputs written by the bindings
 <run>/corrected/<name>/        corrected child run (same layout, plus correction_summary.parquet,
-                               vote statistics in run.json)
+                               correction_removal.parquet, vote statistics in run.json)
 ```
 
 The input store (`input_store.hpp`): `store.json`, `genes.parquet`, `cells.parquet`, `cell_gene_counts.parquet`, `molecules.parquet`, `cell_offsets.parquet`, `source_rows.parquet` (one boolean per row of the source molecule file). Parquet is read and written through Arrow; `RunStorageOptions` sets `tile_size` (100) and `parquet_row_group_size` (65536). `RunLoadOptions.ensemble_member >= 0` swaps molecule labels for a member's when loading a run for scoring.

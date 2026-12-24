@@ -818,7 +818,7 @@ nlohmann::json manifest_to_json(const RunManifest& manifest) {
             {"exists", file.exists},
         });
   }
-  return nlohmann::json{
+  nlohmann::json json{
       {"format_version", manifest.format_version},
       {"package_version", manifest.package_version},
       {"annotation_hash", manifest.annotation_hash},
@@ -901,6 +901,11 @@ nlohmann::json manifest_to_json(const RunManifest& manifest) {
       {"has_overlaps_nucleus", manifest.has_overlaps_nucleus},
       {"has_nucleus_distance", manifest.has_nucleus_distance},
   };
+  if (manifest.run_type == "corrected") {
+    json["removal_file_written"] = manifest.removal_file_written;
+    json["removal_file_reason"] = manifest.removal_file_reason;
+  }
+  return json;
 }
 
 // Parse a run manifest JSON file back into strongly typed paths and options.
@@ -1013,6 +1018,8 @@ RunManifest manifest_from_json(const nlohmann::json& json, const std::filesystem
   manifest.has_nucleus_id = json.value("has_nucleus_id", false);
   manifest.has_overlaps_nucleus = json.value("has_overlaps_nucleus", false);
   manifest.has_nucleus_distance = json.value("has_nucleus_distance", false);
+  manifest.removal_file_written = json.value("removal_file_written", false);
+  manifest.removal_file_reason = json.value("removal_file_reason", std::string{});
   return manifest;
 }
 
@@ -2145,7 +2152,8 @@ RunManifest write_corrected_run(
     const std::string& root_dir,
     const std::string& parent_run_path_or_dir,
     const RunData& run_data,
-    const std::vector<bool>& keep_mask) {
+    const std::vector<bool>& keep_mask,
+    bool removal_file) {
   if (keep_mask.size() != run_data.transcripts.size()) {
     throw std::runtime_error("keep_mask must match run transcript count");
   }
@@ -2210,7 +2218,15 @@ RunManifest write_corrected_run(
   manifest.parent_run = std::filesystem::absolute(resolve_run_dir(parent_run_path_or_dir)).string();
   manifest.n_transcripts = corrected_table.size();
   manifest.n_cells = run_data.cells.size();
+  manifest.removal_file_written = false;
+  manifest.removal_file_reason.clear();
   write_manifest_json(manifest);
+
+  // The removal file needs the run's manifest on disk; it records its
+  // outcome in run.json itself.
+  const auto outcome = write_run_removal_file(paths.root_dir, removal_file, 1);
+  manifest.removal_file_written = outcome.written;
+  manifest.removal_file_reason = outcome.reason;
   return manifest;
 }
 
@@ -3252,7 +3268,15 @@ RunCorrectionResult correct_run(
   out_manifest.parent_run = std::filesystem::absolute(resolve_run_dir(run_path_or_dir)).string();
   out_manifest.n_transcripts = static_cast<std::size_t>(n_kept);
   out_manifest.n_cells = cells.size();
+  out_manifest.removal_file_written = false;
+  out_manifest.removal_file_reason.clear();
   write_manifest_json(out_manifest);
+
+  // The removal file needs the run's manifest on disk; it records its
+  // outcome in run.json itself.
+  const auto outcome = write_run_removal_file(paths.root_dir, options.removal_file, 1);
+  out_manifest.removal_file_written = outcome.written;
+  out_manifest.removal_file_reason = outcome.reason;
 
   result.manifest = out_manifest;
   result.n_members = n_members;
@@ -3764,6 +3788,39 @@ CorrectionSourceRows read_correction_source_rows(
     return read_removal_file(corrected_run_or_removal_file, options.states, std::max(options.num_threads, 1));
   }
 
+  // The run's own removal file answers when no option points elsewhere, it
+  // records as many kept molecules as the run holds, and its correction_id
+  // is that of the runs and the store when these can be found.
+  const auto own_file = std::filesystem::path(run_removal_file_path(corrected_run_or_removal_file));
+  if (options.parent_run.empty() && options.input_store.empty() && options.source_file.empty() &&
+      std::filesystem::is_regular_file(own_file)) {
+    std::optional<CorrectionSourceRows> described;
+    std::int64_t n_run_rows = -1;
+    try {
+      described = read_removal_file(own_file.string(), false, 1);
+      n_run_rows = parquet_row_count(read_run_manifest(corrected_run_or_removal_file).paths.molecules_parquet);
+    } catch (const std::exception&) {
+      described.reset();
+    }
+    if (described && described->n_kept == n_run_rows) {
+      std::string runs_id;
+      try {
+        runs_id = correction_id_of(resolve_correction_chain(corrected_run_or_removal_file, "", ""));
+      } catch (const std::exception&) {
+        runs_id.clear();  // the runs or the store are not at hand: the file alone answers
+      }
+      if (runs_id.empty() || runs_id == described->correction_id) {
+        if (!options.states) return *described;
+        try {
+          return read_removal_file(own_file.string(), true, std::max(options.num_threads, 1));
+        } catch (const std::exception&) {
+          // A damaged file: the runs answer when they can be found.
+          if (runs_id.empty()) throw;
+        }
+      }
+    }
+  }
+
   const auto chain = resolve_correction_chain(corrected_run_or_removal_file, options.parent_run, options.input_store);
   CorrectionSourceRows out;
   out.origin = "runs";
@@ -3868,6 +3925,79 @@ void write_correction_removal_file(const CorrectionSourceRows& given, const std:
     std::filesystem::remove(temporary, ec);
     throw std::runtime_error("Could not write removal file " + path);
   }
+}
+
+std::string run_removal_file_path(const std::string& run_path_or_dir) {
+  return (resolve_run_dir(run_path_or_dir) / kRunRemovalFileName).string();
+}
+
+RunRemovalFileOutcome write_run_removal_file(
+    const std::string& corrected_run_path_or_dir,
+    bool write,
+    int num_threads) {
+  RunRemovalFileOutcome outcome;
+  std::string file;
+  // Remove the file and its temporary copy, never throwing.
+  auto remove_file = [&file]() {
+    if (file.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    std::filesystem::remove(file + ".tmp", ec);
+  };
+  try {
+    file = run_removal_file_path(corrected_run_path_or_dir);
+    // A file of an earlier correction written to the same directory never
+    // describes this one.
+    remove_file();
+    if (!write) {
+      outcome.reason = "not requested";
+    } else {
+      const auto chain = resolve_correction_chain(corrected_run_path_or_dir, "", "");
+      const auto store = read_input_store_manifest(chain.store_dir.string());
+      if (!store.has_source_rows ||
+          !std::filesystem::exists(make_input_store_paths(chain.store_dir.string()).source_rows_parquet)) {
+        outcome.reason = "the input store " + chain.store_dir.string() +
+                         " does not record the rows of its source file";
+      } else {
+        // The store given explicitly: the states are read from the runs.
+        CorrectionSourceRowsOptions options;
+        options.input_store = chain.store_dir.string();
+        options.num_threads = std::max(num_threads, 1);
+        const auto rows = read_correction_source_rows(corrected_run_path_or_dir, options);
+        write_correction_removal_file(rows, file);
+        outcome.written = true;
+        outcome.path = file;
+      }
+    }
+  } catch (const std::exception& error) {
+    remove_file();
+    outcome = RunRemovalFileOutcome{};
+    outcome.reason = error.what();
+  } catch (...) {
+    remove_file();
+    outcome = RunRemovalFileOutcome{};
+    outcome.reason = "unknown error";
+  }
+  if (outcome.reason.empty() && !outcome.written) outcome.reason = "unknown error";
+
+  // The outcome in run.json; a file the manifest cannot record is removed.
+  try {
+    auto manifest = read_run_manifest(resolve_run_dir(corrected_run_path_or_dir).string());
+    manifest.removal_file_written = outcome.written;
+    manifest.removal_file_reason = outcome.reason;
+    write_manifest_json(manifest);
+  } catch (const std::exception& error) {
+    if (outcome.written) remove_file();
+    outcome.written = false;
+    outcome.path.clear();
+    outcome.reason = std::string("run.json could not record the removal file: ") + error.what();
+  } catch (...) {
+    if (outcome.written) remove_file();
+    outcome.written = false;
+    outcome.path.clear();
+    outcome.reason = "run.json could not record the removal file";
+  }
+  return outcome;
 }
 
 // --- Positions of factor molecules within their cells ---

@@ -105,6 +105,13 @@ struct RunManifest {
   bool has_nucleus_id = false;
   bool has_overlaps_nucleus = false;
   bool has_nucleus_distance = false;
+  // Corrected runs: whether the run's removal file
+  // (correction_removal.parquet, see write_run_removal_file) was written
+  // with it, and otherwise why not. Both are written to run.json only for
+  // corrected runs; a manifest without them reads as not written, with an
+  // empty reason.
+  bool removal_file_written = false;
+  std::string removal_file_reason;
 };
 
 // Filtering options for loading subsets back from persisted run artifacts.
@@ -211,11 +218,15 @@ BridgeRunData load_run_bridge_data(
 TrainingRunData load_run_training_cell_data(const std::string& path_or_dir);
 
 // Persist a corrected child run derived from a parent run and keep mask.
+// With removal_file, the run's removal file is written into root_dir after
+// the run (write_run_removal_file, on one thread); without it, an existing
+// one is removed. The returned manifest records the outcome.
 RunManifest write_corrected_run(
     const std::string& root_dir,
     const std::string& parent_run_path_or_dir,
     const RunData& run_data,
-    const std::vector<bool>& keep_mask);
+    const std::vector<bool>& keep_mask,
+    bool removal_file = true);
 
 // Removal rules and options for correcting a persisted run (correct_run).
 struct RunCorrectionOptions {
@@ -254,6 +265,10 @@ struct RunCorrectionOptions {
   // several passes, each reading only the parent row groups whose tiles fall
   // in the range being written.
   std::size_t max_buffered_molecules = std::size_t(1) << 24;
+
+  // Write the corrected run's removal file into out_dir after the run
+  // (write_run_removal_file, on one thread); false removes an existing one.
+  bool removal_file = true;
 };
 
 struct RunCorrectionResult {
@@ -356,6 +371,15 @@ CorrectionRemoval read_correction_removal(
 // CorrectionSourceRows other than the states (format "celladmix_removal/1").
 // read_correction_source_rows accepts the directory of a corrected run or a
 // removal file.
+//
+// Every correction writes the removal file of its corrected run into the
+// run's directory as correction_removal.parquet (write_run_removal_file).
+// read_correction_source_rows, given the directory of a corrected run and
+// none of the options parent_run, input_store and source_file, answers from
+// that file when it records as many kept molecules as the run's
+// molecules.parquet holds and, when the runs and the store can be found,
+// the correction_id of the runs; otherwise it reads the runs. A corrected
+// run copied without its fit run and store is thereby read from its file.
 
 struct CorrectionSourceRowsOptions {
   // As in CorrectionRemovalOptions; used when the path is a corrected run.
@@ -430,6 +454,31 @@ CorrectionSourceRows read_correction_source_rows(
 // computed from these states. The file is written under a temporary name and
 // renamed.
 void write_correction_removal_file(const CorrectionSourceRows& rows, const std::string& path);
+
+// The removal file of a corrected run, in the run's directory.
+inline constexpr const char* kRunRemovalFileName = "correction_removal.parquet";
+std::string run_removal_file_path(const std::string& run_path_or_dir);
+
+struct RunRemovalFileOutcome {
+  bool written = false;
+  std::string path;    // the file, when written
+  std::string reason;  // why no file was written; empty when one was
+};
+
+// Write the removal file of a corrected run into the run's directory and
+// record the outcome in its run.json (removal_file_written,
+// removal_file_reason). The states are read from the runs and the store
+// (read_correction_source_rows with the store given). The file is written
+// only when the store records the rows of its source file
+// (source_rows.parquet); they are not derived from the source file here.
+// Nothing throws: when write is false, the fit run or the store cannot be
+// found, the store does not record its rows, or a step fails, no file (and
+// no temporary file) is left, an existing file of that name included, and
+// the reason is returned.
+RunRemovalFileOutcome write_run_removal_file(
+    const std::string& corrected_run_path_or_dir,
+    bool write = true,
+    int num_threads = 1);
 
 // --- Positions of factor molecules within their cells ---
 

@@ -240,6 +240,13 @@ void edit_manifest(const fs::path& store_dir, const std::function<void(nlohmann:
   std::ofstream(store_dir / "store.json") << manifest.dump(2) << "\n";
 }
 
+void edit_run_json(const fs::path& run_dir, const std::function<void(nlohmann::json&)>& change) {
+  nlohmann::json manifest;
+  std::ifstream(run_dir / "run.json") >> manifest;
+  change(manifest);
+  std::ofstream(run_dir / "run.json") << manifest.dump(2) << "\n";
+}
+
 std::shared_ptr<arrow::Table> read_table(const fs::path& path) {
   auto input = value_of(arrow::io::ReadableFile::Open(path.string()));
   parquet::arrow::FileReaderBuilder builder;
@@ -579,7 +586,11 @@ TEST_CASE("Stores of delimited transcript files and of tabular molecule files re
 TEST_CASE("The states of a correction are read by row of the source file") {
   const auto& c = corrected_fixture();
   const auto expected = expected_states(c.input, c.correction, c.fit);
-  const auto rows = read_correction_source_rows(c.correction.string());
+  // The store given: the states are read from the runs, not from the run's
+  // removal file.
+  CorrectionSourceRowsOptions from_runs;
+  from_runs.input_store = c.store.string();
+  const auto rows = read_correction_source_rows(c.correction.string(), from_runs);
   REQUIRE_EQ(rows.origin, std::string("runs"));
   REQUIRE(rows.has_states);
   REQUIRE(rows.state == expected);
@@ -621,6 +632,7 @@ TEST_CASE("The states of a correction are read by row of the source file") {
   // The description: the same identity without the states.
   CorrectionSourceRowsOptions describe;
   describe.states = false;
+  describe.input_store = c.store.string();
   const auto described = read_correction_source_rows(c.correction.string(), describe);
   REQUIRE(!described.has_states);
   REQUIRE(described.state.empty());
@@ -683,6 +695,140 @@ TEST_CASE("The states of a correction are read by row of the source file") {
   // Not a correction, and nothing at the path.
   REQUIRE(throws_with([&] { read_correction_source_rows(c.fit.string()); }, "not a corrected run"));
   REQUIRE(throws_with([&] { read_correction_source_rows((c.out / "absent").string()); }, "does not exist"));
+}
+
+TEST_CASE("Every correction writes its removal file into the corrected run's directory") {
+  const auto& c = corrected_fixture();
+  const auto dir = scratch_dir("celladmix_run_removal_file");
+  CorrectionSourceRowsOptions from_runs;
+  from_runs.input_store = c.store.string();
+  auto states_from_runs = [&](const fs::path& run) {
+    const auto rows = read_correction_source_rows(run.string(), from_runs);
+    REQUIRE_EQ(rows.origin, std::string("runs"));
+    return rows;
+  };
+  auto recorded = [](const fs::path& run) { return read_run_manifest(run.string()); };
+
+  // correct_run: the file, its record in run.json, and the same states as
+  // the runs give.
+  const auto file = c.correction / "correction_removal.parquet";
+  REQUIRE(fs::exists(file));
+  REQUIRE(!fs::exists(file.string() + ".tmp"));
+  REQUIRE(recorded(c.correction).removal_file_written);
+  REQUIRE(recorded(c.correction).removal_file_reason.empty());
+  const auto runs = states_from_runs(c.correction);
+  const auto own = read_correction_source_rows(c.correction.string());
+  REQUIRE_EQ(own.origin, std::string("file"));
+  REQUIRE(fs::equivalent(own.path, file));
+  REQUIRE(own.state == runs.state);
+  REQUIRE_EQ(own.correction_id, runs.correction_id);
+  REQUIRE_EQ(own.state_digest, runs.state_digest);
+  REQUIRE_EQ(own.n_kept, runs.n_kept);
+  CorrectionSourceRowsOptions describe;
+  describe.states = false;
+  const auto described = read_correction_source_rows(c.correction.string(), describe);
+  REQUIRE_EQ(described.origin, std::string("file"));
+  REQUIRE_EQ(described.n_removed, runs.n_removed);
+
+  // write_corrected_run: the same, from a keep mask held in memory.
+  const auto run_data = load_run_data(c.fit.string());
+  std::vector<bool> keep(run_data.transcripts.size());
+  for (std::size_t i = 0; i < keep.size(); ++i) keep[i] = i % 3 != 0;
+  const auto masked = c.fit / "corrected" / "masked";
+  const auto masked_manifest = write_corrected_run(masked.string(), c.fit.string(), run_data, keep);
+  REQUIRE(masked_manifest.removal_file_written);
+  REQUIRE(recorded(masked).removal_file_written);
+  REQUIRE(read_correction_source_rows(masked.string()).state == states_from_runs(masked).state);
+  REQUIRE_EQ(read_correction_source_rows(masked.string()).origin, std::string("file"));
+
+  // Switched off: no file, and the file of an earlier correction of the
+  // same name is removed.
+  auto off = rules_for({1}, {"B"});
+  off.removal_file = false;
+  const auto result = correct_run(c.fit.string(), masked.string(), off);
+  REQUIRE(!fs::exists(masked / "correction_removal.parquet"));
+  REQUIRE(!result.manifest.removal_file_written);
+  REQUIRE_EQ(result.manifest.removal_file_reason, std::string("not requested"));
+  REQUIRE(!recorded(masked).removal_file_written);
+  REQUIRE_EQ(recorded(masked).removal_file_reason, std::string("not requested"));
+  REQUIRE_EQ(read_correction_source_rows(masked.string()).origin, std::string("runs"));
+  correct_run(c.fit.string(), masked.string(), rules_for({1}, {"B"}));
+  REQUIRE(fs::exists(masked / "correction_removal.parquet"));
+  const auto masked_off = write_corrected_run(masked.string(), c.fit.string(), run_data, keep, false);
+  REQUIRE(!fs::exists(masked / "correction_removal.parquet"));
+  REQUIRE_EQ(masked_off.removal_file_reason, std::string("not requested"));
+
+  // A store that does not record the rows of its source file: the
+  // correction succeeds without a file (the copied run's file of the
+  // original store is removed) and records why.
+  const auto old_out = dir / "old_out";
+  fs::create_directories(old_out / "runs");
+  store_without_source_rows(c.store, old_out / "input_store");
+  const auto old_fit = old_out / "runs" / "fit";
+  fs::copy(c.fit, old_fit, fs::copy_options::recursive);
+  edit_run_json(old_fit, [&](nlohmann::json& json) {
+    for (auto& entry : json["source"]["files"]) {
+      if (entry["role"] == "input_store_manifest") entry["path"] = (old_out / "input_store" / "store.json").string();
+    }
+  });
+  REQUIRE(fs::exists(old_fit / "corrected" / "c1" / "correction_removal.parquet"));
+  const auto old_result = correct_run(old_fit.string(), (old_fit / "corrected" / "c1").string(),
+                                      rules_for({0, 1, 2}, {"A", "B", "C"}));
+  REQUIRE_EQ(old_result.n_removed, runs.n_removed);
+  REQUIRE(!fs::exists(old_fit / "corrected" / "c1" / "correction_removal.parquet"));
+  REQUIRE(!old_result.manifest.removal_file_written);
+  REQUIRE(old_result.manifest.removal_file_reason.find("does not record the rows") != std::string::npos);
+  REQUIRE(recorded(old_fit / "corrected" / "c1").removal_file_reason.find("does not record the rows") !=
+          std::string::npos);
+
+  // A fit run whose store cannot be found: the correction succeeds and
+  // records why there is no file.
+  const auto lost_fit = dir / "lost_fit";
+  fs::copy(c.fit, lost_fit, fs::copy_options::recursive);
+  edit_run_json(lost_fit, [&](nlohmann::json& json) {
+    for (auto& entry : json["source"]["files"]) {
+      if (entry["role"] == "input_store_manifest") entry["path"] = (dir / "absent" / "store.json").string();
+    }
+  });
+  const auto lost = correct_run(lost_fit.string(), (lost_fit / "corrected" / "c1").string(),
+                                rules_for({0, 1, 2}, {"A", "B", "C"}));
+  REQUIRE_EQ(lost.n_removed, runs.n_removed);
+  REQUIRE(!lost.manifest.removal_file_written);
+  REQUIRE(lost.manifest.removal_file_reason.find("was not found") != std::string::npos);
+  REQUIRE(!fs::exists(lost_fit / "corrected" / "c1" / "correction_removal.parquet"));
+  REQUIRE(!fs::exists(lost_fit / "corrected" / "c1" / "correction_removal.parquet.tmp"));
+
+  // A corrected run copied alone: its file answers with the same states.
+  const auto alone = dir / "alone" / "c1";
+  fs::create_directories(alone.parent_path());
+  fs::copy(c.correction, alone, fs::copy_options::recursive);
+  edit_run_json(alone, [&](nlohmann::json& json) { json["parent_run"] = (dir / "absent_fit").string(); });
+  const auto alone_rows = read_correction_source_rows(alone.string());
+  REQUIRE_EQ(alone_rows.origin, std::string("file"));
+  REQUIRE(alone_rows.state == runs.state);
+  REQUIRE_EQ(alone_rows.correction_id, runs.correction_id);
+
+  // A file that does not describe the run is ignored: a different number of
+  // kept molecules, or another correction_id while the runs can be found.
+  correct_run(c.fit.string(), masked.string(), rules_for({1}, {"B"}));
+  const auto other_file = c.fit / "corrected" / "masked" / "correction_removal.parquet";
+  REQUIRE(read_correction_source_rows(other_file.string()).n_kept != runs.n_kept);
+  fs::copy_file(other_file, alone / "correction_removal.parquet", fs::copy_options::overwrite_existing);
+  REQUIRE(throws_with([&] { read_correction_source_rows(alone.string()); }, "was not found"));
+  const auto copy = c.fit / "corrected" / "c1_copy";
+  fs::copy(c.correction, copy, fs::copy_options::recursive);
+  REQUIRE_EQ(read_correction_source_rows(copy.string()).origin, std::string("file"));
+  fs::copy_file(other_file, copy / "correction_removal.parquet", fs::copy_options::overwrite_existing);
+  const auto mismatched = read_correction_source_rows(copy.string());
+  REQUIRE_EQ(mismatched.origin, std::string("runs"));
+  REQUIRE(mismatched.state == runs.state);
+  auto foreign = runs;
+  foreign.correction_id = "0123456789abcdef";
+  write_correction_removal_file(foreign, (copy / "correction_removal.parquet").string());
+  REQUIRE_EQ(read_correction_source_rows(copy.string()).origin, std::string("runs"));
+  fs::remove_all(copy);
+  fs::remove_all(masked);
+  fs::remove_all(dir);
 }
 
 TEST_CASE("A removal file carries the states of a correction without the runs and the store") {

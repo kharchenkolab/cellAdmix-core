@@ -205,7 +205,9 @@ run, the states by position in the input are placed on the rows that the
 store holds ([above](#rows-of-the-source-file-that-a-store-holds)); the
 options `parent_run`, `input_store`, `source_file` and `num_threads` are
 those of the two readers it combines. `path` is the directory of a corrected
-run or a removal file (below).
+run or a removal file (below); for the directory of a corrected run the
+reader answers from the run's own removal file when that file matches the
+run ([below](#the-removal-file-of-a-corrected-run)).
 
 Besides the states the result holds
 
@@ -253,6 +255,39 @@ Any Parquet reader can read the file. `read_correction_source_rows` checks
 that the states it reads have the recorded counts and digest, and stops with
 an error for a file without the `celladmix_removal` record or with another
 format.
+
+### The removal file of a corrected run
+
+Every correction writes the removal file of its corrected run into the run's
+directory as `correction_removal.parquet`, after the run itself: the
+factor-based correction, the capped correction and a generative correction
+realized on the molecules alike, whether called from R, Python or the batch
+scripts. The file is written when the input store records the rows of its
+source file (`source_rows.parquet`). For a store that does not, the rows
+would have to be derived from the source file, which the correction does not
+do, and no file is written. Writing the file never makes the correction
+fail: when the fit run or the input store cannot be found, or a step of
+writing fails, the corrected run is kept without the file and without a
+temporary file. Whenever no file is written, a file of that name already in
+the directory is removed, so that the file never describes a correction
+other than the run's.
+
+The corrected run's `run.json` records the outcome in `removal_file_written`
+(`true` or `false`) and `removal_file_reason`: empty when the file was
+written, otherwise the reason (`"not requested"` when the correction was
+asked not to write it, a statement that the store does not record the rows
+of its source file, or the error that stopped the writing). A `run.json`
+without these fields reads as not written, with an empty reason.
+
+Given the directory of a corrected run and none of the options
+`parent_run`, `input_store` and `source_file`, `read_correction_source_rows`
+answers from this file (`origin` `"file"`, `path` the file) when the file
+records as many kept molecules (`n_kept`) as the run's `molecules.parquet`
+holds and, when the runs and the store can be found, the same
+`correction_id` as they give. Otherwise it reads the runs. A corrected run
+copied without its fit run and store thus still gives its states, and any of
+the three options makes the reader use the runs. `write_correction_removal_file`
+writes the same file to any other path.
 
 ### In R and Python
 
