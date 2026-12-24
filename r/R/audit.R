@@ -300,14 +300,19 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
     neighbor_k = 15L, n_pool = 20L, q_thresh = 0.01, min_excess = 200,
     min_target_cells = 200L, min_reference_cells = 100L) {
   ann <- annotation
-  exposure <- .celladmix_source_exposure_counts(cells, ann, neighbor_k)
+  # The neighbors of the cells are searched on the threads of the counts
+  # (those of the dataset for an audit of a fit or a dataset).
+  threads <- if (.celladmix_is_core_counts(counts)) counts$num_threads else 1L
+  exposure <- .celladmix_source_exposure_counts(cells, ann, neighbor_k, num_threads = threads)
   rownames(exposure$counts) <- as.character(cells$cell_id)
   # Exposure at growing neighborhood sizes, used only to pick each pair's
   # reference cells (zero source neighbors among the K nearest).
   ladder_K <- unique(c(neighbor_k, c(30L, 60L, 120L, 240L)))
   ladder_K <- sort(ladder_K[ladder_K >= neighbor_k])
   expo_ladder <- lapply(ladder_K, function(K) {
-    e <- .celladmix_source_exposure_counts(cells, ann, K)
+    # (the base neighborhood was counted above)
+    if (K == neighbor_k) return(exposure$counts)
+    e <- .celladmix_source_exposure_counts(cells, ann, K, num_threads = threads)
     rownames(e$counts) <- as.character(cells$cell_id)
     e$counts
   })
@@ -317,7 +322,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
   totals <- .celladmix_held_totals(counts)
   # Distance from every cell to the nearest cell of each type, for
   # selecting the interface-local source cells of each pair's screen.
-  near_dist <- .celladmix_source_nearest_distance(cells, ann)
+  near_dist <- .celladmix_source_nearest_distance(cells, ann, num_threads = threads)
   profiles <- .celladmix_audit_profiles(counts, cell_types)
   top_type <- colnames(profiles)[max.col(profiles, ties.method = "first")]
   native_markers <- lapply(exposure$types, function(t) {
@@ -335,16 +340,23 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
     skipped[[length(skipped) + 1L]] <<- data.frame(source = source, target = target, reason = reason,
       n_target_cells = n_target, n_reference_cells = n_reference, n_markers = n_markers,
       stringsAsFactors = FALSE)
+  # Per type, once for all its pairs: the cells of the type that have
+  # counts, their rows in the exposure tables and their totals.
+  with_counts <- intersect(rownames(exposure$counts), .celladmix_held_cells(counts))
+  type_cells <- lapply(stats::setNames(exposure$types, exposure$types), function(t) {
+    cells_t <- intersect(names(cell_types)[!is.na(cell_types) & cell_types == t], with_counts)
+    list(cells = cells_t, rows = match(cells_t, rownames(exposure$counts)), totals = totals[cells_t])
+  })
   for (source in exposure$types) {
     for (target in setdiff(exposure$types, source)) {
-      T_cells <- intersect(
-        names(cell_types)[!is.na(cell_types) & cell_types == target],
-        intersect(rownames(exposure$counts), .celladmix_held_cells(counts)))
+      T_cells <- type_cells[[target]]$cells
+      T_rows <- type_cells[[target]]$rows
+      totals_T <- type_cells[[target]]$totals
       if (length(T_cells) < min_target_cells) {
         skip(source, target, "few target cells", length(T_cells))
         next
       }
-      expo <- exposure$counts[T_cells, source]
+      expo <- exposure$counts[T_rows, source]
       if (sum(expo == 0) < min_reference_cells) {
         skip(source, target, "few target cells without a source neighbor", length(T_cells), sum(expo == 0))
         next
@@ -365,31 +377,31 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
       strict <- .celladmix_audit_pool_strict(pool, profiles, source, baseline)
       bins <- .celladmix_audit_bins(expo)
       pool_counts <- .celladmix_audit_mcount(counts, pool, T_cells)
-      rates <- .celladmix_audit_bin_rates(pool_counts, totals[T_cells], bins)
+      rates <- .celladmix_audit_bin_rates(pool_counts, totals_T, bins)
       det <- .celladmix_audit_excess(rates)
       # Reference level: the ambient background measured on cells with zero
       # source neighbors among progressively larger neighborhoods (see
       # .celladmix_audit_reference_rate).
-      zero_by_K <- lapply(expo_ladder, function(ec) ec[T_cells, source] == 0)
-      ref <- .celladmix_audit_reference_rate(pool_counts, totals[T_cells],
+      zero_by_K <- lapply(expo_ladder, function(ec) ec[T_rows, source] == 0)
+      ref <- .celladmix_audit_reference_rate(pool_counts, totals_T,
         zero_by_K)
       ref_mask <- zero_by_K[[ref$kind]]
       ref_ladder <- data.frame(
         K = as.integer(sub("^k", "", names(zero_by_K))),
         rate = vapply(zero_by_K, function(z)
-          sum(pool_counts[z]) / max(sum(totals[T_cells][z]), 1), 0),
+          sum(pool_counts[z]) / max(sum(totals_T[z]), 1), 0),
         rate_fitted = ref$ladder_fitted,
-        totals = vapply(zero_by_K, function(z) sum(totals[T_cells][z]), 0),
+        totals = vapply(zero_by_K, function(z) sum(totals_T[z]), 0),
         stringsAsFactors = FALSE)
       excess_ref <- .celladmix_audit_excess_vs_ref(rates, ref$rate)
+      strict_counts <- if (length(strict) >= 2)
+        .celladmix_audit_mcount(counts, strict, T_cells) else NULL
       rates_strict <- if (length(strict) >= 2) .celladmix_audit_bin_rates(
-        .celladmix_audit_mcount(counts, strict, T_cells), totals[T_cells], bins) else NULL
+        strict_counts, totals_T, bins) else NULL
       det_strict <- if (!is.null(rates_strict)) .celladmix_audit_excess(rates_strict) else
         list(excess = NA_real_, p = NA_real_)
       ref_strict <- if (!is.null(rates_strict)) {
-        .celladmix_audit_reference_rate(
-          .celladmix_audit_mcount(counts, strict, T_cells),
-          totals[T_cells], zero_by_K)
+        .celladmix_audit_reference_rate(strict_counts, totals_T, zero_by_K)
       } else NULL
       pair_defs[[paste(source, target, sep = " -> ")]] <- list(
         source = source, target = target, T_cells = T_cells, bins = bins,
@@ -413,7 +425,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
         # each marker's rate in the source over its rate in the target's
         # cells with no source neighbor (the baseline the markers were ranked against)
         marker_ratio = profiles[pool, source] / pmax(baseline[pool], 1e-9),
-        target_molecules = sum(totals[T_cells]))
+        target_molecules = sum(totals_T))
     }
   }
   qvals <- stats::p.adjust(vapply(pair_defs, function(d) d$p, 0), "BH")
