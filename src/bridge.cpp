@@ -1172,10 +1172,6 @@ ReplacementSample sample_replacement_source_cell_detailed(
   if (candidates.empty()) {
     return out;
   }
-  std::sort(candidates.begin(), candidates.end(), [](const auto& lhs, const auto& rhs) {
-    if (lhs.first != rhs.first) return lhs.first < rhs.first;
-    return lhs.second < rhs.second;
-  });
   out.pool_size = std::max<int>(
       1,
       std::min<int>(
@@ -1183,7 +1179,16 @@ ReplacementSample sample_replacement_source_cell_detailed(
           static_cast<int>(std::ceil(candidates.size() * std::max(options.null_pool_fraction, 0.0))) + 1));
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> pick(0, out.pool_size - 1);
-  out.cell = candidates[static_cast<std::size_t>(pick(rng))].second;
+  // The drawn cell is the candidate of the drawn rank when the candidates
+  // are ordered by distance and then by cell index. That order is total, so
+  // the candidate of one rank is found by partial selection, without sorting
+  // the cells of the whole source type for every pair and iteration.
+  const auto chosen = candidates.begin() + pick(rng);
+  std::nth_element(candidates.begin(), chosen, candidates.end(), [](const auto& lhs, const auto& rhs) {
+    if (lhs.first != rhs.first) return lhs.first < rhs.first;
+    return lhs.second < rhs.second;
+  });
+  out.cell = chosen->second;
   return out;
 }
 
