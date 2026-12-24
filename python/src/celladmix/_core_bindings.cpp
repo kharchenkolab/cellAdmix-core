@@ -19,6 +19,7 @@
 
 #include "celladmix/association.hpp"
 #include "celladmix/bridge.hpp"
+#include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/clustering.hpp"
 #include "celladmix/count_removal.hpp"
 #include "celladmix/generative.hpp"
@@ -457,11 +458,14 @@ py::list bridge_summary_to_list(const celladmix::BridgeTestResult& result) {
   return out;
 }
 
+// The row pointer, gene indices and values of a count matrix go to Python
+// as numpy arrays (one copy); as lists they would take a Python object per
+// entry, several times the memory of the matrix.
 py::dict counts_to_dict(const celladmix::CellCountMatrix& counts) {
   py::dict out;
-  out["indptr"] = counts.indptr;
-  out["indices"] = counts.indices;
-  out["data"] = counts.values;
+  out["indptr"] = vector_to_array(counts.indptr);
+  out["indices"] = vector_to_array(counts.indices);
+  out["data"] = vector_to_array(counts.values);
   out["genes"] = counts.genes;
   out["cells"] = counts.cells.cell_ids;
   out["cell_type"] = counts.cells.cell_types;
@@ -1208,9 +1212,9 @@ PYBIND11_MODULE(_core, m) {
           counts = celladmix::load_input_store_counts(store_dir);
         }
         py::dict out;
-        out["indptr"] = counts.indptr;
-        out["indices"] = counts.indices;
-        out["values"] = counts.values;
+        out["indptr"] = vector_to_array(counts.indptr);
+        out["indices"] = vector_to_array(counts.indices);
+        out["values"] = vector_to_array(counts.values);
         out["genes"] = counts.genes;
         out["cells"] = counts.cells.cell_ids;
         out["cell_x"] = counts.cells.centroid_x;
@@ -1813,16 +1817,112 @@ PYBIND11_MODULE(_core, m) {
 
   m.def(
       "collect_counts",
-      [](const std::string& run_path) {
+      [](const std::string& run_path, int num_threads) {
         celladmix::CellCountMatrix counts;
         {
           // Count collection can scan corrected run output.
           py::gil_scoped_release release;
-          counts = celladmix::collect_run_counts(run_path);
+          counts = celladmix::collect_run_counts(run_path, {}, num_threads);
         }
         return counts_to_dict(counts);
       },
-      py::arg("run_path"));
+      py::arg("run_path"),
+      py::arg("num_threads") = 1);
+
+  // The cell-by-gene counts of a run or an input store held in the core
+  // (8 bytes per nonzero entry), for the sums the audit takes: per cell
+  // over a set of genes, per gene over a set of cells. Indices are
+  // zero-based positions among the cells and genes of the object.
+  py::class_<celladmix::CellGeneCounts, std::shared_ptr<celladmix::CellGeneCounts>>(m, "CellGeneCounts")
+      .def_property_readonly("n_cells", [](const celladmix::CellGeneCounts& c) { return c.n_cells(); })
+      .def_property_readonly("n_genes", [](const celladmix::CellGeneCounts& c) { return c.n_genes(); })
+      .def_property_readonly("n_entries", [](const celladmix::CellGeneCounts& c) { return c.n_entries(); })
+      .def("genes", [](const celladmix::CellGeneCounts& c) { return c.genes; })
+      .def("cells", [](const celladmix::CellGeneCounts& c) { return c.cell_ids; })
+      .def("cell_x", [](const celladmix::CellGeneCounts& c) { return vector_to_array(c.cell_x); })
+      .def("cell_y", [](const celladmix::CellGeneCounts& c) { return vector_to_array(c.cell_y); })
+      .def(
+          "totals",
+          [](const celladmix::CellGeneCounts& c, int num_threads) {
+            std::vector<double> out;
+            {
+              py::gil_scoped_release release;
+              out = celladmix::cell_totals(c, num_threads);
+            }
+            return vector_to_array(out);
+          },
+          py::arg("num_threads") = 1)
+      .def(
+          "gene_sums",
+          [](const celladmix::CellGeneCounts& c,
+             const py::array_t<int, py::array::c_style | py::array::forcecast>& cells,
+             int num_threads) {
+            const auto cell_list = array_to_vector<int>(cells);
+            std::vector<double> out;
+            {
+              py::gil_scoped_release release;
+              out = celladmix::gene_sums_over_cells(c, cell_list, num_threads);
+            }
+            return vector_to_array(out);
+          },
+          py::arg("cells"),
+          py::arg("num_threads") = 1)
+      .def(
+          "set_sums",
+          [](const celladmix::CellGeneCounts& c,
+             const py::array_t<int, py::array::c_style | py::array::forcecast>& genes,
+             const py::array_t<int, py::array::c_style | py::array::forcecast>& cells,
+             int num_threads) {
+            const auto gene_list = array_to_vector<int>(genes);
+            const auto cell_list = array_to_vector<int>(cells);
+            std::vector<double> out;
+            {
+              py::gil_scoped_release release;
+              out = celladmix::gene_set_sums_by_cell(c, gene_list, cell_list, num_threads);
+            }
+            return vector_to_array(out);
+          },
+          py::arg("genes"),
+          py::arg("cells"),
+          py::arg("num_threads") = 1)
+      .def("to_arrays", [](const celladmix::CellGeneCounts& c) {
+        // The matrix by cell as numpy arrays: values as double, gene
+        // indices as 32-bit and the row pointer as 64-bit integers.
+        py::array_t<double> data(static_cast<py::ssize_t>(c.count.size()));
+        double* d = data.mutable_data();
+        for (std::size_t i = 0; i < c.count.size(); ++i) d[i] = static_cast<double>(c.count[i]);
+        py::dict out;
+        out["data"] = data;
+        out["indices"] = vector_to_array(c.gene);
+        out["indptr"] = vector_to_array(c.indptr);
+        return out;
+      });
+
+  m.def(
+      "run_cell_gene_counts",
+      [](const std::string& run_path, int num_threads) {
+        std::shared_ptr<celladmix::CellGeneCounts> out;
+        {
+          py::gil_scoped_release release;
+          out = std::make_shared<celladmix::CellGeneCounts>(
+              celladmix::collect_run_cell_gene_counts(run_path, num_threads));
+        }
+        return out;
+      },
+      py::arg("run_path"),
+      py::arg("num_threads") = 1);
+
+  m.def(
+      "store_cell_gene_counts",
+      [](const std::string& store_dir) {
+        std::shared_ptr<celladmix::CellGeneCounts> out;
+        {
+          py::gil_scoped_release release;
+          out = std::make_shared<celladmix::CellGeneCounts>(celladmix::collect_store_cell_gene_counts(store_dir));
+        }
+        return out;
+      },
+      py::arg("store_dir"));
 
   m.def(
       "cluster_store_counts",
