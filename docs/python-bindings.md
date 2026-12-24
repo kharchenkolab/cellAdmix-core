@@ -387,8 +387,18 @@ removed, from the identifiers the runs store: an int8 array `state` with
 one entry per molecule of the input store, in the order of the input, that
 is 1 for kept, 0 for removed and -1 for molecules outside the fit, with the
 counts of each. `order="store"` follows the rows of the input store
-instead. This lets another tool read the cleaned molecules of a run it is
-attached to; [interface.md](interface.md) gives the definitions.
+instead. `correction.removed_source_rows()` (or
+`ca.read_correction_source_rows(path)`) gives the states by row of the
+source molecule file (the bundle's transcript file), where -1 also marks
+the rows that are not molecules of the input store, together with the size,
+content signature and number of rows of that file.
+`correction.write_removal_file(path)` (or
+`ca.write_correction_removal_file(run_path, path)`) writes these states as
+a removal file, one Parquet file that `ca.read_correction_source_rows`
+reads without the runs and the input store. This lets another tool read the
+cleaned molecules from the bundle, also on a machine that holds only the
+bundle and the removal file; [interface.md](interface.md) gives the
+definitions.
 
 ```python
 removal = correction.removed_molecules()

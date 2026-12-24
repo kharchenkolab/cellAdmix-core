@@ -928,6 +928,101 @@ PYBIND11_MODULE(_core, m) {
       py::arg("input_store") = std::string(),
       py::arg("order") = std::string("input"));
 
+  // The fields of a CorrectionSourceRows other than the states.
+  const auto source_rows_record = [](const celladmix::CorrectionSourceRows& rows) {
+    const auto count = [](std::int64_t value) -> py::object {
+      if (value < 0) return py::none();
+      return py::int_(value);
+    };
+    py::dict out;
+    out["origin"] = rows.origin;
+    out["path"] = rows.path;
+    out["correction_id"] = rows.correction_id;
+    out["correction_name"] = rows.correction_name;
+    out["corrected_run"] = rows.corrected_run;
+    out["fit_run"] = rows.fit_run;
+    out["input_store"] = rows.input_store;
+    out["chain_length"] = rows.chain_length;
+    out["source_rows_origin"] = rows.source_rows_origin;
+    out["source_file"] = rows.source_file;
+    out["source_name"] = rows.source_name;
+    out["source_size"] = rows.source_size;
+    out["source_signature"] = rows.source_signature;
+    out["n_source_rows"] = count(rows.n_source_rows);
+    out["n_kept"] = count(rows.n_kept);
+    out["n_removed"] = count(rows.n_removed);
+    out["n_not_seen"] = count(rows.n_not_seen);
+    out["state_digest"] = rows.state_digest;
+    return out;
+  };
+
+  m.def(
+      "read_correction_source_rows",
+      [source_rows_record](const std::string& path,
+         const std::string& parent_run,
+         const std::string& input_store,
+         const std::string& source_file,
+         bool states,
+         int num_threads) {
+        celladmix::CorrectionSourceRowsOptions options;
+        options.parent_run = parent_run;
+        options.input_store = input_store;
+        options.source_file = source_file;
+        options.states = states;
+        options.num_threads = num_threads;
+        celladmix::CorrectionSourceRows rows;
+        {
+          py::gil_scoped_release release;
+          rows = celladmix::read_correction_source_rows(path, options);
+        }
+        py::dict out = source_rows_record(rows);
+        if (rows.has_states) {
+          // The array takes over the vector's memory.
+          auto* held = new std::vector<std::int8_t>(std::move(rows.state));
+          py::capsule owner(held, [](void* p) { delete static_cast<std::vector<std::int8_t>*>(p); });
+          out["state"] = py::array_t<std::int8_t>(static_cast<py::ssize_t>(held->size()), held->data(), owner);
+        } else {
+          out["state"] = py::none();
+        }
+        return out;
+      },
+      py::arg("path"),
+      py::arg("parent_run") = std::string(),
+      py::arg("input_store") = std::string(),
+      py::arg("source_file") = std::string(),
+      py::arg("states") = true,
+      py::arg("num_threads") = 1);
+
+  m.def(
+      "write_correction_removal_file",
+      [source_rows_record](const std::string& path,
+         const std::string& out_path,
+         const std::string& parent_run,
+         const std::string& input_store,
+         const std::string& source_file,
+         int num_threads) {
+        celladmix::CorrectionSourceRowsOptions options;
+        options.parent_run = parent_run;
+        options.input_store = input_store;
+        options.source_file = source_file;
+        options.num_threads = num_threads;
+        celladmix::CorrectionSourceRows rows;
+        {
+          py::gil_scoped_release release;
+          rows = celladmix::read_correction_source_rows(path, options);
+          celladmix::write_correction_removal_file(rows, out_path);
+        }
+        py::dict out = source_rows_record(rows);
+        out["removal_file"] = out_path;
+        return out;
+      },
+      py::arg("path"),
+      py::arg("out_path"),
+      py::arg("parent_run") = std::string(),
+      py::arg("input_store") = std::string(),
+      py::arg("source_file") = std::string(),
+      py::arg("num_threads") = 1);
+
   m.def(
       "load_run_cells_path",
       [](const std::string& path) {

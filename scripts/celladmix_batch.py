@@ -110,6 +110,9 @@ Notes:
     score.add_argument("--targets", help="Comma-separated target cell types")
     score.add_argument("--no-correct", action="store_true")
     score.add_argument("--correction-name")
+    score.add_argument("--removal-file", action="store_true",
+                       help="Write correction_removal.parquet: the state of every row of the source "
+                            "molecule file under the correction")
     score.add_argument("--ensemble", type=int, default=10,
                        help="Ensemble member cap; 1 = single-fit correction")
     score.add_argument("--vote", type=float, default=0.3,
@@ -665,6 +668,11 @@ def main(argv: list[str] | None = None) -> int:
                 rules=rules, name=correction_name,
                 ensemble=args.ensemble, vote=args.vote)
             print(correction.summary())
+            if args.removal_file:
+                removal = correction.write_removal_file(
+                    output_dir / "correction_removal.parquet", num_threads=args.threads)
+                log(f"Wrote {removal['removal_file']}: {removal['n_kept']} rows kept, "
+                    f"{removal['n_removed']} removed, {removal['n_not_seen']} not seen by the correction")
 
     top_genes = factor_top_genes(fit, args.top_genes)
     summary = fit_summary(

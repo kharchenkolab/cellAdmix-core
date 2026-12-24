@@ -35,6 +35,7 @@ test_that("core version and simulation helpers work", {
       "CellAdmixCollectionGenerativeModel", "CellAdmixCollectionGenerativeCorrection",
       "cellAdmixCollection",
       "CellAdmixScore", "cellAdmix", "celladmix_contested_genes", "celladmix_core_version", "celladmix_read_correction_removal",
+      "celladmix_read_correction_source_rows", "celladmix_write_correction_removal_file",
       "celladmix_correction_impact", "celladmix_de", "celladmix_influence_table",
       "celladmix_de_by_group", "celladmix_domain_composition",
       "celladmix_domain_diagnostics", "celladmix_discover_cell_boundaries",

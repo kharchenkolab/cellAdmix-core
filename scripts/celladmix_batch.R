@@ -75,6 +75,8 @@ Scoring and correction:
   --targets A,B,C                      Restrict correction rules to target cell types
   --no-correct                         Score only; skip correction
   --correction-name NAME               Correction run name [<score>_clean]
+  --removal-file                       Write correction_removal.parquet: the state of every
+                                      row of the source molecule file under the correction
   --ensemble N                         Ensemble member cap; 1 = single-fit [10]
   --vote X                             Ensemble vote threshold fraction [0.3]
   --max-cells-per-type-pair N          Pair summary cap for membrane/bridge [400]
@@ -106,7 +108,7 @@ Examples:
 parse_args <- function(args) {
   out <- list()
   i <- 1L
-  flags <- c("help", "verbose", "overwrite", "adjust-p", "no-correct",
+  flags <- c("help", "verbose", "overwrite", "adjust-p", "no-correct", "removal-file",
     "annotation-report", "auto-annotate", "report", "no-null", "keep-non-gene")
   while (i <= length(args)) {
     arg <- args[[i]]
@@ -637,6 +639,13 @@ if (isTRUE(correct_enabled)) {
       vote = vote
     )
     print(correction$summary())
+    if (as_bool(opt("removal_file"), FALSE)) {
+      removal <- correction$write_removal_file(
+        file.path(output_dir, "correction_removal.parquet"), num_threads = threads)
+      info(sprintf("Wrote %s: %s rows kept, %s removed, %s not seen by the correction",
+        removal$removal_file, format(removal$n_kept, scientific = FALSE),
+        format(removal$n_removed, scientific = FALSE), format(removal$n_not_seen, scientific = FALSE)))
+    }
   }
 }
 

@@ -5,7 +5,12 @@ from .factor_sources import CellAdmixFactorSourceScore
 from .fit import CellAdmixFit
 from .score import CellAdmixScore
 from ._core import core_version as _core_version
-from .correction import CellAdmixCorrection, read_correction_removal
+from .correction import (
+    CellAdmixCorrection,
+    read_correction_removal,
+    read_correction_source_rows,
+    write_correction_removal_file,
+)
 from .audit import CellAdmixAudit, CellAdmixCleanupReport
 from .collection import (
     CellAdmixCollection,
@@ -35,6 +40,8 @@ __all__ = [
     "CellAdmixScore",
     "CellAdmixCorrection",
     "read_correction_removal",
+    "read_correction_source_rows",
+    "write_correction_removal_file",
     "CellAdmixCollection",
     "CellAdmixConsensusFit",
     "CellAdmixCollectionScore",

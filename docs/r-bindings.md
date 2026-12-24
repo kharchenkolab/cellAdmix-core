@@ -473,10 +473,20 @@ input were removed, from the identifiers the runs store: an integer vector
 `state` with one entry per molecule of the input store, in the order of the
 input, that is 1 for kept, 0 for removed and -1 for molecules outside the
 fit, with the counts of each; `order = "store"` follows the rows of the
-input store instead. The same holds for a generative correction realized on
-the molecules with `model$realize(fit)`. Another tool can use it to read the
-cleaned molecules of a run it is attached to; [interface.md](interface.md)
-gives the definitions.
+input store instead. `correction$removed_source_rows()` (or
+`celladmix_read_correction_source_rows(path)`) gives the states by row of
+the source molecule file (the bundle's transcript file), where -1 also marks
+the rows that are not molecules of the input store, together with the size,
+content signature and number of rows of that file.
+`correction$write_removal_file(path)` (or
+`celladmix_write_correction_removal_file(run, path)`) writes these states as
+a removal file, one Parquet file that
+`celladmix_read_correction_source_rows()` reads without the runs and the
+input store. The same holds for a generative correction realized on the
+molecules with `model$realize(fit)`. Another tool can use these readers to
+read the cleaned molecules from the bundle, also on a machine that holds
+only the bundle and the removal file; [interface.md](interface.md) gives the
+definitions.
 
 ```r
 removal <- correction$removed_molecules()
@@ -590,7 +600,9 @@ Rscript scripts/celladmix_batch.R --input data --output out \
 
 `--score auto` uses membrane scoring when a membrane stain is discovered and
 falls back to bridge scoring otherwise. If no annotation is supplied, the script
-stops unless `--auto-annotate` is passed.
+stops unless `--auto-annotate` is passed. With `--removal-file` the script
+writes the removal file of its correction as `correction_removal.parquet` in
+the output directory.
 
 Run:
 

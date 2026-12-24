@@ -49,6 +49,10 @@ The output directory receives:
 - `score_rules.csv`: factor/target correction rules;
 - `correction_summary.csv`: compact per-cell-type correction summary when
   correction is run;
+- `correction_removal.parquet`: the removal file of the correction when
+  `--removal-file` is supplied: the state of every row of the bundle's
+  transcript file (kept, removed, or not seen by the correction), readable
+  without the run store (see [interface.md](interface.md));
 - `report_minimal.html`: compact report when `--report` is supplied.
 
 For `--auto-annotate`, the output directory also receives:
@@ -89,6 +93,7 @@ Important options:
 - `--annotation-report`: write an annotation report even without the main
   batch report.
 - `--no-correct`: fit and score only.
+- `--removal-file`: write the removal file of the correction.
 - `--report`: write a compact self-contained HTML report.
 
 ## Current Python Limitations

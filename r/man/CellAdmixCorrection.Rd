@@ -8,6 +8,10 @@ Handle for a persisted corrected run produced by \code{score$correct()} or
 \code{fit$correct()}. Provides access to corrected counts (\verb{$counts()}),
 per-cell and per-type removal summaries (\verb{$summary()}, \verb{$cell_summary()}),
 ensemble vote details (\verb{$ensemble()}), removal plots, corrected
-cell-state diagnostics, and the molecules of the input the correction
-removed (\verb{$removed_molecules()}, see \code{\link[=celladmix_read_correction_removal]{celladmix_read_correction_removal()}}).
+cell-state diagnostics, the molecules of the input the correction
+removed (\verb{$removed_molecules()}, see \code{\link[=celladmix_read_correction_removal]{celladmix_read_correction_removal()}}),
+the same by row of the source molecule file (\verb{$removed_source_rows()}, see
+\code{\link[=celladmix_read_correction_source_rows]{celladmix_read_correction_source_rows()}}), and the removal file that
+carries those states without the runs (\verb{$write_removal_file(path)}, see
+\code{\link[=celladmix_write_correction_removal_file]{celladmix_write_correction_removal_file()}}).
 }

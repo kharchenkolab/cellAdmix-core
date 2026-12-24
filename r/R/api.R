@@ -51,6 +51,95 @@ celladmix_read_correction_removal <- function(run, order = c("input", "store"),
   )
 }
 
+#' Read the States of a Stored Correction by Row of the Source Molecule File
+#'
+#' Returns, for every row of the source molecule file (the transcript file of
+#' a Xenium bundle, a tabular molecule file), whether a stored correction
+#' kept the molecule of that row, removed it, or did not see it. A tool that
+#' reads the source file itself uses the states to drop the removed
+#' molecules. Rows are counted from zero in file order (the rows of a Parquet
+#' file; the records of a delimited text file after the header, empty lines
+#' not counted); entry `i` of `state` belongs to row `i - 1`.
+#'
+#' @param run Directory of a corrected run, a `CellAdmixCorrection`, or a
+#'   removal file written by [celladmix_write_correction_removal_file()].
+#' @param parent_run,input_store As in [celladmix_read_correction_removal()];
+#'   used for a corrected run.
+#' @param source_file The source molecule file, for an input store that does
+#'   not record which rows it holds and whose file is no longer at the
+#'   recorded path. The rows are then derived by applying the store's
+#'   recorded filters to this file; its size must be the recorded one.
+#' @param states `FALSE` returns only the description of the correction and
+#'   of the source file, without reading states.
+#' @param num_threads Threads that read row groups.
+#' @return A list: `state`, an integer vector with one entry per row of the
+#'   source file (1 kept by the correction, 0 removed by it, -1 not seen by
+#'   it: the row is not a molecule of the input store, or the molecule was
+#'   not part of the fit run), `NULL` without states; `n_kept`, `n_removed`
+#'   and `n_not_seen`, the counts of the three states; `state_digest`, the
+#'   64-bit FNV-1a hash of the states; `source_file`, `source_name`,
+#'   `source_size`, `source_signature` and `n_source_rows`, the source file
+#'   as the store recorded it, with its size in bytes, content signature and
+#'   number of rows, by which a reader checks that it reads the same file;
+#'   `correction_id`, `correction_name`, `corrected_run`, `fit_run`,
+#'   `input_store` and `chain_length`, the correction; `origin` (`"runs"` or
+#'   `"file"`), `path` and `source_rows_origin` (`"stored"` or `"replayed"`),
+#'   where the result came from. Counts that are not known are `NA`.
+#' @export
+celladmix_read_correction_source_rows <- function(run, parent_run = NULL, input_store = NULL,
+                                                  source_file = NULL, states = TRUE,
+                                                  num_threads = 1L) {
+  if (inherits(run, "CellAdmixCorrection")) {
+    run <- run$run$path
+  }
+  .Call(
+    "_cellAdmixCore_celladmix_read_correction_source_rows",
+    normalizePath(as.character(run[[1]]), mustWork = FALSE),
+    if (is.null(parent_run)) "" else as.character(parent_run[[1]]),
+    if (is.null(input_store)) "" else as.character(input_store[[1]]),
+    if (is.null(source_file)) "" else as.character(source_file[[1]]),
+    isTRUE(states),
+    max(1L, as.integer(num_threads[[1]])),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
+#' Write a Stored Correction as a Removal File
+#'
+#' A removal file is one Parquet file with the state of every row of the
+#' source molecule file (column `state`: 1 kept, 0 removed, -1 not seen) and,
+#' in its metadata, the size, content signature and number of rows of the
+#' source file and the identity of the correction. It is read by
+#' [celladmix_read_correction_source_rows()] without the runs and the input
+#' store, so it can be carried to another machine in place of them.
+#'
+#' @param run Directory of a corrected run, a `CellAdmixCorrection`, or a
+#'   removal file to copy.
+#' @param path The removal file to write.
+#' @param parent_run,input_store,source_file,num_threads As in
+#'   [celladmix_read_correction_source_rows()].
+#' @return A list describing what was written: the entries of
+#'   [celladmix_read_correction_source_rows()] other than `state`, and
+#'   `removal_file`.
+#' @export
+celladmix_write_correction_removal_file <- function(run, path, parent_run = NULL,
+                                                    input_store = NULL, source_file = NULL,
+                                                    num_threads = 1L) {
+  if (inherits(run, "CellAdmixCorrection")) {
+    run <- run$run$path
+  }
+  .Call(
+    "_cellAdmixCore_celladmix_write_correction_removal_file",
+    normalizePath(as.character(run[[1]]), mustWork = FALSE),
+    normalizePath(as.character(path[[1]]), mustWork = FALSE),
+    if (is.null(parent_run)) "" else as.character(parent_run[[1]]),
+    if (is.null(input_store)) "" else as.character(input_store[[1]]),
+    if (is.null(source_file)) "" else as.character(source_file[[1]]),
+    max(1L, as.integer(num_threads[[1]])),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
 #' @keywords internal
 #' @noRd
 .celladmix_info_logger <- function(verbose) {

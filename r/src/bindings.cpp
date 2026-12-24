@@ -2965,6 +2965,104 @@ extern "C" SEXP _cellAdmixCore_celladmix_read_correction_removal(
   return R_NilValue;
 }
 
+namespace {
+
+// A count that may be unknown (-1) as an R number.
+double count_or_na(std::int64_t value) {
+  return value < 0 ? NA_REAL : static_cast<double>(value);
+}
+
+// The fields of a CorrectionSourceRows other than the states.
+List correction_source_rows_record(const celladmix::CorrectionSourceRows& rows) {
+  return List::create(
+      Named("n_kept") = count_or_na(rows.n_kept),
+      Named("n_removed") = count_or_na(rows.n_removed),
+      Named("n_not_seen") = count_or_na(rows.n_not_seen),
+      Named("state_digest") = rows.state_digest,
+      Named("source_file") = rows.source_file,
+      Named("source_name") = rows.source_name,
+      Named("source_size") = static_cast<double>(rows.source_size),
+      Named("source_signature") = rows.source_signature,
+      Named("n_source_rows") = count_or_na(rows.n_source_rows),
+      Named("correction_id") = rows.correction_id,
+      Named("correction_name") = rows.correction_name,
+      Named("corrected_run") = rows.corrected_run,
+      Named("fit_run") = rows.fit_run,
+      Named("input_store") = rows.input_store,
+      Named("chain_length") = rows.chain_length,
+      Named("origin") = rows.origin,
+      Named("path") = rows.path,
+      Named("source_rows_origin") = rows.source_rows_origin);
+}
+
+celladmix::CorrectionSourceRowsOptions correction_source_rows_options(
+    SEXP parent_run_sexp,
+    SEXP input_store_sexp,
+    SEXP source_file_sexp,
+    SEXP num_threads_sexp) {
+  celladmix::CorrectionSourceRowsOptions options;
+  options.parent_run = as<std::string>(parent_run_sexp);
+  options.input_store = as<std::string>(input_store_sexp);
+  options.source_file = as<std::string>(source_file_sexp);
+  options.num_threads = as<int>(num_threads_sexp);
+  return options;
+}
+
+}  // namespace
+
+extern "C" SEXP _cellAdmixCore_celladmix_read_correction_source_rows(
+    SEXP path_sexp,
+    SEXP parent_run_sexp,
+    SEXP input_store_sexp,
+    SEXP source_file_sexp,
+    SEXP states_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    auto options = correction_source_rows_options(
+        parent_run_sexp, input_store_sexp, source_file_sexp, num_threads_sexp);
+    options.states = as<bool>(states_sexp);
+    const auto rows = celladmix::read_correction_source_rows(as<std::string>(path_sexp), options);
+    List out = correction_source_rows_record(rows);
+    if (rows.has_states) {
+      IntegerVector state(rows.state.size());
+      std::copy(rows.state.begin(), rows.state.end(), state.begin());
+      out.push_front(state, "state");
+    } else {
+      out.push_front(R_NilValue, "state");
+    }
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_read_correction_source_rows: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_write_correction_removal_file(
+    SEXP path_sexp,
+    SEXP out_path_sexp,
+    SEXP parent_run_sexp,
+    SEXP input_store_sexp,
+    SEXP source_file_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    const auto options = correction_source_rows_options(
+        parent_run_sexp, input_store_sexp, source_file_sexp, num_threads_sexp);
+    const auto rows = celladmix::read_correction_source_rows(as<std::string>(path_sexp), options);
+    const auto out_path = as<std::string>(out_path_sexp);
+    celladmix::write_correction_removal_file(rows, out_path);
+    List out = correction_source_rows_record(rows);
+    out.push_back(out_path, "removal_file");
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_write_correction_removal_file: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_weighted_nmf_matrix(
     SEXP matrix_sexp,
     SEXP column_weights_sexp,

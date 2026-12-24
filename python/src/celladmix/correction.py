@@ -119,6 +119,20 @@ class CellAdmixCorrection:
             self.run_path, order=order, parent_run=parent_run, input_store=input_store
         )
 
+    def removed_source_rows(self, **kwargs) -> dict:
+        """Which rows of the source molecule file this correction kept and removed.
+
+        See :func:`read_correction_source_rows`.
+        """
+        return read_correction_source_rows(self.run_path, **kwargs)
+
+    def write_removal_file(self, path, **kwargs) -> dict:
+        """Write this correction as a removal file.
+
+        See :func:`write_correction_removal_file`.
+        """
+        return write_correction_removal_file(self.run_path, path, **kwargs)
+
 
 def read_correction_removal(run_path, *, order: str = "input", parent_run=None, input_store=None) -> dict:
     """Read which molecules of the input a stored correction removed.
@@ -161,6 +175,99 @@ def read_correction_removal(run_path, *, order: str = "input", parent_run=None, 
     )
     result["state"] = np.asarray(result["state"], dtype=np.int8)
     return result
+
+
+def _reader_threads(num_threads) -> int:
+    if num_threads is None:
+        from .dataset import _default_threads
+
+        return int(_default_threads())
+    return max(1, int(num_threads))
+
+
+def read_correction_source_rows(
+    path, *, parent_run=None, input_store=None, source_file=None, states: bool = True, num_threads=None
+) -> dict:
+    """Read the states of a stored correction by row of the source molecule file.
+
+    A tool that reads the transcript file of a bundle itself uses this to
+    drop the molecules a correction removed: the states are indexed by the
+    zero-based row of the file (the rows of a Parquet file in file order; the
+    records of a delimited text file after the header, empty lines not
+    counted).
+
+    Parameters
+    ----------
+    path
+        Directory of a corrected run (``correction.run_path``), or a removal
+        file written by :func:`write_correction_removal_file`.
+    parent_run, input_store
+        As in :func:`read_correction_removal`; used for a corrected run.
+    source_file
+        The source molecule file, for an input store that does not record
+        which rows it holds and whose file is no longer at the recorded path.
+        The rows are then derived by applying the store's recorded filters to
+        this file; its size must be the recorded one.
+    states
+        ``False`` returns only the description of the correction and of the
+        source file, without reading states.
+    num_threads
+        Threads that read row groups (default: the package default).
+
+    Returns
+    -------
+    dict
+        ``state``: an int8 array with one entry per row of the source file,
+        1 kept by the correction, 0 removed by it, -1 not seen by it (the row
+        is not a molecule of the input store, or the molecule was not part of
+        the fit run); ``None`` without states. ``n_kept``, ``n_removed``,
+        ``n_not_seen``: the counts of the three states. ``state_digest``: the
+        64-bit FNV-1a hash of the states. ``source_file``, ``source_name``,
+        ``source_size``, ``source_signature``, ``n_source_rows``: the source
+        molecule file as the store recorded it, with its size in bytes,
+        content signature and number of rows, by which a reader checks that
+        it reads the same file. ``correction_id``, ``correction_name``,
+        ``corrected_run``, ``fit_run``, ``input_store``, ``chain_length``:
+        the correction. ``origin`` (``"runs"`` or ``"file"``), ``path`` and
+        ``source_rows_origin`` (``"stored"`` or ``"replayed"``): where the
+        result came from. Counts that are not known are ``None``.
+    """
+    return _core.read_correction_source_rows(
+        str(path),
+        parent_run="" if parent_run is None else str(parent_run),
+        input_store="" if input_store is None else str(input_store),
+        source_file="" if source_file is None else str(source_file),
+        states=bool(states),
+        num_threads=_reader_threads(num_threads),
+    )
+
+
+def write_correction_removal_file(
+    run_path, path, *, parent_run=None, input_store=None, source_file=None, num_threads=None
+) -> dict:
+    """Write a stored correction as a removal file.
+
+    A removal file is one Parquet file with the state of every row of the
+    source molecule file (column ``state``: 1 kept, 0 removed, -1 not seen)
+    and, in its metadata, the size, content signature and number of rows of
+    the source file and the identity of the correction. It is read by
+    :func:`read_correction_source_rows` without the runs and the input store,
+    so it can be carried to another machine in place of them.
+
+    ``run_path`` is the directory of a corrected run (or a removal file to
+    copy); the other arguments are those of
+    :func:`read_correction_source_rows`. Returns the description of what was
+    written (the entries of that function's result other than ``state``, and
+    ``removal_file``).
+    """
+    return _core.write_correction_removal_file(
+        str(run_path),
+        str(path),
+        parent_run="" if parent_run is None else str(parent_run),
+        input_store="" if input_store is None else str(input_store),
+        source_file="" if source_file is None else str(source_file),
+        num_threads=_reader_threads(num_threads),
+    )
 
 
 def _compact_correction_summary(summary: pd.DataFrame) -> pd.DataFrame:
