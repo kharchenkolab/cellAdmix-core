@@ -30,6 +30,7 @@
 #include <zlib.h>
 
 #include "celladmix/association.hpp"
+#include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/clustering.hpp"
 #include "celladmix/coherence.hpp"
 #include "celladmix/interface.hpp"
@@ -4793,6 +4794,136 @@ extern "C" SEXP _cellAdmixCore_celladmix_collect_run_counts_sparse(
     forward_exception_to_r(ex);
   } catch (...) {
     ::Rf_error("celladmix_collect_run_counts_sparse: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// --- Cell-by-gene counts held in the core ---
+//
+// The counts of a run or an input store as an external pointer to a
+// CellGeneCounts (8 bytes per nonzero entry), with the sums the audit takes.
+// Gene and cell indices are zero-based positions among the genes and cells
+// of the object. The R side keeps the pointer in a list with the gene and
+// cell names (see .celladmix_core_counts in R/counts.R).
+
+namespace {
+
+List cell_gene_counts_to_r(celladmix::CellGeneCounts&& counts) {
+  auto* held = new celladmix::CellGeneCounts(std::move(counts));
+  XPtr<celladmix::CellGeneCounts> ptr(held, true);
+  return List::create(
+      _["ptr"] = ptr,
+      _["genes"] = wrap(held->genes),
+      _["cells"] = wrap(held->cell_ids),
+      _["cell_x"] = wrap(held->cell_x),
+      _["cell_y"] = wrap(held->cell_y),
+      _["n_entries"] = static_cast<double>(held->n_entries()));
+}
+
+}  // namespace
+
+extern "C" SEXP _cellAdmixCore_celladmix_run_cell_gene_counts(SEXP path_sexp, SEXP num_threads_sexp) {
+  try {
+    return cell_gene_counts_to_r(
+        celladmix::collect_run_cell_gene_counts(as<std::string>(path_sexp), std::max(1, as<int>(num_threads_sexp))));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_run_cell_gene_counts: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_store_cell_gene_counts(SEXP store_dir_sexp) {
+  try {
+    return cell_gene_counts_to_r(celladmix::collect_store_cell_gene_counts(as<std::string>(store_dir_sexp)));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_store_cell_gene_counts: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_totals(SEXP ptr_sexp, SEXP num_threads_sexp) {
+  try {
+    XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
+    return wrap(celladmix::cell_totals(*counts, std::max(1, as<int>(num_threads_sexp))));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_gene_counts_totals: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_gene_sums(
+    SEXP ptr_sexp,
+    SEXP cells_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
+    return wrap(celladmix::gene_sums_over_cells(
+        *counts, as<std::vector<int>>(cells_sexp), std::max(1, as<int>(num_threads_sexp))));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_gene_counts_gene_sums: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_set_sums(
+    SEXP ptr_sexp,
+    SEXP genes_sexp,
+    SEXP cells_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
+    return wrap(celladmix::gene_set_sums_by_cell(
+        *counts, as<std::vector<int>>(genes_sexp), as<std::vector<int>>(cells_sexp),
+        std::max(1, as<int>(num_threads_sexp))));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_gene_counts_set_sums: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// Free the counts behind a pointer at once. R frees an external pointer
+// only when its collector runs, which does not see the size of the counts.
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_release(SEXP ptr_sexp) {
+  try {
+    XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
+    counts.release();
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_gene_counts_release: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// The counts as the parts of a sparse matrix (genes x cells, compressed by
+// cell). R's sparse matrices hold at most 2^31 - 1 entries; beyond that the
+// conversion stops with an error that names the limit.
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_sparse(SEXP ptr_sexp) {
+  try {
+    XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
+    IntegerVector p = count_row_pointer_to_r(counts->indptr);
+    IntegerVector i(counts->gene.size());
+    NumericVector x(counts->count.size());
+    for (std::size_t k = 0; k < counts->gene.size(); ++k) {
+      i[static_cast<R_xlen_t>(k)] = counts->gene[k];
+      x[static_cast<R_xlen_t>(k)] = static_cast<double>(counts->count[k]);
+    }
+    return List::create(_["p"] = p, _["i"] = i, _["x"] = x,
+                        _["genes"] = wrap(counts->genes), _["cells"] = wrap(counts->cell_ids));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_gene_counts_sparse: unknown C++ exception");
   }
   return R_NilValue;
 }
