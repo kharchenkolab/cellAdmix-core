@@ -89,13 +89,16 @@ Eigen::MatrixXd umap_embed(
 // Count cell types among each cell's k nearest neighbor cells (2D centroids).
 // type_codes uses -1 for unlabeled cells; unlabeled cells occupy space (they
 // are valid neighbors) but contribute no counts. Returns a dense cells x
-// n_types matrix.
+// n_types matrix. The neighbors of the cells are searched on num_threads
+// threads; each cell's row is its own, so the result does not depend on
+// the number of threads.
 DenseMatrix cell_neighbor_type_counts(
     const std::vector<double>& x,
     const std::vector<double>& y,
     const std::vector<int>& type_codes,
     int n_types,
-    int k);
+    int k,
+    int num_threads = 1);
 
 // Rank of the nearest cell of each type among a cell's max_k nearest
 // neighbor cells (1 = the closest neighbor), excluding the cell itself;
@@ -122,11 +125,12 @@ DenseMatrix cell_type_counts_within(
 
 // Distance from every cell to the nearest cell of each type, excluding the
 // cell itself. Returns a dense cells x n_types matrix; infinity for types
-// with no cells.
+// with no cells. The cells are searched on num_threads threads.
 DenseMatrix cell_nearest_type_distance(
     const std::vector<double>& x,
     const std::vector<double>& y,
     const std::vector<int>& type_codes,
-    int n_types);
+    int n_types,
+    int num_threads = 1);
 
 }  // namespace celladmix

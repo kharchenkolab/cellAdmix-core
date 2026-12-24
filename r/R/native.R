@@ -973,7 +973,7 @@
   fit
 }
 
-.celladmix_cell_neighbor_type_counts <- function(x, y, type_codes, n_types, k = 15L) {
+.celladmix_cell_neighbor_type_counts <- function(x, y, type_codes, n_types, k = 15L, num_threads = 1L) {
   .Call(
     "_cellAdmixCore_celladmix_cell_neighbor_type_counts",
     as.numeric(x),
@@ -981,6 +981,7 @@
     as.integer(type_codes),
     as.integer(n_types),
     as.integer(k),
+    as.integer(num_threads),
     PACKAGE = "cellAdmixCore"
   )
 }
@@ -998,13 +999,14 @@
   )
 }
 
-.celladmix_cell_nearest_type_distance <- function(x, y, type_codes, n_types) {
+.celladmix_cell_nearest_type_distance <- function(x, y, type_codes, n_types, num_threads = 1L) {
   .Call(
     "_cellAdmixCore_celladmix_cell_nearest_type_distance",
     as.numeric(x),
     as.numeric(y),
     as.integer(type_codes),
     as.integer(n_types),
+    as.integer(num_threads),
     PACKAGE = "cellAdmixCore"
   )
 }

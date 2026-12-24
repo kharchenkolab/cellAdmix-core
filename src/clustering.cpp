@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "celladmix/hnsw.hpp"
+#include "celladmix/parallel.hpp"
 #include "celladmix/workflow.hpp"
 #include "celladmix/spatial.hpp"
 #include "celladmix/xenium.hpp"
@@ -1344,7 +1345,8 @@ DenseMatrix cell_neighbor_type_counts(
     const std::vector<double>& y,
     const std::vector<int>& type_codes,
     int n_types,
-    int k) {
+    int k,
+    int num_threads) {
   const std::size_t n = x.size();
   if (y.size() != n || type_codes.size() != n) {
     throw std::runtime_error("cell_neighbor_type_counts inputs must have equal length");
@@ -1364,25 +1366,29 @@ DenseMatrix cell_neighbor_type_counts(
   tree.buildIndex();
 
   const std::size_t request = std::min(n, static_cast<std::size_t>(k) + 1);
-  std::vector<int> hit_indices(request);
-  std::vector<double> hit_distances(request);
-  for (std::size_t i = 0; i < n; ++i) {
-    const double query[2] = {x[i], y[i]};
-    const std::size_t found =
-        tree.knnSearch(query, request, hit_indices.data(), hit_distances.data());
-    int used = 0;
-    for (std::size_t h = 0; h < found && used < k; ++h) {
-      const std::size_t neighbor = static_cast<std::size_t>(hit_indices[h]);
-      if (neighbor == i) {
-        continue;
-      }
-      ++used;
-      const int code = type_codes[neighbor];
-      if (code >= 0 && code < n_types) {
-        counts(static_cast<int>(i), code) += 1.0;
+  // The tree is only read by the searches; every thread has its own buffers
+  // and writes the rows of its own cells.
+  parallelize_on_demand(std::max(1, num_threads), static_cast<int>(n), 512, [&](int, int start, int length) {
+    std::vector<int> hit_indices(request);
+    std::vector<double> hit_distances(request);
+    for (std::size_t i = static_cast<std::size_t>(start); i < static_cast<std::size_t>(start + length); ++i) {
+      const double query[2] = {x[i], y[i]};
+      const std::size_t found =
+          tree.knnSearch(query, request, hit_indices.data(), hit_distances.data());
+      int used = 0;
+      for (std::size_t h = 0; h < found && used < k; ++h) {
+        const std::size_t neighbor = static_cast<std::size_t>(hit_indices[h]);
+        if (neighbor == i) {
+          continue;
+        }
+        ++used;
+        const int code = type_codes[neighbor];
+        if (code >= 0 && code < n_types) {
+          counts(static_cast<int>(i), code) += 1.0;
+        }
       }
     }
-  }
+  });
   return counts;
 }
 
@@ -1484,7 +1490,8 @@ DenseMatrix cell_nearest_type_distance(
     const std::vector<double>& x,
     const std::vector<double>& y,
     const std::vector<int>& type_codes,
-    int n_types) {
+    int n_types,
+    int num_threads) {
   const std::size_t n = x.size();
   if (y.size() != n || type_codes.size() != n) {
     throw std::runtime_error("cell_nearest_type_distance inputs must have equal length");
@@ -1515,20 +1522,22 @@ DenseMatrix cell_nearest_type_distance(
     CellKdTree tree(2, adaptor, nanoflann::KDTreeSingleIndexAdaptorParams(10));
     tree.buildIndex();
     const std::size_t request = std::min(tx.size(), static_cast<std::size_t>(2));
-    std::vector<int> hit_indices(request);
-    std::vector<double> hit_distances(request);
-    for (std::size_t i = 0; i < n; ++i) {
-      const double query[2] = {x[i], y[i]};
-      const std::size_t found =
-          tree.knnSearch(query, request, hit_indices.data(), hit_distances.data());
-      for (std::size_t h = 0; h < found; ++h) {
-        if (torig[static_cast<std::size_t>(hit_indices[h])] == i) {
-          continue;  // a cell is not its own neighbor
+    parallelize_on_demand(std::max(1, num_threads), static_cast<int>(n), 2048, [&](int, int start, int length) {
+      std::vector<int> hit_indices(request);
+      std::vector<double> hit_distances(request);
+      for (std::size_t i = static_cast<std::size_t>(start); i < static_cast<std::size_t>(start + length); ++i) {
+        const double query[2] = {x[i], y[i]};
+        const std::size_t found =
+            tree.knnSearch(query, request, hit_indices.data(), hit_distances.data());
+        for (std::size_t h = 0; h < found; ++h) {
+          if (torig[static_cast<std::size_t>(hit_indices[h])] == i) {
+            continue;  // a cell is not its own neighbor
+          }
+          dist(static_cast<int>(i), t) = std::sqrt(hit_distances[h]);
+          break;
         }
-        dist(static_cast<int>(i), t) = std::sqrt(hit_distances[h]);
-        break;
       }
-    }
+    });
   }
   return dist;
 }

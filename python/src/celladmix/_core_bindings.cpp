@@ -1161,15 +1161,21 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<double>& y,
          const std::vector<int>& type_codes,
          int n_types,
-         int k) {
-        return dense_matrix_to_dict(
-            celladmix::cell_neighbor_type_counts(x, y, type_codes, n_types, k));
+         int k,
+         int num_threads) {
+        celladmix::DenseMatrix counts;
+        {
+          py::gil_scoped_release release;
+          counts = celladmix::cell_neighbor_type_counts(x, y, type_codes, n_types, k, num_threads);
+        }
+        return dense_matrix_to_dict(counts);
       },
       py::arg("x"),
       py::arg("y"),
       py::arg("type_codes"),
       py::arg("n_types"),
-      py::arg("k") = 15);
+      py::arg("k") = 15,
+      py::arg("num_threads") = 1);
 
   m.def(
       "cell_type_counts_within",
@@ -1194,14 +1200,20 @@ PYBIND11_MODULE(_core, m) {
       [](const std::vector<double>& x,
          const std::vector<double>& y,
          const std::vector<int>& type_codes,
-         int n_types) {
-        return dense_matrix_to_dict(
-            celladmix::cell_nearest_type_distance(x, y, type_codes, n_types));
+         int n_types,
+         int num_threads) {
+        celladmix::DenseMatrix dist;
+        {
+          py::gil_scoped_release release;
+          dist = celladmix::cell_nearest_type_distance(x, y, type_codes, n_types, num_threads);
+        }
+        return dense_matrix_to_dict(dist);
       },
       py::arg("x"),
       py::arg("y"),
       py::arg("type_codes"),
-      py::arg("n_types"));
+      py::arg("n_types"),
+      py::arg("num_threads") = 1);
 
   m.def(
       "collect_input_store_counts",
@@ -1888,13 +1900,14 @@ PYBIND11_MODULE(_core, m) {
       .def("to_arrays", [](const celladmix::CellGeneCounts& c) {
         // The matrix by cell as numpy arrays: values as double, gene
         // indices as 32-bit and the row pointer as 64-bit integers.
-        py::array_t<double> data(static_cast<py::ssize_t>(c.count.size()));
-        double* d = data.mutable_data();
-        for (std::size_t i = 0; i < c.count.size(); ++i) d[i] = static_cast<double>(c.count[i]);
+        // (cells in the order of the cell table)
+        std::vector<std::int32_t> gene;
+        std::vector<double> value;
+        celladmix::ordered_entries(c, gene, value);
         py::dict out;
-        out["data"] = data;
-        out["indices"] = vector_to_array(c.gene);
-        out["indptr"] = vector_to_array(c.indptr);
+        out["data"] = vector_to_array(value);
+        out["indices"] = vector_to_array(gene);
+        out["indptr"] = vector_to_array(celladmix::cell_row_pointer(c));
         return out;
       });
 

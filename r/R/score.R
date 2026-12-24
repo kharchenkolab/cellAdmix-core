@@ -217,14 +217,15 @@ CellAdmixScore <- R6::R6Class(
 #' @keywords internal
 #' @noRd
 .celladmix_source_exposure_counts <- function(cells, annotation, neighbor_k = 15L,
-                                              types = NULL) {
+                                              types = NULL, num_threads = 1L) {
   # `types` fixes the column set, so that counts computed sample by sample
-  # (each with its own neighborhoods) can be stacked.
+  # (each with its own neighborhoods) can be stacked. The neighbors are
+  # searched on num_threads threads, with the same result.
   types <- types %||% sort(unique(as.character(annotation[!is.na(annotation)])))
   codes <- match(as.character(annotation[as.character(cells$cell_id)]), types)
   codes[is.na(codes)] <- 0L
   counts <- .celladmix_cell_neighbor_type_counts(
-    cells$x, cells$y, codes - 1L, length(types), neighbor_k)
+    cells$x, cells$y, codes - 1L, length(types), neighbor_k, num_threads)
   colnames(counts) <- types
   list(counts = counts, types = types)
 }
@@ -243,12 +244,12 @@ CellAdmixScore <- R6::R6Class(
 }
 
 # Distance from every cell to the nearest cell of each annotated type.
-.celladmix_source_nearest_distance <- function(cells, annotation) {
+.celladmix_source_nearest_distance <- function(cells, annotation, num_threads = 1L) {
   types <- sort(unique(as.character(annotation[!is.na(annotation)])))
   codes <- match(as.character(annotation[as.character(cells$cell_id)]), types)
   codes[is.na(codes)] <- 0L
   dist <- .celladmix_cell_nearest_type_distance(
-    cells$x, cells$y, codes - 1L, length(types))
+    cells$x, cells$y, codes - 1L, length(types), num_threads)
   colnames(dist) <- types
   rownames(dist) <- as.character(cells$cell_id)
   dist

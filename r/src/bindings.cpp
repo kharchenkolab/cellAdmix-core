@@ -4911,13 +4911,12 @@ extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_release(SEXP ptr_sexp)
 extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_sparse(SEXP ptr_sexp) {
   try {
     XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
-    IntegerVector p = count_row_pointer_to_r(counts->indptr);
-    IntegerVector i(counts->gene.size());
-    NumericVector x(counts->count.size());
-    for (std::size_t k = 0; k < counts->gene.size(); ++k) {
-      i[static_cast<R_xlen_t>(k)] = counts->gene[k];
-      x[static_cast<R_xlen_t>(k)] = static_cast<double>(counts->count[k]);
-    }
+    IntegerVector p = count_row_pointer_to_r(celladmix::cell_row_pointer(*counts));
+    std::vector<std::int32_t> gene;
+    std::vector<double> value;
+    celladmix::ordered_entries(*counts, gene, value);
+    IntegerVector i(gene.begin(), gene.end());
+    NumericVector x(value.begin(), value.end());
     return List::create(_["p"] = p, _["i"] = i, _["x"] = x,
                         _["genes"] = wrap(counts->genes), _["cells"] = wrap(counts->cell_ids));
   } catch (std::exception& ex) {
@@ -5561,13 +5560,14 @@ extern "C" SEXP _cellAdmixCore_celladmix_cell_neighbor_type_counts(
     SEXP y_sexp,
     SEXP type_codes_sexp,
     SEXP n_types_sexp,
-    SEXP k_sexp) {
+    SEXP k_sexp,
+    SEXP num_threads_sexp) {
   try {
     const std::vector<double> x = as<std::vector<double>>(x_sexp);
     const std::vector<double> y = as<std::vector<double>>(y_sexp);
     const std::vector<int> type_codes = as<std::vector<int>>(type_codes_sexp);
     const auto counts = celladmix::cell_neighbor_type_counts(
-        x, y, type_codes, as<int>(n_types_sexp), as<int>(k_sexp));
+        x, y, type_codes, as<int>(n_types_sexp), as<int>(k_sexp), std::max(1, as<int>(num_threads_sexp)));
     return matrix_to_r(counts);
   } catch (std::exception& ex) {
     forward_exception_to_r(ex);
@@ -5885,13 +5885,14 @@ extern "C" SEXP _cellAdmixCore_celladmix_cell_nearest_type_distance(
     SEXP x_sexp,
     SEXP y_sexp,
     SEXP type_codes_sexp,
-    SEXP n_types_sexp) {
+    SEXP n_types_sexp,
+    SEXP num_threads_sexp) {
   try {
     const std::vector<double> x = as<std::vector<double>>(x_sexp);
     const std::vector<double> y = as<std::vector<double>>(y_sexp);
     const std::vector<int> type_codes = as<std::vector<int>>(type_codes_sexp);
     const auto dist = celladmix::cell_nearest_type_distance(
-        x, y, type_codes, as<int>(n_types_sexp));
+        x, y, type_codes, as<int>(n_types_sexp), std::max(1, as<int>(num_threads_sexp)));
     return matrix_to_r(dist);
   } catch (std::exception& ex) {
     forward_exception_to_r(ex);
