@@ -30,6 +30,7 @@
 #include "celladmix/nmf_kl.hpp"
 #include "celladmix/nmf_stability.hpp"
 #include "celladmix/pipeline_common.hpp"
+#include "celladmix/run_stream.hpp"
 #include "celladmix/report_embedding.hpp"
 
 namespace celladmix {
@@ -1308,6 +1309,16 @@ StorePipelineResult run_basic_pipeline_store(
   const auto offsets = load_input_store_cell_offsets(store_dir);
   if (offsets.size() != full_counts.cells.size()) {
     throw std::runtime_error("input-store cell offsets do not match cells table");
+  }
+  // The training neighborhoods are sampled and addressed with 32-bit row
+  // numbers of the store's molecule table.
+  {
+    std::int64_t store_rows = 0;
+    for (const auto& offset : offsets) store_rows = std::max<std::int64_t>(store_rows, offset.end);
+    require_molecule_table_capacity(
+        store_rows,
+        "Sampling the training neighborhoods of the fit from this input store (fit the "
+        "section in parts with cell_filter; the steps after a fit have no such limit)");
   }
   stage_start = std::chrono::steady_clock::now();
   StoreFitScope scope = analysis_crop.has_value()
