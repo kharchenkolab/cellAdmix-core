@@ -25,6 +25,7 @@
 #include <tiffio.h>
 
 #include "celladmix/bridge.hpp"
+#include "celladmix/parallel.hpp"
 #include "celladmix/spatial.hpp"
 #include "subpar/range.hpp"
 
@@ -1018,7 +1019,9 @@ std::vector<MembranePairScore> score_membrane_candidates(
   const int workers = effective_threads(options.num_threads, static_cast<int>(candidates.size()));
   std::vector<std::vector<MembranePairScore>> local(static_cast<std::size_t>(workers));
 
-  subpar::parallelize_range<true>(workers, static_cast<int>(candidates.size()), [&](int worker, int start, int length) {
+  // Pairs differ widely in their number of molecules, so they are handed to
+  // the threads on demand.
+  parallelize_on_demand(workers, static_cast<int>(candidates.size()), 16, [&](int worker, int start, int length) {
     auto& out = local[static_cast<std::size_t>(worker)];
     for (int ci = start; ci < start + length; ++ci) {
       const auto& candidate = candidates[static_cast<std::size_t>(ci)];

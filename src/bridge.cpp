@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "celladmix/parallel.hpp"
 #include "celladmix/spatial.hpp"
 #include "subpar/range.hpp"
 
@@ -617,7 +618,9 @@ std::vector<BridgePairScore> score_bridge_candidates(
     const BridgeTestOptions& options) {
   const int workers = effective_threads(options.num_threads, static_cast<int>(candidates.size()));
   std::vector<std::vector<BridgePairScore>> local_scores(static_cast<std::size_t>(workers));
-  subpar::parallelize_range<true>(workers, static_cast<int>(candidates.size()), [&](int worker, int start, int length) {
+  // Pairs differ widely in their number of molecules, so they are handed to
+  // the threads on demand.
+  parallelize_on_demand(workers, static_cast<int>(candidates.size()), 16, [&](int worker, int start, int length) {
     auto& out = local_scores[static_cast<std::size_t>(worker)];
     for (int i = start; i < start + length; ++i) {
       auto scores = score_candidate_pair(table, labels, data, candidates[static_cast<std::size_t>(i)], options);
@@ -1528,7 +1531,7 @@ std::vector<double> precompute_null_scores(
   // which cells' molecules the null placements will use.
   std::vector<ReplacementSample> replacements(
       indices_by_pair.size() * static_cast<std::size_t>(iterations));
-  subpar::parallelize_range<true>(workers, static_cast<int>(indices_by_pair.size()), [&](int worker, int start, int length) {
+  parallelize_on_demand(workers, static_cast<int>(indices_by_pair.size()), 16, [&](int worker, int start, int length) {
     auto& stats = worker_stats[static_cast<std::size_t>(worker)];
     for (int slot = start; slot < start + length; ++slot) {
       const auto& indices = indices_by_pair[static_cast<std::size_t>(slot)];
@@ -1561,7 +1564,9 @@ std::vector<double> precompute_null_scores(
         load_start);
   }
 
-  subpar::parallelize_range<true>(workers, static_cast<int>(indices_by_pair.size()), [&](int worker, int start, int length) {
+  // The placements of one pair take from a fraction of a millisecond to
+  // seconds, so the pairs are handed to the threads on demand.
+  parallelize_on_demand(workers, static_cast<int>(indices_by_pair.size()), 4, [&](int worker, int start, int length) {
     auto& stats = worker_stats[static_cast<std::size_t>(worker)];
     for (int slot = start; slot < start + length; ++slot) {
       const auto& indices = indices_by_pair[static_cast<std::size_t>(slot)];
