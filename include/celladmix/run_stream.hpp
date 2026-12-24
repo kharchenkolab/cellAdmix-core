@@ -63,10 +63,18 @@ std::vector<int> row_groups_for_ranges(
 // belongs to the same cell as the one before it. cell_index holds the
 // buffered rows; at_end tells that no rows follow them. Returns -1 when more
 // rows must be buffered before the end is known.
+// scanned (optional, in and out) carries the scan from one call to the next
+// while rows are appended to the same buffer: the number of buffered rows
+// already found to continue the cell of the target row (0 for a new
+// buffer). The scan resumes there, so a cell that spans many appended
+// pieces is scanned once and not once per piece. It is set back to 0 when
+// an end is returned, since the caller then removes the block from the
+// buffer.
 std::int64_t label_block_end(
     const std::vector<int>& cell_index,
     std::int64_t target_rows,
-    bool at_end);
+    bool at_end,
+    std::int64_t* scanned = nullptr);
 
 // Rows per block of molecules when ensemble member labels are computed.
 // The value is fixed (4 x 2^20) because on a run whose molecules are not

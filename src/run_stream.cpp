@@ -100,20 +100,29 @@ std::vector<int> row_groups_for_ranges(
 std::int64_t label_block_end(
     const std::vector<int>& cell_index,
     std::int64_t target_rows,
-    bool at_end) {
+    bool at_end,
+    std::int64_t* scanned) {
   const std::int64_t n = static_cast<std::int64_t>(cell_index.size());
   if (target_rows < 1) target_rows = 1;
   if (n <= target_rows) {
     // The row after the target is needed to know whether its cell continues.
+    if (at_end && scanned != nullptr) *scanned = 0;
     return at_end ? n : -1;
   }
+  // Rows from the target up to *scanned were compared by an earlier call and
+  // all continue the cell of the row before them.
   std::int64_t end = target_rows;
+  if (scanned != nullptr && *scanned > end && *scanned <= n) end = *scanned;
   while (end < n &&
          cell_index[static_cast<std::size_t>(end)] == cell_index[static_cast<std::size_t>(end - 1)]) {
     ++end;
   }
-  if (end < n) return end;
-  return at_end ? n : -1;
+  if (end < n || at_end) {
+    if (scanned != nullptr) *scanned = 0;
+    return end;
+  }
+  if (scanned != nullptr) *scanned = n;
+  return -1;
 }
 
 namespace {
@@ -1041,6 +1050,8 @@ void write_ensemble_member_labels(
   block.cells = cells.cell_ids;
   std::vector<int> block_labels;
   const std::int64_t target_rows = label_block_rows();
+  // How far the search for the end of the block has come in the buffer.
+  std::int64_t scanned = 0;
 
   auto label_rows = [&](std::int64_t end) {
     TranscriptTable local;
@@ -1141,13 +1152,13 @@ void write_ensemble_member_labels(
         block.cell_index.insert(block.cell_index.end(), rows.cell.begin(), rows.cell.end());
         block_labels.insert(block_labels.end(), rows.label.begin(), rows.label.end());
         while (true) {
-          const std::int64_t end = label_block_end(block.cell_index, target_rows, false);
+          const std::int64_t end = label_block_end(block.cell_index, target_rows, false, &scanned);
           if (end < 0) break;
           label_rows(end);
         }
       });
   while (!block.cell_index.empty()) {
-    label_rows(label_block_end(block.cell_index, target_rows, true));
+    label_rows(label_block_end(block.cell_index, target_rows, true, &scanned));
   }
 
   if (selected_writer) selected_writer->finish();

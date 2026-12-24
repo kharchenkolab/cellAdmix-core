@@ -1380,3 +1380,53 @@ TEST_CASE("The pass over all labelings keeps at most two files open per thread")
   std::filesystem::remove_all(dir);
 }
 #endif
+
+TEST_CASE("The end of a label block is the same when the scan is resumed") {
+  // Cells of very different sizes, among them cells much longer than the
+  // target, arriving in pieces: the block ends found with the scan carried
+  // from call to call are those found by scanning from the target each time.
+  std::mt19937 rng(41U);
+  std::vector<int> all;
+  for (int cell = 0; cell < 300; ++cell) {
+    const int size = cell % 37 == 5 ? 4000 + static_cast<int>(rng() % 3000) : 1 + static_cast<int>(rng() % 40);
+    all.insert(all.end(), static_cast<std::size_t>(size), cell % 11 == 3 ? cell - 1 : cell);
+  }
+  for (const std::int64_t target : {1, 7, 64, 513}) {
+    for (const std::size_t piece : {std::size_t(1), std::size_t(13), std::size_t(211)}) {
+      std::vector<int> plain_buffer;
+      std::vector<int> resumed_buffer;
+      std::vector<std::int64_t> plain_ends;
+      std::vector<std::int64_t> resumed_ends;
+      std::int64_t scanned = 0;
+      for (std::size_t at = 0; at < all.size(); at += piece) {
+        const auto first = all.begin() + static_cast<std::ptrdiff_t>(at);
+        const auto last = all.begin() + static_cast<std::ptrdiff_t>(std::min(all.size(), at + piece));
+        plain_buffer.insert(plain_buffer.end(), first, last);
+        resumed_buffer.insert(resumed_buffer.end(), first, last);
+        const bool at_end = at + piece >= all.size();
+        while (!plain_buffer.empty()) {
+          const std::int64_t end = label_block_end(plain_buffer, target, at_end);
+          if (end < 0) break;
+          plain_ends.push_back(end);
+          plain_buffer.erase(plain_buffer.begin(), plain_buffer.begin() + static_cast<std::ptrdiff_t>(end));
+        }
+        while (!resumed_buffer.empty()) {
+          const std::int64_t end = label_block_end(resumed_buffer, target, at_end, &scanned);
+          if (end < 0) {
+            // Every buffered row was examined; the next call starts after them.
+            REQUIRE(static_cast<std::size_t>(resumed_buffer.size()) <= static_cast<std::size_t>(target) ||
+                    scanned == static_cast<std::int64_t>(resumed_buffer.size()));
+            break;
+          }
+          REQUIRE(scanned == 0);
+          resumed_ends.push_back(end);
+          resumed_buffer.erase(resumed_buffer.begin(), resumed_buffer.begin() + static_cast<std::ptrdiff_t>(end));
+        }
+      }
+      REQUIRE(plain_buffer.empty() && resumed_buffer.empty());
+      REQUIRE(plain_ends == resumed_ends);
+      REQUIRE(std::accumulate(plain_ends.begin(), plain_ends.end(), std::int64_t(0)) ==
+              static_cast<std::int64_t>(all.size()));
+    }
+  }
+}
