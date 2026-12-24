@@ -270,6 +270,22 @@ class BoundedMemoryTests(unittest.TestCase):
             self.assertGreater(a["n_removed"], 0, method)
             self.assertTrue(streamed["rules"]["keep"].any(), method)
             frames_equal(self, streamed["correction"].summary(), reference["correction"].summary())
+            # Each corrected run holds its removal file: the states read
+            # from the runs and the store are the file's, whether the
+            # molecules were read by blocks or as one table.
+            from celladmix import _core
+
+            for made in (streamed, reference):
+                run = Path(made["correction"].run_path)
+                fit_run = run.parent.parent
+                self.assertTrue(made["correction"].manifest["removal_file_written"], method)
+                from_file = _core.read_correction_source_rows(str(run / "correction_removal.parquet"))
+                from_runs = _core.read_correction_source_rows(
+                    str(run), parent_run=str(fit_run), input_store=str(fit_run.parent.parent / "input_store"))
+                self.assertEqual(from_file["state_digest"], from_runs["state_digest"])
+                np.testing.assert_array_equal(from_file["state"], from_runs["state"])
+                np.testing.assert_array_equal(from_file["state"], streamed["removal"]["state"])
+                self.assertEqual(from_file["n_removed"], a["n_removed"])
 
     def test_molecule_totals_above_2_31_in_a_correction_summary_do_not_overflow(self):
         # Three cells of one type with 1.5 billion molecules each, in the

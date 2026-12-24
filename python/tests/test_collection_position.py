@@ -257,6 +257,17 @@ class CollectionPositionTests(unittest.TestCase):
             correction = score.correct(p_thresh=0.9, ensemble=3, vote=0.5, name=name, **POSITION)
         digests = {s: _core.read_correction_source_rows(str(c.run_path))["state_digest"]
                    for s, c in correction.corrections.items()}
+        # Every sample's corrected run holds its removal file, with the
+        # states the runs and the store give.
+        for s, c in correction.corrections.items():
+            run = Path(c.run_path)
+            fit_run = run.parent.parent
+            self.assertTrue(c.manifest["removal_file_written"], s)
+            from_file = _core.read_correction_source_rows(str(run / "correction_removal.parquet"))
+            from_runs = _core.read_correction_source_rows(
+                str(run), parent_run=str(fit_run), input_store=str(fit_run.parent.parent / "input_store"))
+            self.assertEqual(from_file["state_digest"], digests[s])
+            np.testing.assert_array_equal(from_file["state"], from_runs["state"])
         removed = {s: c.manifest["n_removed"] for s, c in correction.corrections.items()}
         return dict(summary=score.summary, rules=rules, final=correction.rules, digests=digests,
                     removed=removed, stats=score.position_stats(member=1),

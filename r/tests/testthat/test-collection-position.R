@@ -202,6 +202,17 @@ collection_route <- function(consensus, name, switches = character(0)) {
       vote = 0.5, position_check = TRUE, position_min_molecules = 10L))
     stats <- score$position_stats(member = 1L)
   })
+  # Every sample's corrected run holds its removal file, with the states the
+  # runs and the store give.
+  for (sample in names(correction$corrections)) {
+    made <- correction$corrections[[sample]]
+    expect_true(isTRUE(made$run$removal_file_written))
+    from_file <- celladmix_read_correction_source_rows(file.path(made$run$path, "correction_removal.parquet"))
+    from_runs <- celladmix_read_correction_source_rows(made$run$path, parent_run = made$fit$run$path,
+      input_store = file.path(dirname(dirname(made$fit$run$path)), "input_store"))
+    expect_identical(from_file$state_digest, made$removed_source_rows()$state_digest)
+    expect_identical(from_file$state, from_runs$state)
+  }
   list(summary = score$summary(), rules = rules, final = correction$rules, stats = stats,
     digests = vapply(correction$corrections, function(x) x$removed_source_rows()$state_digest, character(1)),
     removed = vapply(correction$corrections, function(x) as.numeric(x$run$n_removed), numeric(1)),

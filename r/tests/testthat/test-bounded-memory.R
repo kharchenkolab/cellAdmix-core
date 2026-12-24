@@ -280,6 +280,20 @@ test_that("the ensemble correction is the same by blocks and on all molecules", 
     expect_gt(a$n_removed, 0)
     expect_true(any(streamed$rules$keep))
     expect_same_table(streamed$correction$summary(), reference$correction$summary())
+    # Each corrected run holds its removal file: the states read from the
+    # runs and the store are the file's, whether the molecules were read by
+    # blocks or as one table.
+    for (made in list(streamed, reference)) {
+      run <- made$correction$run
+      expect_true(isTRUE(run$removal_file_written))
+      from_file <- celladmix_read_correction_source_rows(file.path(run$path, "correction_removal.parquet"))
+      from_runs <- celladmix_read_correction_source_rows(run$path, parent_run = made$correction$fit$run$path,
+        input_store = file.path(dirname(dirname(made$correction$fit$run$path)), "input_store"))
+      expect_identical(from_file$state_digest, from_runs$state_digest)
+      expect_identical(from_file$state, from_runs$state)
+      expect_identical(from_file$state, streamed$removal$state)
+      expect_equal(from_file$n_removed, a$n_removed)
+    }
   }
 })
 
