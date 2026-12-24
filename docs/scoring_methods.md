@@ -815,7 +815,7 @@ proportion to it.
 The input store and the fit use 64-bit molecule rows as well, so a section
 is stored and fitted as one dataset whatever its number of molecules. The
 store is built in one pass over the molecule file; the molecules are held in
-memory (about 65 bytes each) until they are written cell by cell. The fit
+memory (about 70 bytes each) until they are written cell by cell. The fit
 reads the store in blocks of cells, trains on a sample of neighborhoods, and
 holds the store's cell-by-gene counts, whose nonzero entries number about
 0.65 per molecule on a whole-transcriptome panel (12 bytes each). Three
