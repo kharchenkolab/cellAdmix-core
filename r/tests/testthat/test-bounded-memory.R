@@ -282,3 +282,28 @@ test_that("the ensemble correction is the same by blocks and on all molecules", 
     expect_same_table(streamed$correction$summary(), reference$correction$summary())
   }
 })
+
+test_that("molecule totals above 2^31 in a correction summary do not overflow", {
+  # Three cells of one type with 1.5 billion molecules each: the totals pass
+  # the largest R integer, where a sum of integers would be NA.
+  cells <- data.frame(
+    cell_id = c("a", "b", "c", "d"), cell_type = c("T", "T", "T", "B"),
+    n_molecules_before = c(1500000000L, 1500000000L, 1500000000L, 10L),
+    n_molecules_after = c(1400000000L, 1500000000L, 1300000000L, 8L),
+    n_removed = c(100000000L, 0L, 200000000L, 2L),
+    fraction_removed = c(1 / 15, 0, 2 / 15, 0.2), stringsAsFactors = FALSE)
+  out <- cellAdmixCore:::.celladmix_compact_correction_summary(cells)
+  all_row <- out[out$cell_type == "all", ]
+  expect_equal(all_row$molecules_before, 4500000010)
+  expect_equal(all_row$molecules_after, 4200000008)
+  expect_equal(all_row$molecules_removed, 300000002)
+  expect_equal(all_row$fraction_molecules_removed, 300000002 / 4500000010)
+  t_row <- out[out$cell_type == "T", ]
+  expect_equal(t_row$molecules_before, 4500000000)
+  expect_false(anyNA(out$molecules_before))
+  # Totals that fit stay integers, as for every run below the limit.
+  small <- cellAdmixCore:::.celladmix_compact_correction_summary(cells[4, ])
+  expect_identical(small$molecules_before, c(10L, 10L))
+  expect_identical(cellAdmixCore:::.celladmix_sum_counts(c(2147483647L, 0L)), 2147483647L)
+  expect_identical(cellAdmixCore:::.celladmix_sum_counts(c(2147483647L, 1L)), 2147483648)
+})

@@ -1,3 +1,15 @@
+#' Total of per-cell molecule counts
+#'
+#' The per-cell counts are integers, and their total over a section can
+#' exceed the largest R integer (2^31 - 1), where `sum()` of integers gives
+#' `NA`. The total is taken in double precision and returned as an integer
+#' when it fits.
+#' @noRd
+.celladmix_sum_counts <- function(x) {
+  total <- sum(as.numeric(x), na.rm = TRUE)
+  if (total <= .Machine$integer.max) as.integer(total) else total
+}
+
 #' High-Level cellAdmix Correction
 #' @noRd
 .celladmix_compact_correction_summary <- function(summary) {
@@ -22,11 +34,11 @@
       n_cells = nrow(x),
       n_modified_cells = sum(x$modified, na.rm = TRUE),
       fraction_cells_modified = sum(x$modified, na.rm = TRUE) / max(1L, nrow(x)),
-      molecules_before = sum(x$n_molecules_before, na.rm = TRUE),
-      molecules_after = sum(x$n_molecules_after, na.rm = TRUE),
-      molecules_removed = sum(x$n_removed, na.rm = TRUE),
-      fraction_molecules_removed = sum(x$n_removed, na.rm = TRUE) /
-        max(1, sum(x$n_molecules_before, na.rm = TRUE)),
+      molecules_before = .celladmix_sum_counts(x$n_molecules_before),
+      molecules_after = .celladmix_sum_counts(x$n_molecules_after),
+      molecules_removed = .celladmix_sum_counts(x$n_removed),
+      fraction_molecules_removed = sum(as.numeric(x$n_removed), na.rm = TRUE) /
+        max(1, sum(as.numeric(x$n_molecules_before), na.rm = TRUE)),
       median_removed_per_modified_cell = if (nrow(modified)) {
         stats::median(modified$n_removed, na.rm = TRUE)
       } else 0,

@@ -1936,7 +1936,8 @@ CellAdmixCollectionGenerativeCorrection <- R6::R6Class(
       key <- paste(df$sample, df$label, sep = "\r")
       out <- do.call(rbind, lapply(split(df, key), function(rows) {
         data.frame(sample = rows$sample[[1]], label = rows$label[[1]], cells = nrow(rows),
-          molecules = sum(rows$n_molecules_before), removed = sum(rows$n_removed),
+          molecules = .celladmix_sum_counts(rows$n_molecules_before),
+          removed = .celladmix_sum_counts(rows$n_removed),
           stringsAsFactors = FALSE)
       }))
       rownames(out) <- NULL

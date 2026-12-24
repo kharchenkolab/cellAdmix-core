@@ -271,6 +271,25 @@ class BoundedMemoryTests(unittest.TestCase):
             self.assertTrue(streamed["rules"]["keep"].any(), method)
             frames_equal(self, streamed["correction"].summary(), reference["correction"].summary())
 
+    def test_molecule_totals_above_2_31_in_a_correction_summary_do_not_overflow(self):
+        # Three cells of one type with 1.5 billion molecules each, in the
+        # 32-bit columns of correction_summary.parquet: the totals pass 2^31.
+        from celladmix.correction import _compact_correction_summary
+
+        cells = pd.DataFrame({
+            "cell_id": ["a", "b", "c", "d"], "cell_type": ["T", "T", "T", "B"],
+            "n_molecules_before": np.array([1500000000, 1500000000, 1500000000, 10], dtype=np.int32),
+            "n_molecules_after": np.array([1400000000, 1500000000, 1300000000, 8], dtype=np.int32),
+            "n_removed": np.array([100000000, 0, 200000000, 2], dtype=np.int32),
+            "fraction_removed": [1 / 15, 0.0, 2 / 15, 0.2],
+        })
+        out = _compact_correction_summary(cells).set_index("cell_type")
+        self.assertEqual(float(out.loc["all", "molecules_before"]), 4500000010.0)
+        self.assertEqual(float(out.loc["all", "molecules_after"]), 4200000008.0)
+        self.assertEqual(float(out.loc["all", "molecules_removed"]), 300000002.0)
+        self.assertEqual(float(out.loc["all", "fraction_molecules_removed"]), 300000002 / 4500000010)
+        self.assertEqual(float(out.loc["T", "molecules_before"]), 4500000000.0)
+
 
 if __name__ == "__main__":
     unittest.main()
