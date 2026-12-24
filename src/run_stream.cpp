@@ -9,6 +9,8 @@
 
 #include "celladmix/run_stream.hpp"
 
+#include "celladmix/cell_gene_counts.hpp"
+
 #include <arrow/api.h>
 #include <arrow/io/api.h>
 #include <arrow/result.h>
@@ -1341,6 +1343,202 @@ std::vector<std::vector<std::vector<PositionAccumulator>>> accumulate_factor_pos
         }
       });
   return acc;
+}
+
+// --- Cell-by-gene counts of a run ---
+
+namespace {
+
+// The counts of one row group: stretches of rows of one cell, each as
+// sorted (gene, count) entries.
+struct CountStretches {
+  std::vector<int> cell;                 // cell of each stretch
+  std::vector<std::int64_t> start;       // first entry of each stretch, and the end of the last
+  std::vector<std::int32_t> gene;
+  std::vector<std::uint32_t> count;
+};
+
+// Append the sorted (gene, count) entries of genes[first, last) to out.
+void append_counted(std::vector<int>& genes, std::size_t first, std::size_t last,
+                    std::vector<std::int32_t>& out_gene, std::vector<std::uint32_t>& out_count) {
+  std::sort(genes.begin() + static_cast<std::ptrdiff_t>(first), genes.begin() + static_cast<std::ptrdiff_t>(last));
+  std::size_t i = first;
+  while (i < last) {
+    std::size_t j = i + 1;
+    while (j < last && genes[j] == genes[i]) ++j;
+    out_gene.push_back(static_cast<std::int32_t>(genes[i]));
+    out_count.push_back(static_cast<std::uint32_t>(j - i));
+    i = j;
+  }
+}
+
+// Merge sorted entries [b_first, b_last) of b into the sorted tail
+// [a_first, end) of a.
+void merge_into_tail(std::vector<std::int32_t>& a_gene, std::vector<std::uint32_t>& a_count, std::size_t a_first,
+                     const std::vector<std::int32_t>& b_gene, const std::vector<std::uint32_t>& b_count,
+                     std::size_t b_first, std::size_t b_last) {
+  std::vector<std::int32_t> gene;
+  std::vector<std::uint32_t> count;
+  gene.reserve(a_gene.size() - a_first + (b_last - b_first));
+  count.reserve(gene.capacity());
+  std::size_t i = a_first;
+  std::size_t j = b_first;
+  while (i < a_gene.size() || j < b_last) {
+    if (j >= b_last || (i < a_gene.size() && a_gene[i] < b_gene[j])) {
+      gene.push_back(a_gene[i]);
+      count.push_back(a_count[i]);
+      ++i;
+    } else if (i >= a_gene.size() || b_gene[j] < a_gene[i]) {
+      gene.push_back(b_gene[j]);
+      count.push_back(b_count[j]);
+      ++j;
+    } else {
+      gene.push_back(a_gene[i]);
+      count.push_back(a_count[i] + b_count[j]);
+      ++i;
+      ++j;
+    }
+  }
+  a_gene.resize(a_first);
+  a_count.resize(a_first);
+  a_gene.insert(a_gene.end(), gene.begin(), gene.end());
+  a_count.insert(a_count.end(), count.begin(), count.end());
+}
+
+}  // namespace
+
+CellGeneCounts collect_run_cell_gene_counts(const std::string& run_path_or_dir, int num_threads) {
+  const RunManifest manifest = read_run_manifest(run_path_or_dir);
+  const CellTable cells = load_run_cells(run_path_or_dir);
+  CellGeneCounts out;
+  out.cell_ids = cells.cell_ids;
+  out.genes = manifest.genes;
+  out.cell_x = cells.centroid_x;
+  out.cell_y = cells.centroid_y;
+  const std::size_t n_cells = out.cell_ids.size();
+  const std::size_t n_genes = out.genes.size();
+  const ParquetFileInfo molecules(manifest.paths.molecules_parquet);
+  const std::vector<int> columns = {molecules.column("cell_idx"), molecules.column("gene_idx")};
+  const int threads = std::max(1, num_threads);
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+
+  // Room for one entry per molecule is reserved and not given back: memory
+  // that is reserved and never written takes no place, and growing the
+  // arrays step by step would hold two copies of them at each step.
+  out.gene.reserve(static_cast<std::size_t>(molecules.layout.n_rows));
+  out.count.reserve(static_cast<std::size_t>(molecules.layout.n_rows));
+
+  // Stretches in row order: the cell of each and where its entries start.
+  std::vector<int> stretch_cell;
+  std::vector<std::int64_t> stretch_start;
+  std::vector<char> seen(n_cells, 0);
+  bool ascending = true;   // every stretch is of a cell after the one before
+  ordered_parallel<CountStretches>(
+      molecules.layout.num_groups(), threads,
+      [&](int worker, int group) {
+        auto& reader = readers[static_cast<std::size_t>(worker)];
+        if (!reader) reader = molecules.open();
+        const auto table = read_row_group(*reader, group, columns);
+        std::vector<int> cell;
+        std::vector<int> gene;
+        copy_numeric(table->column(0), cell);
+        copy_numeric(table->column(1), gene);
+        check_cells(cell, n_cells);
+        for (const int g : gene) {
+          if (g < 0 || static_cast<std::size_t>(g) >= n_genes) {
+            throw std::runtime_error("gene_idx out of range in molecules.parquet");
+          }
+        }
+        CountStretches stretches;
+        stretches.gene.reserve(gene.size() / 2);
+        stretches.count.reserve(gene.size() / 2);
+        std::size_t first = 0;
+        while (first < cell.size()) {
+          std::size_t last = first + 1;
+          while (last < cell.size() && cell[last] == cell[first]) ++last;
+          stretches.cell.push_back(cell[first]);
+          stretches.start.push_back(static_cast<std::int64_t>(stretches.gene.size()));
+          append_counted(gene, first, last, stretches.gene, stretches.count);
+          first = last;
+        }
+        stretches.start.push_back(static_cast<std::int64_t>(stretches.gene.size()));
+        return stretches;
+      },
+      [&](int, CountStretches& stretches) {
+        for (std::size_t s = 0; s < stretches.cell.size(); ++s) {
+          const int cell = stretches.cell[s];
+          const std::size_t first = static_cast<std::size_t>(stretches.start[s]);
+          const std::size_t last = static_cast<std::size_t>(stretches.start[s + 1]);
+          if (!stretch_cell.empty() && stretch_cell.back() == cell) {
+            // The cell continues from the row group before.
+            merge_into_tail(out.gene, out.count, static_cast<std::size_t>(stretch_start.back()),
+                            stretches.gene, stretches.count, first, last);
+            continue;
+          }
+          if (!stretch_cell.empty() && cell < stretch_cell.back()) ascending = false;
+          if (seen[static_cast<std::size_t>(cell)]) ascending = false;
+          seen[static_cast<std::size_t>(cell)] = 1;
+          stretch_cell.push_back(cell);
+          stretch_start.push_back(static_cast<std::int64_t>(out.gene.size()));
+          out.gene.insert(out.gene.end(), stretches.gene.begin() + static_cast<std::ptrdiff_t>(first),
+                          stretches.gene.begin() + static_cast<std::ptrdiff_t>(last));
+          out.count.insert(out.count.end(), stretches.count.begin() + static_cast<std::ptrdiff_t>(first),
+                           stretches.count.begin() + static_cast<std::ptrdiff_t>(last));
+        }
+      });
+  stretch_start.push_back(static_cast<std::int64_t>(out.gene.size()));
+
+  out.indptr.assign(n_cells + 1, 0);
+  if (ascending) {
+    // The run is stored cell by cell in the order of its cell table: the
+    // entries are in place.
+    std::size_t s = 0;
+    for (std::size_t c = 0; c < n_cells; ++c) {
+      out.indptr[c] = s < stretch_cell.size() ? stretch_start[s] : stretch_start.back();
+      if (s < stretch_cell.size() && static_cast<std::size_t>(stretch_cell[s]) == c) ++s;
+    }
+    out.indptr[n_cells] = stretch_start.back();
+    return out;
+  }
+
+  // Cells in another order, or in several stretches: the stretches are put
+  // in the order of the cells and those of one cell are merged.
+  std::vector<std::size_t> order(stretch_cell.size());
+  std::iota(order.begin(), order.end(), std::size_t(0));
+  std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+    return stretch_cell[a] < stretch_cell[b];
+  });
+  std::vector<std::int32_t> gene;
+  std::vector<std::uint32_t> count;
+  gene.reserve(out.gene.size());
+  count.reserve(out.count.size());
+  std::size_t at = 0;
+  for (std::size_t c = 0; c < n_cells; ++c) {
+    out.indptr[c] = static_cast<std::int64_t>(gene.size());
+    const std::size_t cell_first = gene.size();
+    bool first_stretch = true;
+    while (at < order.size() && static_cast<std::size_t>(stretch_cell[order[at]]) == c) {
+      const std::size_t s = order[at];
+      const std::size_t first = static_cast<std::size_t>(stretch_start[s]);
+      const std::size_t last = static_cast<std::size_t>(stretch_start[s + 1]);
+      if (first_stretch) {
+        gene.insert(gene.end(), out.gene.begin() + static_cast<std::ptrdiff_t>(first),
+                    out.gene.begin() + static_cast<std::ptrdiff_t>(last));
+        count.insert(count.end(), out.count.begin() + static_cast<std::ptrdiff_t>(first),
+                     out.count.begin() + static_cast<std::ptrdiff_t>(last));
+        first_stretch = false;
+      } else {
+        merge_into_tail(gene, count, cell_first, out.gene, out.count, first, last);
+      }
+      ++at;
+    }
+  }
+  out.indptr[n_cells] = static_cast<std::int64_t>(gene.size());
+  gene.shrink_to_fit();
+  count.shrink_to_fit();
+  out.gene = std::move(gene);
+  out.count = std::move(count);
+  return out;
 }
 
 }  // namespace celladmix

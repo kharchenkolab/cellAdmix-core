@@ -40,6 +40,7 @@
 #include "celladmix/ncv.hpp"
 #include "celladmix/nmf_kl.hpp"
 #include "celladmix/pipeline_common.hpp"
+#include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/run_stream.hpp"
 #include "celladmix/version.hpp"
 #include "celladmix/workflow.hpp"
@@ -1768,7 +1769,7 @@ BridgeRunData load_run_bridge_data(const std::string& path_or_dir, const RunLoad
   return out;
 }
 
-CellCountMatrix collect_run_counts(const std::string& path_or_dir, const RunLoadOptions& options) {
+CellCountMatrix collect_run_counts(const std::string& path_or_dir, const RunLoadOptions& options, int num_threads) {
   const auto manifest = read_run_manifest(path_or_dir);
   CellCountMatrix out;
   out.cells = load_run_cells(path_or_dir);
@@ -1777,6 +1778,20 @@ CellCountMatrix collect_run_counts(const std::string& path_or_dir, const RunLoad
   out.crop_ids.assign(out.cells.size(), "");
 
   const auto crop_idx_filter = crop_index_from_name(manifest, options.crop_id);
+  if (!crop_idx_filter.has_value() && !options.region.has_value()) {
+    // All molecules of the run: counted by row groups, without a table per
+    // cell. The entries of a cell are in ascending gene order, as below.
+    const CellGeneCounts compact = collect_run_cell_gene_counts(path_or_dir, std::max(1, num_threads));
+    fill_count_matrix(compact, out);
+    for (std::size_t cell = 0; cell + 1 < out.indptr.size(); ++cell) {
+      std::int64_t total = 0;
+      for (std::int64_t p = out.indptr[cell]; p < out.indptr[cell + 1]; ++p) {
+        total += static_cast<std::int64_t>(compact.count[static_cast<std::size_t>(p)]);
+      }
+      out.transcript_counts[cell] = static_cast<int>(total);
+    }
+    return out;
+  }
   out.indptr.reserve(out.cells.size() + 1U);
   out.indptr.push_back(0);
   if (crop_idx_filter.has_value() && *crop_idx_filter < -1) {

@@ -193,10 +193,15 @@ RunData load_run_data(
     const std::string& path_or_dir,
     const RunLoadOptions& options = {});
 
-// Aggregate persisted run molecules into sparse cell-by-gene counts.
+// Aggregate persisted run molecules into sparse cell-by-gene counts. Without
+// a crop or region filter the molecules are read by row groups on
+// num_threads threads and counted stretch by stretch
+// (collect_run_cell_gene_counts); with a filter they are counted in one
+// pass with a table per cell.
 CellCountMatrix collect_run_counts(
     const std::string& path_or_dir,
-    const RunLoadOptions& options = {});
+    const RunLoadOptions& options = {},
+    int num_threads = 1);
 
 // Load only numeric molecule columns required for bridge scoring.
 BridgeRunData load_run_bridge_data(

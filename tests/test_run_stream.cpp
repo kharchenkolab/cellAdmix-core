@@ -5,6 +5,8 @@
 // Every comparison is for exact equality.
 
 #include "celladmix/bridge.hpp"
+#include "celladmix/cell_gene_counts.hpp"
+#include "celladmix/clustering.hpp"
 #include "celladmix/graph.hpp"
 #include "celladmix/input_store.hpp"
 #include "celladmix/membrane.hpp"
@@ -1486,5 +1488,129 @@ TEST_CASE("A labeling with labels below zero only is refused by the membrane tes
     REQUIRE(same_membrane(score_membrane_run(run, cells, member_load, image, options), want));
   }
   std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the molecule table") {
+  const auto& f = stream_fixture();
+  // The counts of a run from its table of all molecules: per cell a map from gene to molecules.
+  auto table_counts = [](const std::string& run) {
+    const auto data = load_run_data(run);
+    std::vector<std::map<int, std::uint32_t>> by_cell(data.cells.cell_ids.size());
+    for (std::size_t i = 0; i < data.transcripts.size(); ++i) {
+      by_cell[static_cast<std::size_t>(data.transcripts.cell_index[i])][data.transcripts.gene_index[i]] += 1U;
+    }
+    return by_cell;
+  };
+  auto same_as_table = [](const CellGeneCounts& counts, const std::vector<std::map<int, std::uint32_t>>& by_cell) {
+    if (counts.n_cells() != by_cell.size() || counts.indptr.size() != by_cell.size() + 1) return false;
+    if (counts.gene.size() != counts.count.size() ||
+        counts.n_entries() != static_cast<std::int64_t>(counts.gene.size())) return false;
+    for (std::size_t c = 0; c < by_cell.size(); ++c) {
+      std::int64_t p = counts.indptr[c];
+      if (counts.indptr[c + 1] - p != static_cast<std::int64_t>(by_cell[c].size())) return false;
+      for (const auto& [gene, n] : by_cell[c]) {   // a map iterates in ascending gene order
+        if (counts.gene[static_cast<std::size_t>(p)] != gene || counts.count[static_cast<std::size_t>(p)] != n) return false;
+        ++p;
+      }
+    }
+    return true;
+  };
+
+  // A run stored cell by cell, and the same run with its rows in random
+  // order (every cell in many stretches, small row groups).
+  const auto ordered = fresh_run_copy("celladmix_counts_ordered");
+  const auto shuffled = fresh_run_copy("celladmix_counts_shuffled");
+  shuffle_run_molecules(shuffled, 77U, 97);
+  for (const auto& dir : {ordered, shuffled}) {
+    const std::string run = dir.string();
+    const auto want = table_counts(run);
+    std::size_t n_entries = 0;
+    for (const auto& cell : want) n_entries += cell.size();
+    REQUIRE(n_entries > 500);
+    for (const int threads : {1, 3}) {
+      const CellGeneCounts counts = collect_run_cell_gene_counts(run, threads);
+      REQUIRE(same_as_table(counts, want));
+      REQUIRE(counts.cell_ids == load_run_cells(run).cell_ids);
+      REQUIRE(counts.genes == read_run_manifest(run).genes);
+      REQUIRE(counts.cell_x == load_run_cells(run).centroid_x);
+      // The count matrix of the accessors: the same entries as double values.
+      const CellCountMatrix matrix = collect_run_counts(run, {}, threads);
+      REQUIRE(matrix.indptr == counts.indptr);
+      REQUIRE(matrix.indices.size() == counts.gene.size());
+      for (std::size_t i = 0; i < counts.gene.size(); ++i) {
+        REQUIRE(matrix.indices[i] == counts.gene[i]);
+        REQUIRE(matrix.values[i] == static_cast<double>(counts.count[i]));
+      }
+      for (std::size_t c = 0; c < want.size(); ++c) {
+        std::int64_t total = 0;
+        for (const auto& [gene, n] : want[c]) total += n;
+        REQUIRE(matrix.transcript_counts[c] == static_cast<int>(total));
+      }
+      // The compact form made from the matrix is the collected one.
+      const CellGeneCounts back = to_cell_gene_counts(matrix);
+      REQUIRE(back.indptr == counts.indptr);
+      REQUIRE(back.gene == counts.gene);
+      REQUIRE(back.count == counts.count);
+    }
+  }
+
+  // The sums against sums over the table counts, on one and on four threads.
+  {
+    const std::string run = shuffled.string();
+    const auto want = table_counts(run);
+    const CellGeneCounts counts = collect_run_cell_gene_counts(run, 2);
+    const int n_cells = static_cast<int>(counts.n_cells());
+    const int n_genes = static_cast<int>(counts.n_genes());
+    std::vector<int> cells;
+    for (int c = 0; c < n_cells; ++c) {
+      if (c % 3 != 1) cells.push_back((c * 7) % n_cells);
+    }
+    cells.push_back(cells.front());                    // a cell listed twice counts twice
+    const std::vector<int> genes = {n_genes - 1, 0, 3, 3, 7};   // gene 3 listed twice
+    std::vector<double> want_totals(static_cast<std::size_t>(n_cells), 0.0);
+    for (int c = 0; c < n_cells; ++c) {
+      for (const auto& [gene, n] : want[static_cast<std::size_t>(c)]) want_totals[static_cast<std::size_t>(c)] += n;
+    }
+    std::vector<double> want_gene(static_cast<std::size_t>(n_genes), 0.0);
+    std::vector<double> want_set;
+    for (const int c : cells) {
+      double in_set = 0.0;
+      for (const auto& [gene, n] : want[static_cast<std::size_t>(c)]) {
+        want_gene[static_cast<std::size_t>(gene)] += n;
+        in_set += static_cast<double>(n) * static_cast<double>(std::count(genes.begin(), genes.end(), gene));
+      }
+      want_set.push_back(in_set);
+    }
+    for (const int threads : {1, 4}) {
+      REQUIRE(cell_totals(counts, threads) == want_totals);
+      REQUIRE(gene_sums_over_cells(counts, cells, threads) == want_gene);
+      REQUIRE(gene_set_sums_by_cell(counts, genes, cells, threads) == want_set);
+    }
+    REQUIRE(gene_sums_over_cells(counts, {}, 2) == std::vector<double>(static_cast<std::size_t>(n_genes), 0.0));
+    REQUIRE(gene_set_sums_by_cell(counts, genes, {}, 2).empty());
+    REQUIRE(!thrown_message([&] { gene_sums_over_cells(counts, {n_cells}, 1); }).empty());
+    REQUIRE(!thrown_message([&] { gene_set_sums_by_cell(counts, {n_genes}, {0}, 1); }).empty());
+    REQUIRE(!thrown_message([&] { gene_set_sums_by_cell(counts, {0}, {-1}, 1); }).empty());
+  }
+
+  // The counts of the input store, and the refusal of counts that are not whole molecules.
+  {
+    const std::string store = (f.root / "input_store").string();
+    const CellCountMatrix matrix = load_input_store_counts(store);
+    const CellGeneCounts counts = collect_store_cell_gene_counts(store);
+    REQUIRE(counts.cell_ids == matrix.cells.cell_ids);
+    REQUIRE(counts.genes == matrix.genes);
+    REQUIRE(counts.indptr == matrix.indptr);
+    REQUIRE(counts.n_entries() == static_cast<std::int64_t>(matrix.values.size()));
+    double total = 0.0;
+    for (const double v : matrix.values) total += v;
+    const auto totals = cell_totals(counts, 2);
+    REQUIRE(std::accumulate(totals.begin(), totals.end(), 0.0) == total);
+    CellCountMatrix fractional = matrix;
+    fractional.values[0] = 1.5;
+    REQUIRE(thrown_message([&] { to_cell_gene_counts(fractional); }).find("whole numbers") != std::string::npos);
+  }
+  std::filesystem::remove_all(ordered);
+  std::filesystem::remove_all(shuffled);
 }
 
