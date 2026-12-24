@@ -34,7 +34,7 @@ struct CellGeneCounts {
   std::vector<double> cell_y;
   std::vector<std::int64_t> begin;    // per cell: its first entry in gene and count
   std::vector<std::int64_t> end;      // per cell: one past its last entry (begin == end: no molecules)
-  std::vector<std::int32_t> gene;     // gene index of each entry, ascending within a cell
+  std::vector<std::int32_t> gene;     // gene index of each entry (ascending within a cell for a run)
   std::vector<std::uint32_t> count;   // molecules of the entry (at least 1)
 
   std::size_t n_cells() const { return cell_ids.size(); }
@@ -65,7 +65,9 @@ std::vector<std::int64_t> cell_row_pointer(const CellGeneCounts& counts);
 //   run_path_or_dir: the run directory or its run.json.
 CellGeneCounts collect_run_cell_gene_counts(const std::string& run_path_or_dir, int num_threads = 1);
 
-// Counts of an input store (its cell_gene_counts.parquet).
+// Counts of an input store, read from its cell_gene_counts.parquet by row
+// groups straight into the compact form (the entries of a cell in the
+// order of the file, as load_input_store_counts places them).
 CellGeneCounts collect_store_cell_gene_counts(const std::string& store_dir);
 
 // The same counts in the compact form, from a count matrix by cell.

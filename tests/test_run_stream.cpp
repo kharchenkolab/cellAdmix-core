@@ -1665,6 +1665,16 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     REQUIRE(counts.genes == matrix.genes);
     REQUIRE(cell_row_pointer(counts) == matrix.indptr);
     REQUIRE(counts.n_entries() == static_cast<std::int64_t>(matrix.values.size()));
+    {
+      // entry by entry, in the order of the matrix of the accessor
+      std::vector<std::int32_t> gene;
+      std::vector<double> value;
+      ordered_entries(counts, gene, value);
+      REQUIRE(std::vector<int>(gene.begin(), gene.end()) == matrix.indices);
+      REQUIRE(value == matrix.values);
+      REQUIRE(counts.cell_x == matrix.cells.centroid_x);
+      REQUIRE(counts.cell_y == matrix.cells.centroid_y);
+    }
     double total = 0.0;
     for (const double v : matrix.values) total += v;
     const auto totals = cell_totals(counts, 2);

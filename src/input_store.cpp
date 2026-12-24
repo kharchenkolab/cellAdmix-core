@@ -2,6 +2,8 @@
 
 #include "celladmix/input_store.hpp"
 
+#include "celladmix/cell_gene_counts.hpp"
+
 #include "celladmix/run_stream.hpp"
 #include "celladmix/tabular_mask.hpp"
 
@@ -3929,6 +3931,76 @@ CellCountMatrix load_input_store_counts(const std::string& store_dir) {
       const std::int64_t pos = write_pos[static_cast<std::size_t>(count_cell[i])]++;
       out.indices[static_cast<std::size_t>(pos)] = count_gene[i];
       out.values[static_cast<std::size_t>(pos)] = static_cast<double>(count_value[i]);
+    }
+  }
+  return out;
+}
+
+CellGeneCounts collect_store_cell_gene_counts(const std::string& store_dir) {
+  const auto paths = make_input_store_paths(store_dir);
+  CellGeneCounts out;
+  out.genes = load_input_store_gene_names(paths);
+  {
+    const CellTable cells = load_input_store_cell_table(paths, nullptr, nullptr);
+    out.cell_ids = cells.cell_ids;
+    out.cell_x = cells.centroid_x;
+    out.cell_y = cells.centroid_y;
+  }
+  auto input = arrow_unwrap(arrow::io::ReadableFile::Open(paths.counts_parquet), "Open input-store counts parquet");
+  parquet::arrow::FileReaderBuilder builder;
+  arrow_check(builder.Open(input), "Open input-store counts parquet reader");
+  auto reader = arrow_unwrap(builder.Build(), "Build input-store counts parquet reader");
+  reader->set_use_threads(true);
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Read input-store counts schema");
+  const int cell_col = schema->GetFieldIndex("cell_idx");
+  const int gene_col = schema->GetFieldIndex("gene_idx");
+  const int count_col = schema->GetFieldIndex("count");
+  if (cell_col < 0 || gene_col < 0 || count_col < 0) {
+    throw std::runtime_error("input-store counts parquet is missing required columns");
+  }
+  const int n_row_groups = reader->num_row_groups();
+  const std::size_t n_cells = out.cell_ids.size();
+  const std::size_t n_genes = out.genes.size();
+
+  // First pass: the entries of each cell; second pass: every entry at its
+  // cell's next free position, as load_input_store_counts places them.
+  std::vector<std::int64_t> indptr(n_cells + 1, 0);
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    std::shared_ptr<arrow::Table> table;
+    arrow_check(reader->ReadRowGroup(rg, {cell_col}, &table), "Read input-store counts row group");
+    for (const int cell : read_int32_column(table, "cell_idx")) {
+      if (cell < 0 || static_cast<std::size_t>(cell) >= n_cells) {
+        throw std::runtime_error("cell_idx out of range in the input store's cell-gene counts");
+      }
+      indptr[static_cast<std::size_t>(cell) + 1] += 1;
+    }
+  }
+  for (std::size_t i = 1; i < indptr.size(); ++i) indptr[i] += indptr[i - 1];
+  out.begin.assign(indptr.begin(), indptr.end() - 1);
+  out.end.assign(indptr.begin() + 1, indptr.end());
+  const std::size_t n_entries = static_cast<std::size_t>(indptr.back());
+  out.gene.assign(n_entries, 0);
+  out.count.assign(n_entries, 0U);
+  std::vector<std::int64_t>& write_pos = indptr;
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    std::shared_ptr<arrow::Table> table;
+    arrow_check(
+        reader->ReadRowGroup(rg, {cell_col, gene_col, count_col}, &table),
+        "Read input-store counts row group");
+    const auto count_cell = read_int32_column(table, "cell_idx");
+    const auto count_gene = read_int32_column(table, "gene_idx");
+    const auto count_value = read_int32_column(table, "count");
+    for (std::size_t i = 0; i < count_cell.size(); ++i) {
+      if (count_gene[i] < 0 || static_cast<std::size_t>(count_gene[i]) >= n_genes) {
+        throw std::runtime_error("gene_idx out of range in the input store's cell-gene counts");
+      }
+      if (count_value[i] < 1) {
+        throw std::runtime_error("cell-by-gene counts must be whole numbers of molecules");
+      }
+      const std::int64_t pos = write_pos[static_cast<std::size_t>(count_cell[i])]++;
+      out.gene[static_cast<std::size_t>(pos)] = count_gene[i];
+      out.count[static_cast<std::size_t>(pos)] = static_cast<std::uint32_t>(count_value[i]);
     }
   }
   return out;

@@ -1,6 +1,7 @@
 // Sums over blocks of the compact cell-by-gene counts, and conversions
 // between the compact form and the count matrix of the accessors. The run
-// collector lives with the other row-group passes (run_stream.cpp).
+// collector lives with the other row-group passes (run_stream.cpp), the
+// store collector with the store's readers (input_store.cpp).
 
 #include "celladmix/cell_gene_counts.hpp"
 
@@ -84,10 +85,6 @@ void fill_count_matrix(const CellGeneCounts& counts, CellCountMatrix& out) {
   std::vector<std::int32_t> gene;
   ordered_entries(counts, gene, out.values);
   out.indices.assign(gene.begin(), gene.end());
-}
-
-CellGeneCounts collect_store_cell_gene_counts(const std::string& store_dir) {
-  return to_cell_gene_counts(load_input_store_counts(store_dir));
 }
 
 std::vector<double> cell_totals(const CellGeneCounts& counts, int num_threads) {
