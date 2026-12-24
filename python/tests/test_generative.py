@@ -394,6 +394,19 @@ class GenerativeCorrectionTests(unittest.TestCase):
         removed_got = float((before - got).sum())
         self.assertLess(abs(removed_got - removed_expected), 0.1 * removed_expected + 5)
         self.assertEqual(realized.manifest["n_removed"], int(round(removed_got)))
+        # The realized run carries its removal file, and the switch leaves it out.
+        path = Path(realized.run_path) / "correction_removal.parquet"
+        self.assertTrue(realized.manifest["removal_file_written"])
+        self.assertTrue(path.exists())
+        rows = realized.removed_source_rows()
+        self.assertEqual(rows["origin"], "file")
+        self.assertEqual(rows["n_removed"], realized.manifest["n_removed"])
+        off = model.realize(self.fit, name="generative_molecules", seed=3, removal_file=False)
+        self.assertFalse(path.exists())
+        self.assertEqual(off.manifest["removal_file_reason"], "not requested")
+        rows_off = off.removed_source_rows()
+        self.assertEqual(rows_off["origin"], "runs")
+        self.assertEqual(rows_off["state_digest"], rows["state_digest"])
 
     def test_prior_strength_is_estimated_per_pair(self):
         model = self.audit.fit_generative(num_threads=2, alpha_prior_strength=0)

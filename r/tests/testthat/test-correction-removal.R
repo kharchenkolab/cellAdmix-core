@@ -63,6 +63,7 @@ test_that("the molecules a stored correction removed are read in input order", {
   removal_file <- file.path(tempfile("celladmix_removal_file_"), "removal.parquet")
   written <- corr$write_removal_file(removal_file)
   expect_true(file.exists(removal_file))
+  expect_identical(normalizePath(written$removal_file), normalizePath(removal_file))
   expect_identical(written$state_digest, rows$state_digest)
   from_file <- celladmix_read_correction_source_rows(removal_file, num_threads = 2L)
   expect_identical(from_file$origin, "file")
@@ -83,6 +84,30 @@ test_that("the molecules a stored correction removed are read in input order", {
   expect_identical(own$origin, "file")
   expect_identical(own$state, rows$state)
   expect_identical(own$correction_id, rows$correction_id)
+  # Every field of the record, from the file and from the runs.
+  fields <- c("state", "n_kept", "n_removed", "n_not_seen", "state_digest", "source_file",
+    "source_name", "source_size", "source_signature", "n_source_rows", "correction_id",
+    "correction_name", "corrected_run", "fit_run", "input_store", "chain_length",
+    "origin", "path", "source_rows_origin")
+  for (record in list(own, rows)) {
+    expect_setequal(names(record), fields)
+    expect_identical(normalizePath(record$corrected_run), normalizePath(corr$run$path))
+    expect_identical(normalizePath(record$fit_run), normalizePath(fit$run$path))
+    expect_identical(normalizePath(record$input_store), normalizePath(ds$store()$path))
+    expect_identical(record$correction_name, "removal_reader")
+    expect_equal(record$chain_length, 2)
+    expect_identical(basename(record$source_file), "transcripts.csv.gz")
+    expect_identical(record$source_rows_origin, "stored")
+  }
+  expect_identical(normalizePath(own$path), normalizePath(own_file))
+  expect_identical(normalizePath(rows$path), normalizePath(corr$run$path))
+  # The writer, with the runs given explicitly and two threads.
+  explicit <- file.path(tempfile("celladmix_removal_explicit_"), "explicit.parquet")
+  written_explicit <- celladmix_write_correction_removal_file(corr, explicit,
+    parent_run = fit$run$path, num_threads = 2L)
+  expect_identical(normalizePath(written_explicit$removal_file), normalizePath(explicit))
+  expect_identical(written_explicit$origin, "runs")
+  expect_identical(celladmix_read_correction_source_rows(explicit)$state_digest, rows$state_digest)
 
   # Switched off: no file, and the file of the earlier correction of the
   # same name is removed.
@@ -134,6 +159,10 @@ test_that("the molecules a stored correction removed are read in input order", {
   none_rows <- none$removed_source_rows()
   expect_identical(none_rows$origin, "file")
   expect_equal(none_rows$n_removed, 0)
+  none_off <- suppressWarnings(score$correct(rules = vetoed, ensemble = 1, name = "removal_vetoed",
+    removal_file = FALSE))
+  expect_false(none_off$run$removal_file_written)
+  expect_false(file.exists(file.path(none_off$run$path, "correction_removal.parquet")))
 
   by_store <- celladmix_read_correction_removal(corr$run$path, order = "store")
   expect_identical(sort(by_store$state), sort(removal$state))
@@ -239,6 +268,60 @@ test_that("the store records the rows of the transcript file it holds", {
   described <- celladmix_read_input_store_source_rows(manifest$path, rows = FALSE)
   expect_null(described$in_store)
   expect_equal(described$n_source_rows, nrow(transcripts))
+})
+
+test_that("rows are replayed from a moved transcript file, and a correction on such a store says why it has no file", {
+  python <- Sys.getenv("CELLADMIX_PYTHON", "")
+  skip_if(!nzchar(python), "CELLADMIX_PYTHON with the celladmix test fixture is not configured")
+  fixture <- normalizePath(file.path(testthat::test_path(), "..", "..", "..", "python", "tests"),
+    mustWork = FALSE)
+  skip_if(!file.exists(file.path(fixture, "test_correction_removal.py")), "the Python test fixture is not available")
+  root <- tempfile("celladmix_replay_")
+  dir.create(root)
+  # The Parquet bundle (only a Xenium Parquet transcript file can be
+  # replayed) is written by the Python fixture.
+  status <- system2(python, c("-c", shQuote(paste0(
+    "import sys; sys.path.insert(0, '", fixture, "'); from pathlib import Path; ",
+    "from test_correction_removal import make_edge_bundle; make_edge_bundle(Path('",
+    file.path(root, "bundle"), "'), side=8, parquet=True)"))), stdout = FALSE, stderr = FALSE)
+  skip_if(!identical(as.integer(status), 0L), "CELLADMIX_PYTHON cannot run the fixture")
+  ann <- utils::read.csv(file.path(root, "annotation.csv"), stringsAsFactors = FALSE)
+  ds <- cellAdmix(file.path(root, "bundle"), output_dir = file.path(root, "out"),
+    annotation = ann, annotation_name = "cell_type", annotation_col = "cell_type",
+    cell_id_col = "cell_id")
+  fit <- ds$fit(annotation = "cell_type", run_id = "replay", overwrite = TRUE, ncv_k = 8L,
+    rank = 2L, nmf_iterations = 30L, nmf_n_runs = 1L, seed = 3L)
+  score <- fit$score_bridge(candidate_k = 5L, crossing_k = 5L, min_type_pair_contacts = 1L,
+    min_factor_molecules = 1L, min_pairs = 1L, null_iterations = 1L,
+    null_max_iterations = 2L, compute_null = TRUE)
+  rules <- data.frame(factor = 1L, target_cell_type = "B", source_cell_type = "A",
+    stringsAsFactors = FALSE)
+  before <- suppressWarnings(fit$correct(score, rules = rules, ensemble = 1, name = "before"))
+  store <- ds$store()
+  stored <- celladmix_read_input_store_source_rows(store)
+  states <- before$removed_source_rows(parent_run = fit$run$path)
+  expect_identical(states$source_rows_origin, "stored")
+  # The store as a build without the record of its rows left it, and the
+  # transcript file moved.
+  file.remove(file.path(store$path, "source_rows.parquet"))
+  manifest <- readLines(file.path(store$path, "store.json"))
+  manifest <- sub('"has_source_rows": true', '"has_source_rows": false', manifest, fixed = TRUE)
+  writeLines(manifest, file.path(store$path, "store.json"))
+  moved <- file.path(root, "moved.parquet")
+  file.rename(file.path(root, "bundle", "transcripts.parquet"), moved)
+  expect_error(celladmix_read_input_store_source_rows(store$path))
+  replayed <- celladmix_read_input_store_source_rows(store$path, source_file = moved, num_threads = 2L)
+  expect_identical(replayed$origin, "replayed")
+  expect_identical(replayed$in_store, stored$in_store)
+  rows <- celladmix_read_correction_source_rows(before, source_file = moved, num_threads = 2L)
+  expect_identical(rows$origin, "runs")
+  expect_identical(rows$source_rows_origin, "replayed")
+  expect_identical(rows$state, states$state)
+  # A correction on this store writes no removal file and says why.
+  after <- suppressWarnings(fit$correct(score, rules = rules, ensemble = 1, name = "after"))
+  expect_false(after$run$removal_file_written)
+  expect_match(after$run$removal_file_reason, "does not record the rows")
+  expect_false(file.exists(file.path(after$run$path, "correction_removal.parquet")))
 })
 
 test_that("the R batch script writes the removal file into its run and reports it", {

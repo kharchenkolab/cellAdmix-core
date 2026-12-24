@@ -700,6 +700,19 @@ test_that("the molecule-level realization and the cap follow the count-level rem
   expect_lt(abs(sum(before - got) - removed_expected), 0.1 * removed_expected + 5)
   expect_equal(realized$run$n_removed, sum(before - got))
   expect_true(!is.null(realized$run$realization))
+  # The realized run carries its removal file, and the switch leaves it out.
+  realized_file <- file.path(realized$run$path, "correction_removal.parquet")
+  expect_true(realized$run$removal_file_written)
+  expect_true(file.exists(realized_file))
+  realized_rows <- realized$removed_source_rows()
+  expect_identical(realized_rows$origin, "file")
+  expect_equal(realized_rows$n_removed, realized$run$n_removed)
+  realized_off <- model$realize(fit, name = "generative_molecules", seed = 3L, removal_file = FALSE)
+  expect_false(file.exists(realized_file))
+  expect_identical(realized_off$run$removal_file_reason, "not requested")
+  realized_off_rows <- realized_off$removed_source_rows()
+  expect_identical(realized_off_rows$origin, "runs")
+  expect_identical(realized_off_rows$state_digest, realized_rows$state_digest)
   # the cap: both factors removed from B cells empties them without it;
   # with it the removal per cell and gene stays within the amount + 1
   rules <- data.frame(factor = c(1L, 2L), target_cell_type = c("B", "B"),

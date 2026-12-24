@@ -20,12 +20,13 @@ from test_ensemble import make_bundle  # noqa: E402
 BATCH_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "celladmix_batch.py"
 
 
-def make_edge_bundle(root: Path, side: int = 24, seed: int = 5) -> Path:
+def make_edge_bundle(root: Path, side: int = 24, seed: int = 5, parquet: bool = False) -> Path:
     """A Xenium bundle with type A on the left half of a grid and type B on
     the right; the B cells of the three columns next to A carry A-gene
     molecules at their edge facing A (20, 14 and 8 per cell), which bridge
     scoring calls as admixture from A into B. Three molecules per cell lie
     outside cells, rows of the transcript file that the store does not hold.
+    With ``parquet`` the transcript and cell tables are Parquet files.
     Returns the annotation file."""
     rng = np.random.default_rng(seed)
     genes = {"A": [f"GA{i}" for i in range(6)], "B": [f"GB{i}" for i in range(6)]}
@@ -55,11 +56,15 @@ def make_edge_bundle(root: Path, side: int = 24, seed: int = 5) -> Path:
     tx.insert(0, "transcript_id", np.arange(len(tx)))
     tx["z_location"] = rng.uniform(0, 2, len(tx))
     tx["qv"] = 30.0
-    with gzip.open(root / "transcripts.csv.gz", "wt") as handle:
-        tx.to_csv(handle, index=False)
     frame = pd.DataFrame(cells, columns=["cell_id", "x_centroid", "y_centroid", "cell_type"])
-    with gzip.open(root / "cells.csv.gz", "wt") as handle:
-        frame[["cell_id", "x_centroid", "y_centroid"]].to_csv(handle, index=False)
+    if parquet:
+        tx.to_parquet(root / "transcripts.parquet", index=False)
+        frame[["cell_id", "x_centroid", "y_centroid"]].to_parquet(root / "cells.parquet", index=False)
+    else:
+        with gzip.open(root / "transcripts.csv.gz", "wt") as handle:
+            tx.to_csv(handle, index=False)
+        with gzip.open(root / "cells.csv.gz", "wt") as handle:
+            frame[["cell_id", "x_centroid", "y_centroid"]].to_csv(handle, index=False)
     annotation = root.parent / "annotation.csv"
     frame[["cell_id", "cell_type"]].to_csv(annotation, index=False)
     return annotation
@@ -193,7 +198,7 @@ class CorrectionRemovalTests(unittest.TestCase):
         return rows
 
     def test_a_correction_writes_its_removal_file(self):
-        from celladmix import read_correction_source_rows
+        from celladmix import read_correction_source_rows, write_correction_removal_file
 
         path = self.correction.run_path / "correction_removal.parquet"
         self.assertTrue(path.exists())
@@ -206,6 +211,28 @@ class CorrectionRemovalTests(unittest.TestCase):
         np.testing.assert_array_equal(own["state"], runs["state"])
         self.assertEqual(own["correction_id"], runs["correction_id"])
         self.assertEqual(own["state_digest"], runs["state_digest"])
+        # Every field of the record, from the file and from the runs.
+        fields = {"state", "n_kept", "n_removed", "n_not_seen", "state_digest", "source_file",
+                  "source_name", "source_size", "source_signature", "n_source_rows", "correction_id",
+                  "correction_name", "corrected_run", "fit_run", "input_store", "chain_length",
+                  "origin", "path", "source_rows_origin"}
+        for record in (own, runs):
+            self.assertEqual(set(record), fields)
+            self.assertEqual(Path(record["corrected_run"]).resolve(), self.correction.run_path.resolve())
+            self.assertEqual(Path(record["fit_run"]).resolve(), Path(self.fit.run_path).resolve())
+            self.assertEqual(Path(record["input_store"]).resolve(), Path(self.ds.store_dir).resolve())
+            self.assertEqual(record["correction_name"], "removal_reader")
+            self.assertEqual(record["chain_length"], 2)
+            self.assertEqual(Path(record["source_file"]).name, "transcripts.csv.gz")
+            self.assertEqual(record["source_rows_origin"], "stored")
+        self.assertEqual(Path(runs["path"]).resolve(), self.correction.run_path.resolve())
+        # The writer, with the runs given explicitly and two threads.
+        copy = Path(self.tmp.name) / "carried" / "explicit.parquet"
+        written = write_correction_removal_file(self.correction.run_path, copy,
+                                                parent_run=self.fit.run_path, num_threads=2)
+        self.assertEqual(written["removal_file"], str(copy))
+        self.assertEqual(written["origin"], "runs")
+        self.assertEqual(read_correction_source_rows(copy)["state_digest"], runs["state_digest"])
 
     def test_without_a_removal_file(self):
         from celladmix import _core, read_correction_source_rows
@@ -286,6 +313,9 @@ class CorrectionRemovalTests(unittest.TestCase):
         rows = correction.removed_source_rows()
         self.assertEqual(rows["origin"], "file")
         self.assertEqual(rows["n_removed"], 0)
+        off = score.correct(vetoed, name="removal_vetoed", ensemble=1, removal_file=False)
+        self.assertFalse(off.manifest["removal_file_written"])
+        self.assertFalse((off.run_path / "correction_removal.parquet").exists())
 
     def test_a_fit_run_is_not_a_correction(self):
         from celladmix import read_correction_removal
@@ -331,6 +361,45 @@ class StoreSourceRowsTests(unittest.TestCase):
             described = read_input_store_source_rows(ds.store_dir, rows=False)
             self.assertIsNone(described["in_store"])
             self.assertEqual(described["n_source_rows"], len(transcripts))
+
+    def test_rows_are_replayed_from_a_moved_transcript_file(self):
+        from celladmix import CellAdmix, read_correction_source_rows, read_input_store_source_rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            annotation = make_edge_bundle(root / "bundle", side=8, parquet=True)
+            ds = CellAdmix(str(root / "bundle"), output_dir=str(root / "out"),
+                           annotation=pd.read_csv(annotation).set_index("cell_id")["cell_type"],
+                           num_threads=2)
+            fit = ds.fit(rank=2, ncv_k=8, nmf_n_runs=1, nmf_iterations=30, seed=3, verbose=False)
+            rules = pd.DataFrame({"factor": [1], "target_cell_type": ["B"]})
+            correction = fit.correct(rules, name="before")
+            stored = read_input_store_source_rows(ds.store_dir)
+            states = correction.removed_source_rows(parent_run=fit.run_path)
+            self.assertEqual(states["source_rows_origin"], "stored")
+            # The store as a build without the record of its rows left it, and
+            # the transcript file moved.
+            store = Path(ds.store_dir)
+            (store / "source_rows.parquet").unlink()
+            manifest = json.loads((store / "store.json").read_text())
+            manifest["has_source_rows"] = False
+            (store / "store.json").write_text(json.dumps(manifest, indent=2))
+            moved = root / "moved.parquet"
+            (root / "bundle" / "transcripts.parquet").rename(moved)
+            with self.assertRaises(RuntimeError):
+                read_input_store_source_rows(store)
+            replayed = read_input_store_source_rows(store, source_file=moved, num_threads=2)
+            self.assertEqual(replayed["origin"], "replayed")
+            np.testing.assert_array_equal(replayed["in_store"], stored["in_store"])
+            rows = read_correction_source_rows(correction.run_path, source_file=moved, num_threads=2)
+            self.assertEqual(rows["origin"], "runs")
+            self.assertEqual(rows["source_rows_origin"], "replayed")
+            np.testing.assert_array_equal(rows["state"], states["state"])
+            # A correction on this store writes no removal file and says why.
+            after = fit.correct(rules, name="after")
+            self.assertFalse(after.manifest["removal_file_written"])
+            self.assertIn("does not record the rows", after.manifest["removal_file_reason"])
+            self.assertFalse((after.run_path / "correction_removal.parquet").exists())
 
 
 @unittest.skipUnless(BATCH_SCRIPT.exists(), "the batch script is not next to the tests")
