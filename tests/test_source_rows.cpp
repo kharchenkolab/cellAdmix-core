@@ -408,6 +408,40 @@ TEST_CASE("The rows a store holds are derived from its recorded filters when it 
   }
   const auto old_store = bundle.dir / "old_store_b";
 
+  // A store of half of the cells and some of the genes, and a store that
+  // keeps the molecules outside cells: their recorded filters and gene lists
+  // give the rows they hold as well.
+  {
+    XeniumLoadOptions load;
+    std::set<std::string> cells;
+    for (std::size_t i = 0; i < bundle.cell_ids.size(); i += 2) cells.insert(bundle.cell_ids[i]);
+    load.cell_filter.assign(cells.begin(), cells.end());
+    load.gene_filter = {"G0", "G1", "G5", "G6", "G7", "G11"};
+    const std::set<std::string> genes(load.gene_filter.begin(), load.gene_filter.end());
+    InputStoreBuildOptions options;
+    options.store_dir = (bundle.dir / "part_store").string();
+    build_xenium_input_store(bundle.dir.string(), load, options);
+    std::vector<bool> expected;
+    for (const auto& row : bundle.rows) {
+      expected.push_back(cells.count(row.cell) > 0 && genes.count(row.feature) > 0 && row.category == "predesigned_gene");
+    }
+    REQUIRE(read_input_store_source_rows(options.store_dir).in_store == expected);
+    const auto part_old = store_without_source_rows(options.store_dir, bundle.dir / "part_store_old", true);
+    const auto replayed = read_input_store_source_rows(part_old.string());
+    REQUIRE_EQ(replayed.origin, std::string("replayed"));
+    REQUIRE(replayed.in_store == expected);
+
+    XeniumLoadOptions with_unassigned;
+    with_unassigned.keep_unassigned = true;
+    options.store_dir = (bundle.dir / "unassigned_store").string();
+    build_xenium_input_store(bundle.dir.string(), with_unassigned, options);
+    std::vector<bool> expected_all;
+    for (const auto& row : bundle.rows) expected_all.push_back(row.category == "predesigned_gene");
+    REQUIRE(read_input_store_source_rows(options.store_dir).in_store == expected_all);
+    const auto unassigned_old = store_without_source_rows(options.store_dir, bundle.dir / "unassigned_store_old", true);
+    REQUIRE(read_input_store_source_rows(unassigned_old.string()).in_store == expected_all);
+  }
+
   // A recorded filter that was not the one of the build: another number of rows.
   const auto other_filter = bundle.dir / "other_filter";
   fs::copy(old_store, other_filter, fs::copy_options::recursive);
