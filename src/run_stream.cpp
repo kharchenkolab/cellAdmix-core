@@ -386,10 +386,6 @@ std::string file_identity(const std::string& path) {
       std::to_string(static_cast<long long>(time.time_since_epoch().count()));
 }
 
-std::filesystem::path run_dir_of(const std::string& path_or_dir) {
-  return std::filesystem::path(read_run_manifest(path_or_dir).paths.root_dir);
-}
-
 template <class T, class Builder>
 std::shared_ptr<arrow::Array> build_array(const std::vector<T>& values) {
   Builder builder;
