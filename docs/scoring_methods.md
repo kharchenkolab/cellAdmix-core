@@ -766,7 +766,9 @@ The position statistics of the run's own labels and of every ensemble
 member with labels on disk are computed in one pass over the molecules and
 are kept in the run's `scores` directory (`position_stats_own.parquet`,
 `position_stats_m<k>.parquet`), so repeated calls with the same cell-type
-assignment reuse them.
+assignment reuse them. A member label file that cannot be read, or that
+does not hold one label per molecule of the run, is left out of that pass
+and is reported when the statistics of that member are asked for.
 
 ## Memory Use and Run Size
 

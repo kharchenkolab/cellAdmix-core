@@ -1204,3 +1204,122 @@ TEST_CASE("Membrane scores on the molecules of sampled cells equal the scores on
   }
   std::filesystem::remove_all(dir);
 }
+
+namespace {
+
+// Equal tables; a value that is not a number in both (the nuclear fractions
+// of a run without the nucleus column) counts as equal.
+bool same_position_stats(const FactorPositionStats& a, const FactorPositionStats& b) {
+  auto same_values = [](const std::vector<double>& x, const std::vector<double>& y) {
+    if (x.size() != y.size()) return false;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      if (!same_double(x[i], y[i])) return false;
+    }
+    return true;
+  };
+  return a.has_overlaps_nucleus == b.has_overlaps_nucleus && a.cell_type == b.cell_type &&
+      a.factor == b.factor && a.n_molecules == b.n_molecules &&
+      same_values(a.nuclear_fraction, b.nuclear_fraction) && a.type_n_molecules == b.type_n_molecules &&
+      same_values(a.type_nuclear_fraction, b.type_nuclear_fraction) &&
+      same_values(a.relative_distance, b.relative_distance) && !a.cell_type.empty();
+}
+
+// A label file (one int32 column "label") with the given labels.
+void write_label_file(const std::string& path, const std::vector<int>& labels, int row_group_size) {
+  arrow::Int32Builder builder;
+  if (!builder.AppendValues(labels).ok()) throw std::runtime_error("append labels");
+  std::shared_ptr<arrow::Array> array;
+  if (!builder.Finish(&array).ok()) throw std::runtime_error("finish labels");
+  const auto table = arrow::Table::Make(arrow::schema({arrow::field("label", arrow::int32())}), {array});
+  auto sink = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  if (!parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, row_group_size).ok()) {
+    throw std::runtime_error("write " + path);
+  }
+  if (!sink->Close().ok()) throw std::runtime_error("close " + path);
+}
+
+// The message of the exception a call throws; empty when it throws none.
+template <class Call>
+std::string thrown_message(Call&& call) {
+  try {
+    call();
+  } catch (const std::exception& error) {
+    return std::string(error.what()).empty() ? std::string("(no message)") : std::string(error.what());
+  }
+  return std::string();
+}
+
+}  // namespace
+
+TEST_CASE("Position statistics do not fail because of the label file of another member") {
+  const auto dir = fresh_run_copy("celladmix_stream_stale_labels");
+  const std::string run = dir.string();
+  REQUIRE(ensure_ensemble_labels(run, 2) == 4);
+  const auto n = read_labels(ensemble_labels_parquet_path(run, 0)).size();
+  const int row_group = read_run_manifest(run).storage_options.parquet_row_group_size;
+
+  // What each labeling gives when it is read alone.
+  std::map<int, FactorPositionStats> want;
+  for (const int member : {-1, 0, 1}) {
+    FactorPositionOptions o;
+    o.ensemble_member = member;
+    o.use_cache = false;
+    want[member] = factor_position_stats(run, o);
+  }
+
+  // Member 2: a label file of another number of rows, as a fit of other
+  // cells in the same folder leaves. Member 3: a file that is not Parquet,
+  // as a write cut short leaves.
+  write_label_file(ensemble_labels_parquet_path(run, 2), std::vector<int>(n / 2, 0), row_group);
+  {
+    std::ofstream out(ensemble_labels_parquet_path(run, 3), std::ios::binary | std::ios::trunc);
+    out << "PAR1 cut short";
+  }
+  for (const int threads : {1, 3}) {
+    std::filesystem::remove_all(dir / "scores");
+    for (const int member : {-1, 0, 1}) {
+      FactorPositionOptions o;
+      o.ensemble_member = member;
+      o.num_threads = threads;
+      const auto got = factor_position_stats(run, o);
+      REQUIRE(same_position_stats(got, want[member]));
+    }
+    // The first call covered the other good labelings and left out the two
+    // files that cannot be used.
+    REQUIRE(std::filesystem::exists(factor_position_stats_cache_path(run, 0)));
+    REQUIRE(std::filesystem::exists(factor_position_stats_cache_path(run, 1)));
+    REQUIRE(!std::filesystem::exists(factor_position_stats_cache_path(run, 2)));
+    REQUIRE(!std::filesystem::exists(factor_position_stats_cache_path(run, 3)));
+  }
+  // A request for such a member reports its file.
+  for (const int member : {2, 3}) {
+    FactorPositionOptions o;
+    o.ensemble_member = member;
+    const auto message = thrown_message([&] { factor_position_stats(run, o); });
+    REQUIRE(!message.empty());
+    if (member == 2) REQUIRE(message.find("do not match molecules.parquet row count") != std::string::npos);
+  }
+
+  // Member 2 with the right number of rows and a damaged body: the check of
+  // the row count passes, and whatever reading it does, the requested
+  // labeling gives its own result.
+  {
+    const std::string path = ensemble_labels_parquet_path(run, 2);
+    write_label_file(path, std::vector<int>(n, 1), row_group);
+    std::string bytes = file_bytes(path);
+    REQUIRE(bytes.size() > 64);
+    // The footer (at the end of the file) is kept; the pages before it are overwritten.
+    const std::size_t damaged = std::min<std::size_t>(bytes.size() / 2, 4096);
+    for (std::size_t i = 4; i < 4 + damaged; ++i) bytes[i] = static_cast<char>(0xff);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+  std::filesystem::remove_all(dir / "scores");
+  for (const int member : {-1, 1}) {
+    FactorPositionOptions o;
+    o.ensemble_member = member;
+    o.num_threads = 2;
+    REQUIRE(same_position_stats(factor_position_stats(run, o), want[member]));
+  }
+  std::filesystem::remove_all(dir);
+}

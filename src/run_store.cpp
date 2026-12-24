@@ -4163,11 +4163,32 @@ FactorPositionStats factor_position_stats(
       if (other != options.ensemble_member) others.push_back(other);
     }
     std::sort(others.begin(), others.end());
+    // A label file of another member that does not open or does not hold
+    // one label per molecule (a file left by a fit of other cells in the
+    // same folder, or one cut short) is left out: it must not make the
+    // requested labeling fail. A request for that member itself reports it.
+    std::int64_t n_molecule_rows = -1;
+    try {
+      n_molecule_rows = parquet_row_count(manifest.paths.molecules_parquet);
+    } catch (const std::exception&) {
+      n_molecule_rows = -1;  // the pass for the requested labeling reports it
+    }
     for (const int other : others) {
-      if (!read_position_stats_cache(
+      if (read_position_stats_cache(
               factor_position_stats_cache_path(run_path_or_dir, other), key_of(other))) {
-        labelings.push_back(other);
+        continue;
       }
+      if (other >= 0) {
+        bool usable = false;
+        try {
+          usable = n_molecule_rows >= 0 &&
+              parquet_row_count(ensemble_labels_parquet_path(run_path_or_dir, other)) == n_molecule_rows;
+        } catch (const std::exception&) {
+          usable = false;
+        }
+        if (!usable) continue;
+      }
+      labelings.push_back(other);
     }
   }
 
@@ -4192,9 +4213,21 @@ FactorPositionStats factor_position_stats(
   // Per (type, factor label) the molecule count, the count over the nucleus,
   // and the sum of distances relative to the cell's mean distance, for all
   // labelings in one pass over the molecules.
-  const auto accumulated = accumulate_factor_positions(
-      run_path_or_dir, summary, cell_code, static_cast<int>(n_types), labelings,
-      std::max(1, options.num_threads));
+  // If the pass with the other labelings fails (a label file that passes
+  // the check above and cannot be read through), it is made again for the
+  // requested labeling alone, whose own failure is the one reported.
+  std::vector<std::vector<std::vector<PositionAccumulator>>> accumulated;
+  try {
+    accumulated = accumulate_factor_positions(
+        run_path_or_dir, summary, cell_code, static_cast<int>(n_types), labelings,
+        std::max(1, options.num_threads));
+  } catch (const std::exception&) {
+    if (labelings.size() <= 1) throw;
+    labelings.resize(1);
+    accumulated = accumulate_factor_positions(
+        run_path_or_dir, summary, cell_code, static_cast<int>(n_types), labelings,
+        std::max(1, options.num_threads));
+  }
 
   const double nan = std::numeric_limits<double>::quiet_NaN();
   FactorPositionStats requested;
