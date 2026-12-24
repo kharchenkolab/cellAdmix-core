@@ -1216,8 +1216,13 @@ std::vector<std::vector<std::vector<PositionAccumulator>>> accumulate_factor_pos
     label_col = static_cast<int>(columns.size());
     columns.push_back(molecules.column("factor_label"));
   }
+  // Open files: one reader of molecules.parquet per thread for the whole
+  // pass, and one label file per thread at a time, opened for the row group
+  // being decoded and closed after it (with a reader per thread and
+  // labeling, threads x labelings files would be open at once, more than
+  // the usual limit of 1,024 on a machine with many threads). Opening costs
+  // little: the footer of each label file was read once, above.
   std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
-  std::vector<std::vector<std::unique_ptr<LabelRowReader>>> label_readers(static_cast<std::size_t>(threads));
 
   std::vector<std::vector<std::vector<PositionAccumulator>>> acc(
       n_labelings,
@@ -1257,14 +1262,12 @@ std::vector<std::vector<std::vector<PositionAccumulator>>> accumulate_factor_pos
           }
         }
         block.labels.resize(n_labelings);
-        auto& worker_labels = label_readers[static_cast<std::size_t>(worker)];
-        if (worker_labels.size() != n_labelings) worker_labels.resize(n_labelings);
         for (std::size_t l = 0; l < n_labelings; ++l) {
           if (labelings[l] < 0) {
             copy_numeric(table->column(label_col), block.labels[l]);
           } else {
-            if (!worker_labels[l]) worker_labels[l] = std::make_unique<LabelRowReader>(*label_files[l]);
-            worker_labels[l]->read(
+            LabelRowReader labels(*label_files[l]);
+            labels.read(
                 molecules.layout.start[static_cast<std::size_t>(group)],
                 static_cast<std::int64_t>(n), block.labels[l]);
           }

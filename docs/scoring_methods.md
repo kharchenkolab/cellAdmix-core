@@ -808,6 +808,12 @@ of all molecules gives. Each step holds the following.
   column by column: one state (one byte) per molecule of the input store,
   in store order and in input order, and one per row of the source file.
 
+These passes keep few files open. A thread that decodes row groups holds
+the run's molecule file and, one at a time, a file of member labels, so at
+most two files per thread are open at once (128 on 64 threads) whatever the
+number of ensemble members; member labeling holds the molecule file once
+per thread and one label file per member it writes.
+
 A table of all molecules of the run in memory is still used by bridge
 scoring with `candidate_mode = "molecule_global"`, by a score restricted
 with `analysis_crop` or `analysis_bbox` (which loads the molecules that pass

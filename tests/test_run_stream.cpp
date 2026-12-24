@@ -39,6 +39,10 @@
 #include <type_traits>
 #include <unordered_map>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 using namespace celladmix;
 
 namespace {
@@ -1323,3 +1327,56 @@ TEST_CASE("Position statistics do not fail because of the label file of another 
   }
   std::filesystem::remove_all(dir);
 }
+
+#if defined(__linux__)
+TEST_CASE("The pass over all labelings keeps at most two files open per thread") {
+  const auto dir = fresh_run_copy("celladmix_stream_open_files");
+  const std::string run = dir.string();
+  REQUIRE(ensure_ensemble_labels(run, 2) == 4);
+  std::map<int, FactorPositionStats> want;
+  for (const int member : {-1, 0, 1, 2, 3}) {
+    FactorPositionOptions o;
+    o.ensemble_member = member;
+    o.use_cache = false;
+    want[member] = factor_position_stats(run, o);
+  }
+  // The largest descriptor in use, and a limit that leaves room for 20 more:
+  // eight threads with the molecule file and one label file each need 16;
+  // a reader per thread and labeling would need 8 x 5 = 40.
+  int highest = 2;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    try {
+      highest = std::max(highest, std::stoi(entry.path().filename().string()));
+    } catch (const std::exception&) {
+    }
+  }
+  struct rlimit before {};
+  REQUIRE(getrlimit(RLIMIT_NOFILE, &before) == 0);
+  struct rlimit low = before;
+  low.rlim_cur = static_cast<rlim_t>(highest + 1 + 20);
+  REQUIRE(low.rlim_cur <= before.rlim_max);
+  REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+  std::string message;
+  FactorPositionStats got;
+  {
+    FactorPositionOptions o;
+    o.ensemble_member = -1;
+    o.num_threads = 8;
+    message = thrown_message([&] { got = factor_position_stats(run, o); });
+  }
+  REQUIRE(setrlimit(RLIMIT_NOFILE, &before) == 0);
+  if (!message.empty()) std::cerr << "  [open files] " << message << "\n";
+  REQUIRE(message.empty());
+  REQUIRE(same_position_stats(got, want[-1]));
+  // The one pass covered every labeling.
+  for (const int member : {0, 1, 2, 3}) {
+    REQUIRE(std::filesystem::exists(factor_position_stats_cache_path(run, member)));
+    FactorPositionOptions o;
+    o.ensemble_member = member;
+    const auto cached = factor_position_stats(run, o);
+    REQUIRE(cached.from_cache);
+    REQUIRE(same_position_stats(cached, want[member]));
+  }
+  std::filesystem::remove_all(dir);
+}
+#endif
