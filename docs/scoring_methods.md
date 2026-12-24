@@ -781,9 +781,10 @@ of all molecules gives. Each step holds the following.
   smoothed in blocks of about four million, for all members that still need
   labels in one pass over the run, and the labels are written as they are
   computed. The members of a block are labeled side by side on the
-  dataset's threads; each member in work holds the factor scores of the
-  block's molecules (number of molecules times rank, 8 bytes each: about
-  1 GB per member at rank 30).
+  dataset's threads, at most half as many members as threads at a time;
+  each member in work holds the factor scores of the block's molecules
+  (number of molecules times rank, 8 bytes each: about 1 GB per member at
+  rank 30).
 - **Bridge and membrane scores.** The candidate pairs are chosen from a table
   with one row per cell (number of molecules, first and last row of the
   cell's molecules, mean molecule position, largest distance of a molecule
