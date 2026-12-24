@@ -158,6 +158,8 @@ class CellAdmixScore:
 
         ``removal_file`` writes the corrected run's removal file
         (``correction_removal.parquet``) as in :meth:`CellAdmixFit.correct`.
+        When no rule is left to apply, the corrected run is written
+        unchanged and removes nothing.
         """
         import math
 
@@ -216,25 +218,31 @@ class CellAdmixScore:
                 )
 
         limit = removal_amounts(cap) if cap is not None else None
+
+        def apply(table, **kwargs):
+            # With no rule left to apply (every rule vetoed), the corrected
+            # run is written unchanged and removes nothing.
+            if table.empty:
+                none = pd.DataFrame({"factor": pd.Series(dtype=int), "target_cell_type": pd.Series(dtype=str)})
+                manifest = self.fit._correct_run(none, name=name, removal_file=removal_file, **kwargs)
+                return self.fit._make_correction(name, manifest, table)
+            return self.fit.correct(table, name=name, removal_file=removal_file, **kwargs)
+
         if member_rules is None:
-            correction = self.fit.correct(rules, name=name, limit=limit,
-                                          limit_scale=cap_scale, limit_seed=cap_seed,
-                                          removal_file=removal_file)
+            correction = apply(rules, limit=limit, limit_scale=cap_scale, limit_seed=cap_seed)
             if cap is not None:
                 print(f"Capped at the count-level amount: {correction.manifest['cap']['restored']:,} "
                       f"molecules restored ({correction.manifest['n_removed']:,} removed).")
             return correction
 
         min_votes = max(1, math.ceil(vote * len(members)))
-        correction = self.fit.correct(
+        correction = apply(
             member_rules["rules"],
-            name=name,
             rule_members=member_rules["member"],
             min_votes=min_votes,
             limit=limit,
             limit_scale=cap_scale,
             limit_seed=cap_seed,
-            removal_file=removal_file,
         )
         rules = rules.copy()
         rules["support"] = _rule_support(rules, member_rules["pair_sets"])

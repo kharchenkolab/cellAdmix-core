@@ -4,6 +4,7 @@ molecules the corrected run holds, and need no recomputation."""
 import gzip
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,54 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_ensemble import make_bundle  # noqa: E402
+
+
+BATCH_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "celladmix_batch.py"
+
+
+def make_edge_bundle(root: Path, side: int = 24, seed: int = 5) -> Path:
+    """A Xenium bundle with type A on the left half of a grid and type B on
+    the right; the B cells of the three columns next to A carry A-gene
+    molecules at their edge facing A (20, 14 and 8 per cell), which bridge
+    scoring calls as admixture from A into B. Three molecules per cell lie
+    outside cells, rows of the transcript file that the store does not hold.
+    Returns the annotation file."""
+    rng = np.random.default_rng(seed)
+    genes = {"A": [f"GA{i}" for i in range(6)], "B": [f"GB{i}" for i in range(6)]}
+    cells, rows = [], []
+    for gy in range(side):
+        for gx in range(side):
+            cell_type = "A" if gx < side // 2 else "B"
+            cell_id = f"c{gy * side + gx}"
+            cx, cy = gx * 20.0 + 10.0, gy * 20.0 + 10.0
+            cells.append((cell_id, cx, cy, cell_type))
+            r = 8.0 * np.sqrt(rng.uniform(0, 1, 50))
+            a = rng.uniform(0, 2 * np.pi, 50)
+            for i in range(50):
+                rows.append((cell_id, genes[cell_type][rng.integers(6)],
+                             cx + r[i] * np.cos(a[i]), cy + r[i] * np.sin(a[i])))
+            column = gx - side // 2
+            if cell_type == "B" and column < 3:
+                for _ in range(20 - 6 * column):
+                    rows.append((cell_id, genes["A"][rng.integers(6)], cx - rng.uniform(7.0, 9.5),
+                                 cy + rng.uniform(-4.0, 4.0)))
+            for _ in range(3):
+                rows.append(("UNASSIGNED", genes[cell_type][rng.integers(6)],
+                             cx + rng.uniform(-10, 10), cy + rng.uniform(-10, 10)))
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "experiment.xenium").write_text(json.dumps({"run_name": "edge", "pixel_size": 0.2125}))
+    tx = pd.DataFrame(rows, columns=["cell_id", "feature_name", "x_location", "y_location"])
+    tx.insert(0, "transcript_id", np.arange(len(tx)))
+    tx["z_location"] = rng.uniform(0, 2, len(tx))
+    tx["qv"] = 30.0
+    with gzip.open(root / "transcripts.csv.gz", "wt") as handle:
+        tx.to_csv(handle, index=False)
+    frame = pd.DataFrame(cells, columns=["cell_id", "x_centroid", "y_centroid", "cell_type"])
+    with gzip.open(root / "cells.csv.gz", "wt") as handle:
+        frame[["cell_id", "x_centroid", "y_centroid"]].to_csv(handle, index=False)
+    annotation = root.parent / "annotation.csv"
+    frame[["cell_id", "cell_type"]].to_csv(annotation, index=False)
+    return annotation
 
 
 def positions(frame: pd.DataFrame, x: str = "x", y: str = "y") -> list:
@@ -225,6 +274,19 @@ class CorrectionRemovalTests(unittest.TestCase):
         self.assertEqual(rows["origin"], "runs")
         np.testing.assert_array_equal(rows["state"], runs["state"])
 
+    def test_a_correction_with_every_rule_vetoed_removes_nothing(self):
+        score = self.fit.score_bridge(
+            candidate_k=5, crossing_k=5, min_type_pair_contacts=1, min_factor_molecules=1,
+            min_pairs=1, null_iterations=1, null_max_iterations=2, compute_null=True, verbose=False)
+        vetoed = pd.DataFrame({"factor": [1], "target_cell_type": ["B"], "source_cell_type": ["A"],
+                               "keep": [False]})
+        correction = score.correct(vetoed, name="removal_vetoed", ensemble=1)
+        self.assertEqual(int(correction.manifest["n_removed"]), 0)
+        self.assertTrue(correction.manifest["removal_file_written"])
+        rows = correction.removed_source_rows()
+        self.assertEqual(rows["origin"], "file")
+        self.assertEqual(rows["n_removed"], 0)
+
     def test_a_fit_run_is_not_a_correction(self):
         from celladmix import read_correction_removal
 
@@ -234,6 +296,98 @@ class CorrectionRemovalTests(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             read_correction_source_rows(self.fit.run_path)
+
+
+class StoreSourceRowsTests(unittest.TestCase):
+    """The rows of the transcript file that an input store holds, and the
+    store manifest's record of the file."""
+
+    def test_the_store_records_the_rows_it_holds(self):
+        from celladmix import CellAdmix, read_input_store_source_rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            annotation = make_edge_bundle(root / "bundle", side=8)
+            ds = CellAdmix(str(root / "bundle"), output_dir=str(root / "out"),
+                           annotation=pd.read_csv(annotation).set_index("cell_id")["cell_type"],
+                           num_threads=2)
+            manifest = ds.ensure_store(verbose=False)
+            with gzip.open(root / "bundle" / "transcripts.csv.gz", "rt") as handle:
+                transcripts = pd.read_csv(handle)
+            expected = (transcripts["cell_id"] != "UNASSIGNED").to_numpy()
+            self.assertTrue(manifest["has_source_rows"])
+            self.assertEqual(manifest["n_source_rows"], len(transcripts))
+            self.assertEqual(Path(manifest["molecule_source_file"]).name, "transcripts.csv.gz")
+            self.assertEqual(manifest["molecule_source_size"],
+                             (root / "bundle" / "transcripts.csv.gz").stat().st_size)
+            self.assertTrue(manifest["molecule_source_signature"])
+            rows = read_input_store_source_rows(ds.store_dir)
+            self.assertEqual(rows["origin"], "stored")
+            self.assertEqual(rows["in_store"].dtype, bool)
+            np.testing.assert_array_equal(rows["in_store"], expected)
+            self.assertEqual(rows["n_molecules"], int(expected.sum()))
+            self.assertEqual(rows["n_source_rows"], len(transcripts))
+            self.assertEqual(rows["source_signature"], manifest["molecule_source_signature"])
+            described = read_input_store_source_rows(ds.store_dir, rows=False)
+            self.assertIsNone(described["in_store"])
+            self.assertEqual(described["n_source_rows"], len(transcripts))
+
+
+@unittest.skipUnless(BATCH_SCRIPT.exists(), "the batch script is not next to the tests")
+class BatchScriptRemovalTests(unittest.TestCase):
+    """The batch script writes the removal file into its corrected run by
+    default, reports its path, and leaves it out with --no-removal-file."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.annotation = make_edge_bundle(root / "bundle")
+        cls.root = root
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_script(self, output: str, *extra: str):
+        command = [
+            sys.executable, str(BATCH_SCRIPT), "--input", str(self.root / "bundle"),
+            "--output", str(self.root / output), "--annotation", str(self.annotation),
+            "--annotation-col", "cell_type", "--rank", "2", "--score", "bridge",
+            "--nmf-runs", "3", "--threads", "2", "--seed", "1", *extra]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        summary = json.loads((self.root / output / "batch_summary.json").read_text())
+        csv = pd.read_csv(self.root / output / "batch_summary.csv")
+        runs = list((self.root / output / "runs").glob("*/corrected/bridge_clean"))
+        self.assertEqual(len(runs), 1, done.stdout)
+        return done.stdout + done.stderr, summary, csv, runs[0]
+
+    def test_the_script_writes_and_reports_the_removal_file(self):
+        from celladmix import read_correction_source_rows
+
+        log, summary, csv, run = self.run_script("on")
+        path = run / "correction_removal.parquet"
+        self.assertTrue(path.exists())
+        self.assertEqual(Path(summary["removal_file"]), path)
+        self.assertEqual(Path(csv["removal_file"].iloc[0]), path)
+        self.assertIn(f"Removal file {path}", log)
+        rows = read_correction_source_rows(run)
+        self.assertEqual(rows["origin"], "file")
+        self.assertGreater(rows["n_removed"], 0)
+        self.assertGreater(rows["n_not_seen"], 0)
+        runs = read_correction_source_rows(run, parent_run=run.parent.parent)
+        self.assertEqual(runs["state_digest"], rows["state_digest"])
+
+        log_off, summary_off, csv_off, run_off = self.run_script("off", "--no-removal-file")
+        self.assertFalse((run_off / "correction_removal.parquet").exists())
+        self.assertIsNone(summary_off["removal_file"])
+        self.assertTrue(pd.isna(csv_off["removal_file"].iloc[0]))
+        self.assertIn("No removal file: not requested", log_off)
+        rows_off = read_correction_source_rows(run_off)
+        self.assertEqual(rows_off["origin"], "runs")
+        # The switch changes only the file, not the correction.
+        self.assertEqual(rows_off["state_digest"], rows["state_digest"])
 
 
 if __name__ == "__main__":

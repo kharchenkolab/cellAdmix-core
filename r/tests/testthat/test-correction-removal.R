@@ -124,7 +124,188 @@ test_that("the molecules a stored correction removed are read in input order", {
   expect_identical(mismatched$origin, "runs")
   expect_identical(mismatched$state, rows$state)
 
+  # Every rule vetoed: the corrected run removes nothing and still carries
+  # its removal file.
+  vetoed <- rules
+  vetoed$keep <- FALSE
+  none <- suppressWarnings(fit$correct(score, rules = vetoed, ensemble = 1, name = "removal_vetoed"))
+  expect_equal(none$run$n_removed, 0)
+  expect_true(none$run$removal_file_written)
+  none_rows <- none$removed_source_rows()
+  expect_identical(none_rows$origin, "file")
+  expect_equal(none_rows$n_removed, 0)
+
   by_store <- celladmix_read_correction_removal(corr$run$path, order = "store")
   expect_identical(sort(by_store$state), sort(removal$state))
   expect_error(celladmix_read_correction_removal(fit$run$path), "not a corrected run")
+})
+
+# The batch scripts run on a bundle where bridge scoring calls admixture:
+# type A on the left half of a grid, type B on the right, and A-gene
+# molecules at the edge of the B cells of the three columns next to A that
+# faces A (20, 14 and 8 per cell). Three molecules per cell lie outside
+# cells, rows of the transcript file that the store does not hold.
+write_edge_bundle <- function(root, side = 24L, seed = 5L) {
+  set.seed(seed)
+  genes <- list(A = paste0("GA", 0:5), B = paste0("GB", 0:5))
+  cells <- list()
+  rows <- list()
+  for (gy in seq_len(side) - 1L) {
+    for (gx in seq_len(side) - 1L) {
+      type <- if (gx < side %/% 2L) "A" else "B"
+      id <- paste0("c", gy * side + gx)
+      cx <- gx * 20 + 10
+      cy <- gy * 20 + 10
+      cells[[length(cells) + 1L]] <- data.frame(cell_id = id, x_centroid = cx, y_centroid = cy,
+        cell_type = type)
+      r <- 8 * sqrt(stats::runif(50))
+      a <- stats::runif(50, 0, 2 * pi)
+      rows[[length(rows) + 1L]] <- data.frame(cell_id = id,
+        feature_name = sample(genes[[type]], 50, replace = TRUE),
+        x_location = cx + r * cos(a), y_location = cy + r * sin(a))
+      column <- gx - side %/% 2L
+      if (type == "B" && column < 3L) {
+        n <- 20L - 6L * column
+        rows[[length(rows) + 1L]] <- data.frame(cell_id = id,
+          feature_name = sample(genes$A, n, replace = TRUE),
+          x_location = cx - stats::runif(n, 7, 9.5), y_location = cy + stats::runif(n, -4, 4))
+      }
+      rows[[length(rows) + 1L]] <- data.frame(cell_id = "UNASSIGNED",
+        feature_name = sample(genes[[type]], 3L, replace = TRUE),
+        x_location = cx + stats::runif(3, -10, 10), y_location = cy + stats::runif(3, -10, 10))
+    }
+  }
+  tx <- do.call(rbind, rows)
+  tx <- data.frame(transcript_id = seq_len(nrow(tx)) - 1L, tx,
+    z_location = stats::runif(nrow(tx), 0, 2), qv = 30)
+  cells <- do.call(rbind, cells)
+  dir.create(root, recursive = TRUE, showWarnings = FALSE)
+  writeLines('{"run_name": "edge", "pixel_size": 0.2125}', file.path(root, "experiment.xenium"))
+  utils::write.csv(tx, gzfile(file.path(root, "transcripts.csv.gz")), row.names = FALSE)
+  utils::write.csv(cells[, c("cell_id", "x_centroid", "y_centroid")],
+    gzfile(file.path(root, "cells.csv.gz")), row.names = FALSE)
+  annotation <- file.path(dirname(root), "annotation.csv")
+  utils::write.csv(cells[, c("cell_id", "cell_type")], annotation, row.names = FALSE)
+  annotation
+}
+
+batch_script <- function(name) {
+  normalizePath(file.path(testthat::test_path(), "..", "..", "..", "scripts", name), mustWork = FALSE)
+}
+
+# Run a batch script on the edge bundle; returns its log, summary and
+# corrected run.
+run_batch <- function(command, script, root, annotation, output, extra = character(0)) {
+  args <- c(shQuote(script), "--input", shQuote(file.path(root, "bundle")),
+    "--output", shQuote(file.path(root, output)), "--annotation", shQuote(annotation),
+    "--annotation-col", "cell_type", "--rank", "2", "--score", "bridge",
+    "--nmf-runs", "3", "--threads", "2", "--seed", "1", extra)
+  log <- suppressWarnings(system2(command, args, stdout = TRUE, stderr = TRUE,
+    env = paste0("R_LIBS=", shQuote(paste(.libPaths(), collapse = ":")))))
+  status <- attr(log, "status") %||% 0L
+  run <- Sys.glob(file.path(root, output, "runs", "*", "corrected", "bridge_clean"))
+  list(status = status, log = paste(log, collapse = "\n"), run = run,
+    summary = read_batch_summary(file.path(root, output, "batch_summary.csv")))
+}
+
+read_batch_summary <- function(path) {
+  if (!file.exists(path)) return(NULL)
+  utils::read.csv(path, stringsAsFactors = FALSE)
+}
+
+test_that("the store records the rows of the transcript file it holds", {
+  root <- tempfile("celladmix_store_rows_")
+  annotation <- write_edge_bundle(file.path(root, "bundle"), side = 8L)
+  ann <- utils::read.csv(annotation, stringsAsFactors = FALSE)
+  ds <- cellAdmix(file.path(root, "bundle"), output_dir = file.path(root, "out"),
+    annotation = ann, annotation_name = "cell_type", annotation_col = "cell_type",
+    cell_id_col = "cell_id")
+  manifest <- ds$store()
+  transcripts <- utils::read.csv(gzfile(file.path(root, "bundle", "transcripts.csv.gz")),
+    stringsAsFactors = FALSE)
+  expected <- transcripts$cell_id != "UNASSIGNED"
+  expect_true(manifest$has_source_rows)
+  expect_equal(manifest$n_source_rows, nrow(transcripts))
+  expect_identical(basename(manifest$molecule_source_file), "transcripts.csv.gz")
+  expect_equal(manifest$molecule_source_size,
+    file.size(file.path(root, "bundle", "transcripts.csv.gz")))
+  expect_true(nzchar(manifest$molecule_source_signature))
+  rows <- celladmix_read_input_store_source_rows(manifest)
+  expect_identical(rows$origin, "stored")
+  expect_identical(rows$in_store, expected)
+  expect_equal(rows$n_molecules, sum(expected))
+  expect_equal(rows$n_source_rows, nrow(transcripts))
+  expect_identical(rows$source_signature, manifest$molecule_source_signature)
+  described <- celladmix_read_input_store_source_rows(manifest$path, rows = FALSE)
+  expect_null(described$in_store)
+  expect_equal(described$n_source_rows, nrow(transcripts))
+})
+
+test_that("the R batch script writes the removal file into its run and reports it", {
+  script <- batch_script("celladmix_batch.R")
+  skip_if(!file.exists(script), "the batch script is not next to the tests")
+  rscript <- file.path(R.home("bin"), "Rscript")
+  skip_if(!file.exists(rscript), "Rscript is not available")
+  root <- tempfile("celladmix_batch_r_")
+  annotation <- write_edge_bundle(file.path(root, "bundle"))
+
+  on <- run_batch(rscript, script, root, annotation, "on")
+  expect_equal(on$status, 0L, info = on$log)
+  expect_length(on$run, 1L)
+  file <- file.path(on$run, "correction_removal.parquet")
+  expect_true(file.exists(file))
+  expect_identical(normalizePath(on$summary$removal_file), normalizePath(file))
+  expect_match(on$log, "Removal file .*correction_removal.parquet: [0-9]+ rows kept")
+  rows <- celladmix_read_correction_source_rows(on$run)
+  expect_identical(rows$origin, "file")
+  expect_gt(rows$n_removed, 0)
+  expect_gt(rows$n_not_seen, 0)
+  runs <- celladmix_read_correction_source_rows(on$run, parent_run = dirname(dirname(on$run)))
+  expect_identical(runs$state_digest, rows$state_digest)
+
+  off <- run_batch(rscript, script, root, annotation, "off", "--no-removal-file")
+  expect_equal(off$status, 0L, info = off$log)
+  expect_false(file.exists(file.path(off$run, "correction_removal.parquet")))
+  expect_true(is.na(off$summary$removal_file) || !nzchar(off$summary$removal_file))
+  expect_match(off$log, "No removal file: not requested", fixed = TRUE)
+  rows_off <- celladmix_read_correction_source_rows(off$run)
+  expect_identical(rows_off$origin, "runs")
+  # The switch changes only the file, not the correction.
+  expect_identical(rows_off$state_digest, rows$state_digest)
+})
+
+test_that("the R and Python batch scripts make the same correction and removal file", {
+  python <- Sys.getenv("CELLADMIX_PYTHON", "")
+  skip_if(!nzchar(python), "CELLADMIX_PYTHON with the celladmix package is not configured")
+  ok <- suppressWarnings(system2(python, c("-c", shQuote("import celladmix")), stdout = FALSE, stderr = FALSE))
+  skip_if(!identical(as.integer(ok), 0L), "CELLADMIX_PYTHON has no celladmix package")
+  r_script <- batch_script("celladmix_batch.R")
+  py_script <- batch_script("celladmix_batch.py")
+  fixture <- normalizePath(file.path(testthat::test_path(), "..", "..", "..", "python", "tests"),
+    mustWork = FALSE)
+  skip_if(!file.exists(r_script) || !file.exists(py_script) ||
+    !file.exists(file.path(fixture, "test_correction_removal.py")),
+    "the batch scripts or the Python test fixture are not next to the tests")
+  root <- tempfile("celladmix_batch_both_")
+  dir.create(root)
+  status <- system2(python, c("-c", shQuote(paste0(
+    "import sys; sys.path.insert(0, '", fixture, "'); from pathlib import Path; ",
+    "from test_correction_removal import make_edge_bundle; make_edge_bundle(Path('",
+    file.path(root, "bundle"), "'))"))))
+  expect_equal(as.integer(status), 0L)
+  annotation <- file.path(root, "annotation.csv")
+
+  r <- run_batch(file.path(R.home("bin"), "Rscript"), r_script, root, annotation, "r")
+  py <- run_batch(python, py_script, root, annotation, "py")
+  expect_equal(r$status, 0L, info = r$log)
+  expect_equal(py$status, 0L, info = py$log)
+  from_r <- celladmix_read_correction_source_rows(r$run)
+  from_py <- celladmix_read_correction_source_rows(py$run)
+  expect_identical(from_r$origin, "file")
+  expect_identical(from_py$origin, "file")
+  expect_gt(from_r$n_removed, 0)
+  # The same fit options, seed, rules and vote on the same store give the
+  # same molecules removed.
+  expect_identical(from_r$state_digest, from_py$state_digest)
+  expect_identical(from_r$correction_id, from_py$correction_id)
 })
