@@ -64,7 +64,7 @@ Single-fit corrections are seed-dependent (two seeds share about half their remo
 
 ## Memory and run size
 
-Member labeling, bridge (`cell_center`) and membrane scoring, the position statistics, cell factor fractions and the correction read `molecules.parquet` by row groups with 64-bit rows and hold per-cell tables, one block, or the molecules of the sampled cells; results equal those from one table of all molecules (`docs/scoring_methods.md`, Memory Use and Run Size). A table of all molecules (at most 2^31 - 1, error above) is still loaded for `molecule_global` bridge candidates, crop- or region-filtered scores, coherence scoring, molecule-table accessors and `realize_run`; the fit refuses input stores above 2^31 - 1 molecule rows.
+Member labeling, bridge (`cell_center`) and membrane scoring, the position statistics, cell factor fractions and the correction read `molecules.parquet` by row groups with 64-bit rows and hold per-cell tables, one block, or the molecules of the sampled cells; results equal those from one table of all molecules (`docs/scoring_methods.md`, Memory Use and Run Size). A table of all molecules (at most 2^31 - 1, error above) is still loaded for `molecule_global` bridge candidates, crop- or region-filtered scores, coherence scoring, molecule-table accessors and `realize_run`. The store build and the fit use 64-bit molecule rows too; the remaining 2^31 - 1 limits are the molecules of one cell, an input loaded as one table (Xenium `transcripts.csv.gz` without Parquet, tabular with a segmentation mask) and the nonzero entries of a count matrix handed to R.
 
 ## Reading the outputs
 

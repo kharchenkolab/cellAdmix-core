@@ -808,11 +808,19 @@ generative model started from a fit's factors (`init`) reads the run's
 whole molecule table once, without that limit but with memory in
 proportion to it.
 
-The fit reads the input store in blocks of cells and trains on a sample of
-neighborhoods, but it numbers the rows of the store's molecule table in 32
-bits when it draws that sample: an input store with more than 2^31 - 1
-molecule rows is refused with an error, and such a section is fitted in
-parts (`cell_filter`).
+The input store and the fit use 64-bit molecule rows as well, so a section
+is stored and fitted as one dataset whatever its number of molecules. The
+store is built in one pass over the molecule file; the molecules are held in
+memory (about 65 bytes each) until they are written cell by cell. The fit
+reads the store in blocks of cells, trains on a sample of neighborhoods, and
+holds the store's cell-by-gene counts, whose nonzero entries number about
+0.65 per molecule on a whole-transcriptome panel (12 bytes each). Three
+limits of 2^31 - 1 remain, each reported by an error: the molecules of one
+cell; the molecules of an input that is loaded as one table instead of being
+read as a stream (a Xenium bundle that has `transcripts.csv.gz` but no
+`transcripts.parquet`, or a tabular molecule file with a segmentation mask);
+and the nonzero entries of a count matrix handed to R, whose sparse matrices
+are indexed with 32-bit integers.
 
 ## Strengths and Weaknesses
 
