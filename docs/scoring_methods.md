@@ -800,6 +800,11 @@ of all molecules gives. Each step holds the following.
 - **Position statistics and cell factor fractions.** Sums per cell type and
   factor, or per cell and factor, accumulated while the molecules are read.
 - **Correction.** One bit per molecule and a bounded buffer of output rows.
+  The removal file written with the corrected run
+  ([interface.md](interface.md#the-removal-file-of-a-corrected-run)) is
+  made from the row numbers the runs and the input store record, read
+  column by column: one state (one byte) per molecule of the input store,
+  in store order and in input order, and one per row of the source file.
 
 A table of all molecules of the run in memory is still used by bridge
 scoring with `candidate_mode = "molecule_global"`, by a score restricted
