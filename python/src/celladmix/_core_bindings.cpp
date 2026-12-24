@@ -28,6 +28,7 @@
 #include "celladmix/nmf_stability.hpp"
 #include "celladmix/pipeline_common.hpp"
 #include "celladmix/pipeline_store.hpp"
+#include "celladmix/run_scoring.hpp"
 #include "celladmix/run_store.hpp"
 #include "celladmix/workflow.hpp"
 #include "celladmix/xenium.hpp"
@@ -282,37 +283,24 @@ std::unordered_map<std::string, std::string> make_annotation_map(
   return out;
 }
 
-void apply_annotation_override(
-    celladmix::RunData& run_data,
+// The cell table of a run with the caller's annotation as cell types: the
+// scores read the molecules of the cells they sample from the run itself and
+// need the types per cell only. Without an annotation the stored types stay.
+celladmix::CellTable run_cells_with_annotation(
+    const std::string& run_path,
     const std::vector<std::string>& cell_ids,
     const std::vector<std::string>& labels) {
+  auto cells = celladmix::load_run_cells(run_path);
   const auto mapping = make_annotation_map(cell_ids, labels);
-  if (mapping.empty()) return;
-
-  // Python callers pass the active annotation separately from the stored run.
-  // Apply it to both cell-level and transcript-level tables before scoring.
-  run_data.cells.cell_types.assign(run_data.cells.cell_ids.size(), "");
-  for (std::size_t i = 0; i < run_data.cells.cell_ids.size(); ++i) {
-    const auto found = mapping.find(run_data.cells.cell_ids[i]);
+  if (mapping.empty()) return cells;
+  cells.cell_types.assign(cells.cell_ids.size(), "");
+  for (std::size_t i = 0; i < cells.cell_ids.size(); ++i) {
+    const auto found = mapping.find(cells.cell_ids[i]);
     if (found != mapping.end()) {
-      run_data.cells.cell_types[i] = found->second;
+      cells.cell_types[i] = found->second;
     }
   }
-
-  run_data.transcripts.cell_types.assign(run_data.transcripts.size(), "");
-  for (std::size_t i = 0; i < run_data.transcripts.size(); ++i) {
-    std::string cell_id = run_data.transcripts.orig_cell_id[i];
-    if (!run_data.transcripts.cell_index.empty() &&
-        run_data.transcripts.cell_index[i] >= 0 &&
-        static_cast<std::size_t>(run_data.transcripts.cell_index[i]) <
-            run_data.transcripts.cells.size()) {
-      cell_id = run_data.transcripts.cells[static_cast<std::size_t>(run_data.transcripts.cell_index[i])];
-    }
-    const auto found = mapping.find(cell_id);
-    if (found != mapping.end()) {
-      run_data.transcripts.cell_types[i] = found->second;
-    }
-  }
+  return cells;
 }
 
 std::vector<std::string> labels_for_cells(
@@ -1479,19 +1467,21 @@ PYBIND11_MODULE(_core, m) {
 
         celladmix::RunLoadOptions load_options;
         load_options.ensemble_member = ensemble_member;
-        auto run_data = celladmix::load_run_data(run_path, load_options);
-        apply_annotation_override(run_data, annotation_cell_ids, annotation_labels);
+        const auto cells = run_cells_with_annotation(run_path, annotation_cell_ids, annotation_labels);
+        celladmix::TranscriptTable cell_names;
+        cell_names.cells = cells.cell_ids;
 
         celladmix::MembraneTestResult result;
         {
-          // Scoring reads image tiles and loops over many candidate pairs.
+          // Scoring reads the molecules of the sampled cells and image
+          // tiles, and loops over many candidate pairs.
           py::gil_scoped_release release;
-          result = celladmix::run_membrane_test(
-              run_data.transcripts, run_data.cells, run_data.labels, image_options, options);
+          result = celladmix::score_membrane_run(
+              run_path, cells, load_options, image_options, options);
         }
         py::dict out;
         out["cell_types"] = result.cell_types;
-        out["scores"] = membrane_pair_scores_to_list(run_data.transcripts, result);
+        out["scores"] = membrane_pair_scores_to_list(cell_names, result);
         out["summary"] = membrane_summary_to_list(result);
         out["image_path"] = image_path;
         out["pixel_size"] = pixel_size;
@@ -1566,19 +1556,19 @@ PYBIND11_MODULE(_core, m) {
 
         celladmix::RunLoadOptions load_options;
         load_options.ensemble_member = ensemble_member;
-        auto run_data = celladmix::load_run_data(run_path, load_options);
-        apply_annotation_override(run_data, annotation_cell_ids, annotation_labels);
+        const auto cells = run_cells_with_annotation(run_path, annotation_cell_ids, annotation_labels);
+        celladmix::TranscriptTable cell_names;
+        cell_names.cells = cells.cell_ids;
 
         celladmix::BridgeTestResult result;
         {
           // Bridge scoring is CPU-heavy and does not need Python objects.
           py::gil_scoped_release release;
-          result =
-              celladmix::run_bridge_test(run_data.transcripts, run_data.cells, run_data.labels, options);
+          result = celladmix::score_bridge_run(run_path, cells, load_options, options);
         }
         py::dict out;
         out["cell_types"] = result.cell_types;
-        out["scores"] = bridge_pair_scores_to_list(run_data.transcripts, result);
+        out["scores"] = bridge_pair_scores_to_list(cell_names, result);
         out["summary"] = bridge_summary_to_list(result);
         return out;
       },
@@ -1739,9 +1729,12 @@ PYBIND11_MODULE(_core, m) {
 
   m.def(
       "ensemble_member_fractions",
-      [](const std::string& run_path, int member) {
-        const auto fractions =
-            celladmix::ensemble_member_cell_fractions(run_path, member);
+      [](const std::string& run_path, int member, int num_threads) {
+        celladmix::DenseMatrix fractions;
+        {
+          py::gil_scoped_release release;
+          fractions = celladmix::ensemble_member_cell_fractions(run_path, member, num_threads);
+        }
         const auto cells = celladmix::load_run_cells(run_path);
         py::dict out;
         out["fractions"] = dense_matrix_to_dict(fractions);
@@ -1749,7 +1742,8 @@ PYBIND11_MODULE(_core, m) {
         return out;
       },
       py::arg("run_path"),
-      py::arg("member"));
+      py::arg("member"),
+      py::arg("num_threads") = 1);
 
   m.def(
       "factor_position_stats",
@@ -1757,7 +1751,8 @@ PYBIND11_MODULE(_core, m) {
          int ensemble_member,
          const std::vector<std::string>& annotation_cell_ids,
          const std::vector<std::string>& annotation_labels,
-         bool use_cache) {
+         bool use_cache,
+         int num_threads) {
         // Positions of factor molecules per (cell type, factor) under one
         // labeling; factors are reported one-based, as in the rule tables.
         celladmix::FactorPositionOptions options;
@@ -1765,6 +1760,7 @@ PYBIND11_MODULE(_core, m) {
         options.annotation_cell_ids = annotation_cell_ids;
         options.annotation_labels = annotation_labels;
         options.use_cache = use_cache;
+        options.num_threads = num_threads;
         celladmix::FactorPositionStats stats;
         {
           py::gil_scoped_release release;
@@ -1789,7 +1785,8 @@ PYBIND11_MODULE(_core, m) {
       py::arg("ensemble_member") = -1,
       py::arg("annotation_cell_ids") = std::vector<std::string>{},
       py::arg("annotation_labels") = std::vector<std::string>{},
-      py::arg("use_cache") = true);
+      py::arg("use_cache") = true,
+      py::arg("num_threads") = 1);
 
   m.def(
       "collect_counts",

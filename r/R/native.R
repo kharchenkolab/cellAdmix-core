@@ -725,17 +725,19 @@
   )
 }
 
-.celladmix_ensemble_member_fractions <- function(path, member) {
+.celladmix_ensemble_member_fractions <- function(path, member, num_threads = 1L) {
   .Call(
     "_cellAdmixCore_celladmix_ensemble_member_fractions",
     path,
     as.integer(member),
+    as.integer(num_threads),
     PACKAGE = "cellAdmixCore"
   )
 }
 
 .celladmix_factor_position_stats <- function(path, member = -1L, cell_ids = character(0),
-                                             labels = character(0), use_cache = TRUE) {
+                                             labels = character(0), use_cache = TRUE,
+                                             num_threads = 1L) {
   .Call(
     "_cellAdmixCore_celladmix_factor_position_stats",
     path,
@@ -743,6 +745,7 @@
     as.character(cell_ids),
     as.character(labels),
     isTRUE(use_cache),
+    as.integer(num_threads),
     PACKAGE = "cellAdmixCore"
   )
 }

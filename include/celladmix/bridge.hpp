@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "celladmix/run_stream.hpp"
 #include "celladmix/types.hpp"
 
 namespace celladmix {
@@ -130,6 +131,32 @@ BridgeTestResult run_bridge_test(
     const TranscriptTable& table,
     const CellTable& cells,
     const std::vector<int>& labels,
+    const BridgeTestOptions& options = {});
+
+// Cell-level quantities of every cell of a molecule table, as the bridge
+// test derives them from all molecules: the number of molecules, the mean
+// molecule position (the centroid the test uses), the largest distance in x
+// and y of a molecule from it, and the molecules per factor label
+// (cells x n_factors, row-major; n_factors is the largest label plus one).
+struct BridgeCellSummary {
+  std::vector<std::int64_t> cell_molecules;
+  std::vector<double> centroid_x;
+  std::vector<double> centroid_y;
+  std::vector<double> centroid_z;
+  std::vector<double> radius;
+  int n_factors = 0;
+  std::vector<int> factor_counts;
+};
+
+// The bridge test with cell_center candidates on the molecules of the
+// sampled cells only. Candidate pairs are chosen from the cell summary; the
+// molecules of their cells, and later of the replacement source cells the
+// matched null draws, are requested from load_cells. The result equals that
+// of the test on a table of all molecules with the same cells and labels.
+BridgeTestResult run_bridge_test(
+    const CellTable& cells,
+    const BridgeCellSummary& summary,
+    const CellMoleculeLoader& load_cells,
     const BridgeTestOptions& options = {});
 
 }  // namespace celladmix

@@ -341,6 +341,14 @@ def apply_native_check(
 
 
 
+def _dataset_threads(fit) -> int:
+    """Thread count of the dataset a fit belongs to (1 when it has none)."""
+    try:
+        return max(1, int(fit.dataset.num_threads))
+    except (AttributeError, TypeError, ValueError):
+        return 1
+
+
 def factor_position_stats(fit, *, member: int = -1, annotation=None) -> pd.DataFrame:
     """Positions of factor molecules within the cells of each type.
 
@@ -366,6 +374,7 @@ def factor_position_stats(fit, *, member: int = -1, annotation=None) -> pd.DataF
         ensemble_member=int(member),
         annotation_cell_ids=cell_ids,
         annotation_labels=labels,
+        num_threads=_dataset_threads(fit),
     )
     has_nucleus = bool(raw.pop("has_overlaps_nucleus"))
     raw.pop("from_cache", None)

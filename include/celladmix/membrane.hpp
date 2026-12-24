@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "celladmix/run_stream.hpp"
 #include "celladmix/types.hpp"
 
 namespace celladmix {
@@ -119,6 +120,31 @@ MembraneTestResult run_membrane_test(
     const TranscriptTable& table,
     const CellTable& cells,
     const std::vector<int>& labels,
+    const MembraneImageOptions& image_options,
+    const MembraneTestOptions& options = {});
+
+// Cell-level quantities of every cell of a molecule table, as the membrane
+// test derives them from all molecules: the number of molecules, the
+// centroid the test uses (that of the cell table), and the largest distance
+// in x and y of a molecule from it. n_factors bounds the factor labels from
+// above (the number of factors of the run).
+struct MembraneCellSummary {
+  std::vector<std::int64_t> cell_molecules;
+  std::vector<double> centroid_x;
+  std::vector<double> centroid_y;
+  std::vector<double> centroid_z;
+  std::vector<double> radius;
+  int n_factors = 0;
+};
+
+// The membrane test on the molecules of the sampled cells only. Candidate
+// pairs are chosen from the cell summary and the molecules of their target
+// cells are requested from load_cells. The result equals that of the test
+// on a table of all molecules with the same cells and labels.
+MembraneTestResult run_membrane_test(
+    const CellTable& cells,
+    const MembraneCellSummary& summary,
+    const CellMoleculeLoader& load_cells,
     const MembraneImageOptions& image_options,
     const MembraneTestOptions& options = {});
 

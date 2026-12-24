@@ -46,6 +46,7 @@
 #include "celladmix/pipeline_common.hpp"
 #include "celladmix/pipeline_store.hpp"
 #include "celladmix/report_embedding.hpp"
+#include "celladmix/run_scoring.hpp"
 #include "celladmix/run_store.hpp"
 #include "celladmix/simulation.hpp"
 #include "celladmix/spatial.hpp"
@@ -4834,11 +4835,17 @@ extern "C" SEXP _cellAdmixCore_celladmix_bridge_scores_run(
     options.crop_id = optional_string_sexp(analysis_crop_sexp);
     options.region = optional_bbox_sexp(bbox_sexp);
     options.ensemble_member = as<int>(ensemble_member_sexp);
-    auto run_data = celladmix::load_run_bridge_data(as<std::string>(path_sexp), options);
-    apply_cell_type_overrides(run_data.cells, cell_types_sexp);
+    // The cell table with the caller's cell types; the molecules of the
+    // sampled cells are read from the run by the score itself.
+    const std::string run_path = as<std::string>(path_sexp);
+    const auto manifest = celladmix::read_run_manifest(run_path);
+    auto cells = celladmix::load_run_cells(run_path);
+    apply_cell_type_overrides(cells, cell_types_sexp);
+    celladmix::TranscriptTable cell_names;
+    cell_names.cells = cells.cell_ids;
     log_info(
-        "Loaded bridge run data: molecules=" + std::to_string(run_data.transcripts.size()) +
-            ", cells=" + std::to_string(run_data.transcripts.num_cells()),
+        "Loaded bridge run cells: molecules=" + std::to_string(manifest.n_transcripts) +
+            ", cells=" + std::to_string(cells.cell_ids.size()),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count());
     celladmix::BridgeTestOptions bridge_options;
     bridge_options.candidate_mode = as<std::string>(candidate_mode_sexp);
@@ -4861,11 +4868,7 @@ extern "C" SEXP _cellAdmixCore_celladmix_bridge_scores_run(
     bridge_options.progress = log_info;
 
     stage_start = std::chrono::steady_clock::now();
-    const auto result = celladmix::run_bridge_test(
-        run_data.transcripts,
-        run_data.cells,
-        run_data.labels,
-        bridge_options);
+    const auto result = celladmix::score_bridge_run(run_path, cells, options, bridge_options);
     log_info(
         "Ran bridge test: score_rows=" + std::to_string(result.pair_scores.size()) +
             ", summaries=" + std::to_string(result.summaries.size()),
@@ -4875,20 +4878,20 @@ extern "C" SEXP _cellAdmixCore_celladmix_bridge_scores_run(
       suffix += "_m" + std::to_string(options.ensemble_member);
     }
     const auto pair_score_path =
-        std::filesystem::path(run_data.manifest.paths.scores_dir) /
+        std::filesystem::path(manifest.paths.scores_dir) /
         (std::string("bridge_pair_scores") + suffix + ".parquet");
     const auto summary_path =
-        std::filesystem::path(run_data.manifest.paths.scores_dir) /
+        std::filesystem::path(manifest.paths.scores_dir) /
         (std::string("bridge_summary") + suffix + ".parquet");
     stage_start = std::chrono::steady_clock::now();
-    write_bridge_pair_scores_parquet(pair_score_path.string(), run_data.transcripts, result);
+    write_bridge_pair_scores_parquet(pair_score_path.string(), cell_names, result);
     write_bridge_summary_parquet(summary_path.string(), result);
     log_info(
         "Wrote bridge outputs",
         std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count());
 
     stage_start = std::chrono::steady_clock::now();
-    auto pair_scores = bridge_pair_scores_to_df(run_data.transcripts, result);
+    auto pair_scores = bridge_pair_scores_to_df(cell_names, result);
     auto summary = bridge_summary_to_df(result);
     log_info(
         "Materialized bridge results for R",
@@ -4965,11 +4968,17 @@ extern "C" SEXP _cellAdmixCore_celladmix_membrane_scores_run(
     options.crop_id = optional_string_sexp(analysis_crop_sexp);
     options.region = optional_bbox_sexp(bbox_sexp);
     options.ensemble_member = as<int>(ensemble_member_sexp);
-    auto run_data = celladmix::load_run_bridge_data(as<std::string>(path_sexp), options);
-    apply_cell_type_overrides(run_data.cells, cell_types_sexp);
+    // The cell table with the caller's cell types; the molecules of the
+    // sampled cells are read from the run by the score itself.
+    const std::string run_path = as<std::string>(path_sexp);
+    const auto manifest = celladmix::read_run_manifest(run_path);
+    auto cells = celladmix::load_run_cells(run_path);
+    apply_cell_type_overrides(cells, cell_types_sexp);
+    celladmix::TranscriptTable cell_names;
+    cell_names.cells = cells.cell_ids;
     log_info(
-        "Loaded membrane run data: molecules=" + std::to_string(run_data.transcripts.size()) +
-            ", cells=" + std::to_string(run_data.transcripts.num_cells()),
+        "Loaded membrane run cells: molecules=" + std::to_string(manifest.n_transcripts) +
+            ", cells=" + std::to_string(cells.cell_ids.size()),
         std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count());
 
     celladmix::MembraneImageOptions image_options;
@@ -4993,12 +5002,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_membrane_scores_run(
     membrane_options.progress = log_info;
 
     stage_start = std::chrono::steady_clock::now();
-    const auto result = celladmix::run_membrane_test(
-        run_data.transcripts,
-        run_data.cells,
-        run_data.labels,
-        image_options,
-        membrane_options);
+    const auto result = celladmix::score_membrane_run(
+        run_path, cells, options, image_options, membrane_options);
     log_info(
         "Ran membrane test: score_rows=" + std::to_string(result.pair_scores.size()) +
             ", summaries=" + std::to_string(result.summaries.size()),
@@ -5023,20 +5028,20 @@ extern "C" SEXP _cellAdmixCore_celladmix_membrane_scores_run(
       suffix += "_m" + std::to_string(options.ensemble_member);
     }
     const auto pair_score_path =
-        std::filesystem::path(run_data.manifest.paths.scores_dir) /
+        std::filesystem::path(manifest.paths.scores_dir) /
         (std::string("membrane_pair_scores") + suffix + ".parquet");
     const auto summary_path =
-        std::filesystem::path(run_data.manifest.paths.scores_dir) /
+        std::filesystem::path(manifest.paths.scores_dir) /
         (std::string("membrane_summary") + suffix + ".parquet");
     stage_start = std::chrono::steady_clock::now();
-    write_membrane_pair_scores_parquet(pair_score_path.string(), run_data.transcripts, result);
+    write_membrane_pair_scores_parquet(pair_score_path.string(), cell_names, result);
     write_membrane_summary_parquet(summary_path.string(), result);
     log_info(
         "Wrote membrane outputs",
         std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count());
 
     stage_start = std::chrono::steady_clock::now();
-    auto pair_scores = membrane_pair_scores_to_df(run_data.transcripts, result);
+    auto pair_scores = membrane_pair_scores_to_df(cell_names, result);
     auto summary = membrane_summary_to_df(result);
     log_info(
         "Materialized membrane results for R",
@@ -5982,11 +5987,13 @@ extern "C" SEXP _cellAdmixCore_celladmix_ensemble_prepare(
 
 extern "C" SEXP _cellAdmixCore_celladmix_ensemble_member_fractions(
     SEXP path_sexp,
-    SEXP member_sexp) {
+    SEXP member_sexp,
+    SEXP num_threads_sexp) {
   try {
     const auto fractions = celladmix::ensemble_member_cell_fractions(
         as<std::string>(path_sexp),
-        as<int>(member_sexp));
+        as<int>(member_sexp),
+        as<int>(num_threads_sexp));
     const auto cells = celladmix::load_run_cells(as<std::string>(path_sexp));
     return List::create(
         _["fractions"] = matrix_to_r(fractions),
@@ -6004,7 +6011,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_factor_position_stats(
     SEXP member_sexp,
     SEXP cell_ids_sexp,
     SEXP labels_sexp,
-    SEXP use_cache_sexp) {
+    SEXP use_cache_sexp,
+    SEXP num_threads_sexp) {
   try {
     // Positions of factor molecules per (cell type, factor) under one
     // labeling; factors are reported one-based, as in the rule tables.
@@ -6013,6 +6021,7 @@ extern "C" SEXP _cellAdmixCore_celladmix_factor_position_stats(
     options.annotation_cell_ids = as<std::vector<std::string>>(cell_ids_sexp);
     options.annotation_labels = as<std::vector<std::string>>(labels_sexp);
     options.use_cache = as<bool>(use_cache_sexp);
+    options.num_threads = as<int>(num_threads_sexp);
     const auto stats = celladmix::factor_position_stats(as<std::string>(path_sexp), options);
     const std::size_t n = stats.cell_type.size();
     IntegerVector factor(n);

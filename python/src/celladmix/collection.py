@@ -667,7 +667,8 @@ class CellAdmixCollectionScore:
         """Cell factor fractions of a run under one member's labeling."""
         from . import _core
 
-        raw = _core.ensemble_member_fractions(str(fit.run_path), int(member))
+        raw = _core.ensemble_member_fractions(str(fit.run_path), int(member),
+                                              num_threads=int(fit.dataset.num_threads))
         fr = raw["fractions"]
         cells = fit.cell_factors()
         frame = pd.DataFrame(np.asarray(fr["data"], dtype=float).reshape(fr["rows"], fr["cols"]),

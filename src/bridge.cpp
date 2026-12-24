@@ -100,12 +100,19 @@ std::vector<std::string> resolve_cell_types(
 struct BridgePreparedData {
   std::vector<std::string> type_names;
   std::vector<int> cell_type_index;
+  // Rows of the molecule table per cell. When the table holds the molecules
+  // of some cells only, the other cells have no rows here; whether a cell
+  // has molecules at all is told by cell_molecules.
   std::vector<std::vector<int>> members_by_cell;
+  std::vector<std::int64_t> cell_molecules;
   std::vector<int> factor_counts;
   std::vector<double> factor_fractions;
   std::vector<double> centroid_x;
   std::vector<double> centroid_y;
   std::vector<double> centroid_z;
+  // Largest distance (x and y) of a cell's molecules from its centroid;
+  // empty until the cell-center candidates need it.
+  std::vector<double> radius;
   int n_factors = 0;
   int n_unannotated_cells = 0;
 };
@@ -175,9 +182,75 @@ BridgePreparedData prepare_bridge_data(
           denom;
     }
   }
+  data.cell_molecules.resize(static_cast<std::size_t>(n_cells));
+  for (int cell = 0; cell < n_cells; ++cell) {
+    data.cell_molecules[static_cast<std::size_t>(cell)] =
+        static_cast<std::int64_t>(data.members_by_cell[static_cast<std::size_t>(cell)].size());
+  }
   data.centroid_x = infer_cell_centroids_x(table);
   data.centroid_y = infer_cell_centroids_y(table);
   data.centroid_z = infer_cell_centroids_z(table);
+  return data;
+}
+
+// The same quantities from a per-cell summary of the whole molecule table;
+// no molecules are held yet (members_by_cell is empty for every cell).
+BridgePreparedData prepare_bridge_data(
+    const CellTable& cells,
+    const BridgeCellSummary& summary) {
+  const std::size_t n_cells = cells.cell_ids.size();
+  if (summary.cell_molecules.size() != n_cells || summary.centroid_x.size() != n_cells ||
+      summary.centroid_y.size() != n_cells || summary.centroid_z.size() != n_cells ||
+      summary.radius.size() != n_cells) {
+    throw std::runtime_error("the cell summary must cover the cells of the cell table");
+  }
+  BridgePreparedData data;
+  TranscriptTable names;
+  names.cells = cells.cell_ids;
+  const auto cell_types = resolve_cell_types(names, cells);
+  data.cell_type_index.assign(n_cells, -1);
+  std::unordered_map<std::string, int> type_lookup;
+  for (std::size_t cell = 0; cell < cell_types.size(); ++cell) {
+    const auto& type = cell_types[cell];
+    if (type.empty()) {
+      ++data.n_unannotated_cells;
+      continue;
+    }
+    auto it = type_lookup.find(type);
+    if (it == type_lookup.end()) {
+      const int idx = static_cast<int>(data.type_names.size());
+      it = type_lookup.emplace(type, idx).first;
+      data.type_names.push_back(type);
+    }
+    data.cell_type_index[cell] = it->second;
+  }
+  if (data.type_names.empty()) {
+    throw std::runtime_error("Bridge scoring requires at least one annotated cell type");
+  }
+  data.n_factors = summary.n_factors;
+  if (data.n_factors <= 0) {
+    throw std::runtime_error("Bridge scoring requires non-negative factor labels");
+  }
+  const std::size_t n_factors = static_cast<std::size_t>(data.n_factors);
+  if (summary.factor_counts.size() != n_cells * n_factors) {
+    throw std::runtime_error("factor counts must cover the cells and factors of the summary");
+  }
+  data.members_by_cell.resize(n_cells);
+  data.cell_molecules = summary.cell_molecules;
+  data.factor_counts = summary.factor_counts;
+  data.factor_fractions.assign(n_cells * n_factors, 0.0);
+  for (std::size_t cell = 0; cell < n_cells; ++cell) {
+    const double denom = static_cast<double>(
+        std::max<std::int64_t>(data.cell_molecules[cell], std::int64_t(1)));
+    for (std::size_t factor = 0; factor < n_factors; ++factor) {
+      data.factor_fractions[cell * n_factors + factor] =
+          static_cast<double>(data.factor_counts[cell * n_factors + factor]) / denom;
+    }
+  }
+  data.centroid_x = summary.centroid_x;
+  data.centroid_y = summary.centroid_y;
+  data.centroid_z = summary.centroid_z;
+  data.radius = summary.radius;
   return data;
 }
 
@@ -319,14 +392,20 @@ std::vector<BridgeCandidatePair> discover_cell_center_bridge_candidates(
   centroids.z = data.centroid_z;
   const SpatialKnnIndex cell_index(centroids);
 
-  std::vector<double> radius(static_cast<std::size_t>(n_cells), 0.0);
-  for (int cell = 0; cell < n_cells; ++cell) {
-    radius[static_cast<std::size_t>(cell)] = cell_radius_xy(
-        table,
-        data.members_by_cell[static_cast<std::size_t>(cell)],
-        data.centroid_x[static_cast<std::size_t>(cell)],
-        data.centroid_y[static_cast<std::size_t>(cell)]);
+  // The radii come with a cell summary, or are taken from the molecules of
+  // a table that holds them all.
+  std::vector<double> computed_radius;
+  if (data.radius.empty()) {
+    computed_radius.assign(static_cast<std::size_t>(n_cells), 0.0);
+    for (int cell = 0; cell < n_cells; ++cell) {
+      computed_radius[static_cast<std::size_t>(cell)] = cell_radius_xy(
+          table,
+          data.members_by_cell[static_cast<std::size_t>(cell)],
+          data.centroid_x[static_cast<std::size_t>(cell)],
+          data.centroid_y[static_cast<std::size_t>(cell)]);
+    }
   }
+  const std::vector<double>& radius = data.radius.empty() ? computed_radius : data.radius;
 
   const int workers = effective_threads(options.num_threads, n_cells);
   std::vector<std::unordered_map<std::uint64_t, std::vector<BridgeCandidatePair>>> local_by_type(
@@ -337,7 +416,7 @@ std::vector<BridgeCandidatePair> discover_cell_center_bridge_candidates(
     for (int target_cell = start; target_cell < start + length; ++target_cell) {
       const int target_type = data.cell_type_index[static_cast<std::size_t>(target_cell)];
       if (target_type < 0 ||
-          data.members_by_cell[static_cast<std::size_t>(target_cell)].empty()) {
+          data.cell_molecules[static_cast<std::size_t>(target_cell)] == 0) {
         continue;
       }
       const auto hits = cell_index.query(target_cell, options.cell_candidate_k, false);
@@ -345,7 +424,7 @@ std::vector<BridgeCandidatePair> discover_cell_center_bridge_candidates(
         const int source_cell = hit.index;
         if (source_cell == target_cell || source_cell < 0 ||
             source_cell >= n_cells ||
-            data.members_by_cell[static_cast<std::size_t>(source_cell)].empty()) {
+            data.cell_molecules[static_cast<std::size_t>(source_cell)] == 0) {
           continue;
         }
 
@@ -1084,7 +1163,7 @@ ReplacementSample sample_replacement_source_cell_detailed(
     if (data.cell_type_index[static_cast<std::size_t>(cell)] != row.source_type) {
       continue;
     }
-    if (data.members_by_cell[static_cast<std::size_t>(cell)].empty()) {
+    if (data.cell_molecules[static_cast<std::size_t>(cell)] == 0) {
       continue;
     }
     candidates.emplace_back(factor_distance(data, row.source_cell, cell), cell);
@@ -1185,6 +1264,7 @@ std::vector<double> compute_null_scores_for_pair(
     const BridgePairScore& row,
     const BridgeTestOptions& options,
     unsigned int seed,
+    const ReplacementSample& replacement_sample,
     const TargetCrossingCache* target_cache = nullptr,
     NullProfileStats* profile = nullptr) {
   if (profile != nullptr) {
@@ -1192,9 +1272,7 @@ std::vector<double> compute_null_scores_for_pair(
   }
   std::vector<double> out(static_cast<std::size_t>(data.n_factors), 0.0);
   auto stage_start = std::chrono::steady_clock::now();
-  const auto replacement_sample = sample_replacement_source_cell_detailed(data, row, options, seed);
   if (profile != nullptr) {
-    profile->replacement_sec += elapsed_seconds(stage_start);
     profile->replacement_candidates += replacement_sample.candidate_count;
     profile->replacement_pool_size += replacement_sample.pool_size;
   }
@@ -1393,7 +1471,8 @@ std::vector<double> precompute_null_scores(
     const BridgePreparedData& data,
     const std::vector<BridgePairScore>& pair_scores,
     const std::vector<std::vector<int>>& groups,
-    const BridgeTestOptions& options) {
+    const BridgeTestOptions& options,
+    const std::function<void(const std::vector<int>&)>& load_cells) {
   std::vector<double> null_scores(pair_scores.size(), 0.0);
   if (!options.compute_null || options.null_iterations <= 0) {
     return null_scores;
@@ -1432,6 +1511,51 @@ std::vector<double> precompute_null_scores(
 
   const auto null_start = std::chrono::steady_clock::now();
   std::vector<NullProfileStats> worker_stats(static_cast<std::size_t>(workers));
+  auto null_seed = [&](const BridgePairScore& first, int iter) {
+    return options.seed ^
+        static_cast<unsigned int>((first.target_cell + 1) * 73856093U) ^
+        static_cast<unsigned int>((first.source_cell + 1) * 19349663U) ^
+        static_cast<unsigned int>((iter + 1) * 83492791U);
+  };
+
+  // The replacement source cell of every pair and iteration is drawn first:
+  // the draw needs only the factor fractions of the cells, and it tells
+  // which cells' molecules the null placements will use.
+  std::vector<ReplacementSample> replacements(
+      indices_by_pair.size() * static_cast<std::size_t>(iterations));
+  subpar::parallelize_range<true>(workers, static_cast<int>(indices_by_pair.size()), [&](int worker, int start, int length) {
+    auto& stats = worker_stats[static_cast<std::size_t>(worker)];
+    for (int slot = start; slot < start + length; ++slot) {
+      const auto& indices = indices_by_pair[static_cast<std::size_t>(slot)];
+      if (indices.empty()) {
+        continue;
+      }
+      const auto& first = pair_scores[static_cast<std::size_t>(indices.front())];
+      for (int iter = 0; iter < iterations; ++iter) {
+        const auto draw_start = std::chrono::steady_clock::now();
+        replacements[static_cast<std::size_t>(slot) * static_cast<std::size_t>(iterations) +
+                     static_cast<std::size_t>(iter)] =
+            sample_replacement_source_cell_detailed(data, first, options, null_seed(first, iter));
+        stats.replacement_sec += elapsed_seconds(draw_start);
+      }
+    }
+  });
+  if (load_cells) {
+    std::vector<int> drawn;
+    drawn.reserve(replacements.size());
+    for (const auto& replacement : replacements) {
+      if (replacement.cell >= 0) drawn.push_back(replacement.cell);
+    }
+    std::sort(drawn.begin(), drawn.end());
+    drawn.erase(std::unique(drawn.begin(), drawn.end()), drawn.end());
+    const auto load_start = std::chrono::steady_clock::now();
+    load_cells(drawn);
+    emit_bridge_progress(
+        options,
+        "Loaded molecules of replacement source cells: cells=" + std::to_string(drawn.size()),
+        load_start);
+  }
+
   subpar::parallelize_range<true>(workers, static_cast<int>(indices_by_pair.size()), [&](int worker, int start, int length) {
     auto& stats = worker_stats[static_cast<std::size_t>(worker)];
     for (int slot = start; slot < start + length; ++slot) {
@@ -1455,10 +1579,7 @@ std::vector<double> precompute_null_scores(
         target_cache_ptr = &target_cache;
       }
       for (int iter = 0; iter < iterations; ++iter) {
-        const unsigned int seed = options.seed ^
-            static_cast<unsigned int>((first.target_cell + 1) * 73856093U) ^
-            static_cast<unsigned int>((first.source_cell + 1) * 19349663U) ^
-            static_cast<unsigned int>((iter + 1) * 83492791U);
+        const unsigned int seed = null_seed(first, iter);
         const auto factor_scores = compute_null_scores_for_pair(
             table,
             labels,
@@ -1466,6 +1587,8 @@ std::vector<double> precompute_null_scores(
             first,
             options,
             seed,
+            replacements[static_cast<std::size_t>(slot) * static_cast<std::size_t>(iterations) +
+                         static_cast<std::size_t>(iter)],
             target_cache_ptr,
             &stats);
         for (const int idx : indices) {
@@ -1535,7 +1658,8 @@ std::vector<BridgeSummary> summarize_bridge_scores(
     const std::vector<int>& labels,
     const BridgePreparedData& data,
     std::vector<BridgePairScore>& pair_scores,
-    const BridgeTestOptions& options) {
+    const BridgeTestOptions& options,
+    const std::function<void(const std::vector<int>&)>& load_cells = {}) {
   auto stage_start = std::chrono::steady_clock::now();
   auto groups = select_summary_groups(pair_scores, options);
   long long selected_rows = 0;
@@ -1554,7 +1678,8 @@ std::vector<BridgeSummary> summarize_bridge_scores(
       data,
       pair_scores,
       groups,
-      options);
+      options,
+      load_cells);
   emit_bridge_progress(options, "Computed bridge null scores", stage_start);
   stage_start = std::chrono::steady_clock::now();
   const int workers = effective_threads(options.num_threads, static_cast<int>(groups.size()));
@@ -1783,6 +1908,100 @@ BridgeTestResult run_bridge_test(
       stage_start);
   stage_start = std::chrono::steady_clock::now();
   result.summaries = summarize_bridge_scores(table, labels, prepared, result.pair_scores, options);
+  emit_bridge_progress(options, "Completed bridge summary stage", stage_start);
+  emit_bridge_progress(
+      options,
+      "Finished bridge test: summaries=" + std::to_string(result.summaries.size()),
+      bridge_start);
+  return result;
+}
+
+BridgeTestResult run_bridge_test(
+    const CellTable& cells,
+    const BridgeCellSummary& summary,
+    const CellMoleculeLoader& load_cells,
+    const BridgeTestOptions& options) {
+  if (options.candidate_mode != "cell_center") {
+    throw std::runtime_error(
+        "the bridge test on sampled cells needs candidate_mode 'cell_center': 'molecule_global' "
+        "candidates come from the nearest neighbors of every molecule of the run");
+  }
+  if (options.crossing_k <= 0) {
+    throw std::runtime_error("crossing_k must be positive");
+  }
+  if (options.min_factor_molecules < 1) {
+    throw std::runtime_error("min_factor_molecules must be positive");
+  }
+  if (options.min_pairs < 1) {
+    throw std::runtime_error("min_pairs must be positive");
+  }
+  if (!load_cells) {
+    throw std::runtime_error("the bridge test on sampled cells needs a molecule loader");
+  }
+  const auto bridge_start = std::chrono::steady_clock::now();
+  std::int64_t n_molecules = 0;
+  for (const std::int64_t n : summary.cell_molecules) n_molecules += n;
+  emit_bridge_progress(
+      options,
+      "Starting bridge test: molecules=" + std::to_string(n_molecules) +
+          ", cells=" + std::to_string(cells.cell_ids.size()) +
+          ", candidate_mode=" + options.candidate_mode +
+          ", compute_null=" + std::string(options.compute_null ? "TRUE" : "FALSE"),
+      bridge_start);
+  BridgeTestResult result;
+  auto stage_start = std::chrono::steady_clock::now();
+  auto prepared = prepare_bridge_data(cells, summary);
+  result.cell_types = prepared.type_names;
+  emit_bridge_progress(
+      options,
+      "Prepared bridge data: cell_types=" + std::to_string(prepared.type_names.size()) +
+          ", factors=" + std::to_string(prepared.n_factors) +
+          ", skipped_unannotated_cells=" + std::to_string(prepared.n_unannotated_cells),
+      stage_start);
+
+  // The molecules of the cells in use. The loader appends to the table, so
+  // it is called between the parallel stages only.
+  CellMoleculeSubset molecules;
+  molecules.table.cells = cells.cell_ids;
+  auto load = [&](const std::vector<int>& wanted) {
+    std::swap(molecules.members_by_cell, prepared.members_by_cell);
+    load_cells(wanted, molecules);
+    std::swap(molecules.members_by_cell, prepared.members_by_cell);
+  };
+
+  stage_start = std::chrono::steady_clock::now();
+  result.candidates = discover_cell_center_bridge_candidates(molecules.table, prepared, options);
+  emit_bridge_progress(
+      options,
+      "Discovered bridge candidates: pairs=" + std::to_string(result.candidates.size()),
+      stage_start);
+  stage_start = std::chrono::steady_clock::now();
+  {
+    std::vector<int> wanted;
+    wanted.reserve(result.candidates.size() * 2U);
+    for (const auto& candidate : result.candidates) {
+      wanted.push_back(candidate.target_cell);
+      wanted.push_back(candidate.source_cell);
+    }
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    load(wanted);
+    emit_bridge_progress(
+        options,
+        "Loaded molecules of candidate cells: cells=" + std::to_string(wanted.size()) +
+            ", molecules=" + std::to_string(molecules.table.size()),
+        stage_start);
+  }
+  stage_start = std::chrono::steady_clock::now();
+  result.pair_scores = score_bridge_candidates(
+      molecules.table, molecules.labels, prepared, result.candidates, options);
+  emit_bridge_progress(
+      options,
+      "Scored bridge candidate pairs: score_rows=" + std::to_string(result.pair_scores.size()),
+      stage_start);
+  stage_start = std::chrono::steady_clock::now();
+  result.summaries = summarize_bridge_scores(
+      molecules.table, molecules.labels, prepared, result.pair_scores, options, load);
   emit_bridge_progress(options, "Completed bridge summary stage", stage_start);
   emit_bridge_progress(
       options,

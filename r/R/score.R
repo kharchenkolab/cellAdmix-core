@@ -407,7 +407,8 @@ CellAdmixScore <- R6::R6Class(
 .celladmix_position_stats <- function(fit, annotation, member = -1L) {
   annotation <- annotation[!is.na(annotation)]
   raw <- .celladmix_factor_position_stats(fit$run$path, member,
-    as.character(names(annotation)), as.character(annotation))
+    as.character(names(annotation)), as.character(annotation),
+    num_threads = .celladmix_fit_threads(fit))
   stats <- as.data.frame(raw$stats, stringsAsFactors = FALSE)
   attr(stats, "has_overlaps_nucleus") <- isTRUE(raw$has_overlaps_nucleus)
   stats
@@ -501,11 +502,19 @@ CellAdmixScore <- R6::R6Class(
     score_obj$params))
 }
 
+#' Thread count of the dataset a fit belongs to (1 when it has none)
+#' @noRd
+.celladmix_fit_threads <- function(fit) {
+  threads <- tryCatch(as.integer(fit$dataset$num_threads), error = function(e) NA_integer_)
+  if (length(threads) != 1L || is.na(threads) || threads < 1L) 1L else threads
+}
+
 #' Cell factor fractions under one ensemble member's labeling
 #' @noRd
 .celladmix_member_cell_factors <- function(fit, member) {
   cells <- fit$cell_factors()
-  member_fr <- .celladmix_ensemble_member_fractions(fit$run$path, member)
+  member_fr <- .celladmix_ensemble_member_fractions(fit$run$path, member,
+    num_threads = .celladmix_fit_threads(fit))
   idx <- match(as.character(cells$cell_id), as.character(member_fr$cell_id))
   for (k in seq_len(ncol(member_fr$fractions))) {
     cells[[paste0("factor_", k, "_fraction")]] <-

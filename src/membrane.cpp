@@ -297,29 +297,28 @@ double cell_radius_xy(
 struct MembranePreparedData {
   std::vector<std::string> type_names;
   std::vector<int> cell_type_index;
+  // Rows of the molecule table per cell. When the table holds the molecules
+  // of some cells only, the other cells have no rows here; whether a cell
+  // has molecules at all is told by cell_molecules.
   std::vector<std::vector<int>> members_by_cell;
+  std::vector<std::int64_t> cell_molecules;
   std::vector<int> factor_counts;
   std::vector<double> factor_fractions;
   std::vector<double> centroid_x;
   std::vector<double> centroid_y;
   std::vector<double> centroid_z;
+  // Largest distance (x and y) of a cell's molecules from its centroid;
+  // empty until the candidate search needs it.
+  std::vector<double> radius;
   int n_factors = 0;
 };
 
-MembranePreparedData prepare_membrane_data(
-    const TranscriptTable& table,
-    const CellTable& cells,
-    const std::vector<int>& labels) {
-  if (table.cell_index.empty()) {
-    throw std::runtime_error("TranscriptTable must provide cell indices before membrane scoring");
-  }
-  if (labels.size() != table.size()) {
-    throw std::runtime_error("labels must match TranscriptTable size");
-  }
-
-  MembranePreparedData data;
-  const auto cell_types = resolve_cell_types(table, cells);
-  data.cell_type_index.assign(table.num_cells(), -1);
+// Cell types of the cell table as indices into the names in order of first
+// appearance; cells without a type get -1.
+void index_cell_types(
+    const std::vector<std::string>& cell_types,
+    MembranePreparedData& data) {
+  data.cell_type_index.assign(cell_types.size(), -1);
   std::unordered_map<std::string, int> type_lookup;
   for (std::size_t cell = 0; cell < cell_types.size(); ++cell) {
     const auto& type = cell_types[cell];
@@ -334,6 +333,49 @@ MembranePreparedData prepare_membrane_data(
     }
     data.cell_type_index[cell] = it->second;
   }
+}
+
+// Molecules per cell and factor label, and their share of the cell's
+// molecules, from the labels of the molecules the table holds.
+void count_cell_factors(
+    const TranscriptTable& table,
+    const std::vector<int>& labels,
+    MembranePreparedData& data) {
+  const std::size_t n_cells = data.members_by_cell.size();
+  const std::size_t n_factors = static_cast<std::size_t>(data.n_factors);
+  data.factor_counts.assign(n_cells * n_factors, 0);
+  data.factor_fractions.assign(n_cells * n_factors, 0.0);
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    const int factor = labels[i];
+    if (factor < 0 || factor >= data.n_factors) {
+      continue;
+    }
+    const std::size_t cell = static_cast<std::size_t>(table.cell_index[i]);
+    data.factor_counts[cell * n_factors + static_cast<std::size_t>(factor)] += 1;
+  }
+  for (std::size_t cell = 0; cell < n_cells; ++cell) {
+    const double denom = static_cast<double>(
+        std::max<std::int64_t>(data.cell_molecules[cell], std::int64_t(1)));
+    for (std::size_t factor = 0; factor < n_factors; ++factor) {
+      data.factor_fractions[cell * n_factors + factor] =
+          static_cast<double>(data.factor_counts[cell * n_factors + factor]) / denom;
+    }
+  }
+}
+
+MembranePreparedData prepare_membrane_data(
+    const TranscriptTable& table,
+    const CellTable& cells,
+    const std::vector<int>& labels) {
+  if (table.cell_index.empty()) {
+    throw std::runtime_error("TranscriptTable must provide cell indices before membrane scoring");
+  }
+  if (labels.size() != table.size()) {
+    throw std::runtime_error("labels must match TranscriptTable size");
+  }
+
+  MembranePreparedData data;
+  index_cell_types(resolve_cell_types(table, cells), data);
 
   data.n_factors = labels.empty() ? 0 : (*std::max_element(labels.begin(), labels.end()) + 1);
   if (data.n_factors <= 0) {
@@ -341,26 +383,11 @@ MembranePreparedData prepare_membrane_data(
   }
 
   data.members_by_cell = table.transcripts_by_cell();
-  const int n_cells = static_cast<int>(table.num_cells());
-  data.factor_counts.assign(static_cast<std::size_t>(n_cells * data.n_factors), 0);
-  data.factor_fractions.assign(static_cast<std::size_t>(n_cells * data.n_factors), 0.0);
-  for (std::size_t i = 0; i < table.size(); ++i) {
-    const int factor = labels[i];
-    if (factor < 0 || factor >= data.n_factors) {
-      continue;
-    }
-    const int cell = table.cell_index[i];
-    data.factor_counts[static_cast<std::size_t>(cell * data.n_factors + factor)] += 1;
+  data.cell_molecules.resize(data.members_by_cell.size());
+  for (std::size_t cell = 0; cell < data.members_by_cell.size(); ++cell) {
+    data.cell_molecules[cell] = static_cast<std::int64_t>(data.members_by_cell[cell].size());
   }
-  for (int cell = 0; cell < n_cells; ++cell) {
-    const double denom = static_cast<double>(std::max<std::size_t>(
-        data.members_by_cell[static_cast<std::size_t>(cell)].size(), static_cast<std::size_t>(1)));
-    for (int factor = 0; factor < data.n_factors; ++factor) {
-      data.factor_fractions[static_cast<std::size_t>(cell * data.n_factors + factor)] =
-          static_cast<double>(data.factor_counts[static_cast<std::size_t>(cell * data.n_factors + factor)]) /
-          denom;
-    }
-  }
+  count_cell_factors(table, labels, data);
   if (cells.centroid_x.size() == table.num_cells() && cells.centroid_y.size() == table.num_cells()) {
     data.centroid_x = cells.centroid_x;
     data.centroid_y = cells.centroid_y;
@@ -372,6 +399,31 @@ MembranePreparedData prepare_membrane_data(
     data.centroid_y = infer_cell_centroids_y(table);
     data.centroid_z = infer_cell_centroids_z(table);
   }
+  return data;
+}
+
+// The cell-level part of the same quantities from a per-cell summary of the
+// whole molecule table; no molecules are held yet, and the factor counts
+// follow once the molecules of the candidate target cells are loaded.
+MembranePreparedData prepare_membrane_data(
+    const CellTable& cells,
+    const MembraneCellSummary& summary) {
+  const std::size_t n_cells = cells.cell_ids.size();
+  if (summary.cell_molecules.size() != n_cells || summary.centroid_x.size() != n_cells ||
+      summary.centroid_y.size() != n_cells || summary.centroid_z.size() != n_cells ||
+      summary.radius.size() != n_cells) {
+    throw std::runtime_error("the cell summary must cover the cells of the cell table");
+  }
+  MembranePreparedData data;
+  TranscriptTable names;
+  names.cells = cells.cell_ids;
+  index_cell_types(resolve_cell_types(names, cells), data);
+  data.members_by_cell.resize(n_cells);
+  data.cell_molecules = summary.cell_molecules;
+  data.centroid_x = summary.centroid_x;
+  data.centroid_y = summary.centroid_y;
+  data.centroid_z = summary.centroid_z;
+  data.radius = summary.radius;
   return data;
 }
 
@@ -726,7 +778,7 @@ std::vector<BridgeCandidatePair> discover_membrane_candidates(
   std::vector<int> active_cells;
   active_cells.reserve(data.members_by_cell.size());
   for (int cell = 0; cell < n_cells; ++cell) {
-    if (!data.members_by_cell[static_cast<std::size_t>(cell)].empty()) {
+    if (data.cell_molecules[static_cast<std::size_t>(cell)] > 0) {
       if (data.cell_type_index[static_cast<std::size_t>(cell)] < 0) {
         continue;
       }
@@ -747,14 +799,20 @@ std::vector<BridgeCandidatePair> discover_membrane_candidates(
   }
   const SpatialKnnIndex cell_index(centroids);
 
-  std::vector<double> radius(static_cast<std::size_t>(n_cells), 0.0);
-  for (int cell = 0; cell < n_cells; ++cell) {
-    radius[static_cast<std::size_t>(cell)] = cell_radius_xy(
-        table,
-        data.members_by_cell[static_cast<std::size_t>(cell)],
-        data.centroid_x[static_cast<std::size_t>(cell)],
-        data.centroid_y[static_cast<std::size_t>(cell)]);
+  // The radii come with a cell summary, or are taken from the molecules of
+  // a table that holds them all.
+  std::vector<double> computed_radius;
+  if (data.radius.empty()) {
+    computed_radius.assign(static_cast<std::size_t>(n_cells), 0.0);
+    for (int cell = 0; cell < n_cells; ++cell) {
+      computed_radius[static_cast<std::size_t>(cell)] = cell_radius_xy(
+          table,
+          data.members_by_cell[static_cast<std::size_t>(cell)],
+          data.centroid_x[static_cast<std::size_t>(cell)],
+          data.centroid_y[static_cast<std::size_t>(cell)]);
+    }
   }
+  const std::vector<double>& radius = data.radius.empty() ? computed_radius : data.radius;
 
   const int n_active = static_cast<int>(active_cells.size());
   const int workers = effective_threads(options.num_threads, n_active);
@@ -770,7 +828,7 @@ std::vector<BridgeCandidatePair> discover_membrane_candidates(
         const int source_cell = active_cells[static_cast<std::size_t>(hit.index)];
         if (source_cell == target_cell || source_cell < 0 ||
             source_cell >= n_cells ||
-            data.members_by_cell[static_cast<std::size_t>(source_cell)].empty()) {
+            data.cell_molecules[static_cast<std::size_t>(source_cell)] == 0) {
           continue;
         }
         const double dx = data.centroid_x[static_cast<std::size_t>(target_cell)] -
@@ -899,7 +957,8 @@ int choose_control_member(
     const std::vector<double>& centroid_distance,
     int member_offset,
     double distance_tolerance,
-    unsigned int seed) {
+    unsigned int seed,
+    std::int64_t query_source_row) {
   const int query = members[static_cast<std::size_t>(member_offset)];
   const double qdist = centroid_distance[static_cast<std::size_t>(member_offset)];
   const double qz = table.z[static_cast<std::size_t>(query)];
@@ -938,9 +997,12 @@ int choose_control_member(
   if (candidates.empty()) {
     return -1;
   }
+  // The row of the molecule in the table of all molecules enters the hash,
+  // so the control chosen for a molecule does not depend on which other
+  // cells' molecules the table holds.
   const std::uint64_t hash =
       static_cast<std::uint64_t>(seed) * 1103515245ULL +
-      static_cast<std::uint64_t>(query + 1) * 2654435761ULL;
+      static_cast<std::uint64_t>(query_source_row + 1) * 2654435761ULL;
   return candidates[static_cast<std::size_t>(hash % candidates.size())];
 }
 
@@ -951,7 +1013,8 @@ std::vector<MembranePairScore> score_membrane_candidates(
     const TiffStainImage& image,
     const std::vector<BridgeCandidatePair>& candidates,
     const MembraneImageOptions& image_options,
-    const MembraneTestOptions& options) {
+    const MembraneTestOptions& options,
+    const std::vector<std::int64_t>* source_row = nullptr) {
   const int workers = effective_threads(options.num_threads, static_cast<int>(candidates.size()));
   std::vector<std::vector<MembranePairScore>> local(static_cast<std::size_t>(workers));
 
@@ -983,7 +1046,8 @@ std::vector<MembranePairScore> score_membrane_candidates(
 
       for (int factor = 0; factor < data.n_factors; ++factor) {
         const int factor_count =
-            data.factor_counts[static_cast<std::size_t>(target * data.n_factors + factor)];
+            data.factor_counts[static_cast<std::size_t>(target) * static_cast<std::size_t>(data.n_factors) +
+                               static_cast<std::size_t>(factor)];
         if (factor_count < options.min_factor_molecules) {
           continue;
         }
@@ -1002,7 +1066,10 @@ std::vector<MembranePairScore> score_membrane_candidates(
               centroid_distance,
               mi,
               tolerance,
-              options.seed + static_cast<unsigned int>((factor + 1) * 7919 + (ci + 1) * 104729));
+              options.seed + static_cast<unsigned int>((factor + 1) * 7919 + (ci + 1) * 104729),
+              source_row == nullptr
+                  ? static_cast<std::int64_t>(row)
+                  : (*source_row)[static_cast<std::size_t>(row)]);
           if (control_offset < 0) {
             continue;
           }
@@ -1226,6 +1293,130 @@ MembraneTestResult run_membrane_test(
       candidates,
       image_options,
       options);
+  emit_membrane_progress(
+      options,
+      "Scored membrane candidates: score_rows=" + std::to_string(result.pair_scores.size()),
+      stage_start);
+
+  stage_start = std::chrono::steady_clock::now();
+  result.summaries = summarize_membrane_scores(result.pair_scores, options);
+  emit_membrane_progress(
+      options,
+      "Summarized membrane scores: summaries=" + std::to_string(result.summaries.size()),
+      stage_start);
+  emit_membrane_progress(
+      options,
+      "Finished membrane test: summaries=" + std::to_string(result.summaries.size()),
+      start);
+  return result;
+}
+
+MembraneTestResult run_membrane_test(
+    const CellTable& cells,
+    const MembraneCellSummary& summary,
+    const CellMoleculeLoader& load_cells,
+    const MembraneImageOptions& image_options,
+    const MembraneTestOptions& options) {
+  if (options.min_factor_molecules < 1) {
+    throw std::runtime_error("min_factor_molecules must be positive");
+  }
+  if (options.line_samples < 2) {
+    throw std::runtime_error("line_samples must be at least 2");
+  }
+  if (!load_cells) {
+    throw std::runtime_error("the membrane test on sampled cells needs a molecule loader");
+  }
+  std::int64_t n_molecules = 0;
+  for (const std::int64_t n : summary.cell_molecules) n_molecules += n;
+  // A table of all molecules without any molecule, or with negative labels
+  // only, is refused; so is a run without molecules here.
+  if (n_molecules == 0 || summary.n_factors <= 0) {
+    throw std::runtime_error("Membrane scoring requires non-negative factor labels");
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  auto stage_start = start;
+  emit_membrane_progress(
+      options,
+      "Starting membrane test: molecules=" + std::to_string(n_molecules) +
+          ", cells=" + std::to_string(cells.cell_ids.size()),
+      start);
+
+  TiffStainImage image(image_options);
+  emit_membrane_progress(
+      options,
+      "Opened membrane image: width=" + std::to_string(image.width()) +
+          ", height=" + std::to_string(image.height()),
+      stage_start);
+
+  stage_start = std::chrono::steady_clock::now();
+  auto prepared = prepare_membrane_data(cells, summary);
+  int active_cells = 0;
+  int typed_active_cells = 0;
+  for (std::size_t cell = 0; cell < prepared.cell_molecules.size(); ++cell) {
+    if (prepared.cell_molecules[cell] > 0) {
+      ++active_cells;
+      if (prepared.cell_type_index[cell] >= 0) {
+        ++typed_active_cells;
+      }
+    }
+  }
+  emit_membrane_progress(
+      options,
+      "Prepared membrane data: cell_types=" + std::to_string(prepared.type_names.size()) +
+          ", factors=" + std::to_string(summary.n_factors) +
+          ", active_cells=" + std::to_string(active_cells) +
+          ", typed_active_cells=" + std::to_string(typed_active_cells),
+      stage_start);
+
+  CellMoleculeSubset molecules;
+  molecules.table.cells = cells.cell_ids;
+  stage_start = std::chrono::steady_clock::now();
+  const auto candidates = discover_membrane_candidates(molecules.table, prepared, options);
+  emit_membrane_progress(
+      options,
+      "Discovered membrane candidates: pairs=" + std::to_string(candidates.size()),
+      stage_start);
+
+  // Only the molecules of the target cells are scored; the source cell of a
+  // pair enters through its centroid.
+  stage_start = std::chrono::steady_clock::now();
+  {
+    std::vector<int> wanted;
+    wanted.reserve(candidates.size());
+    for (const auto& candidate : candidates) wanted.push_back(candidate.target_cell);
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    std::swap(molecules.members_by_cell, prepared.members_by_cell);
+    load_cells(wanted, molecules);
+    std::swap(molecules.members_by_cell, prepared.members_by_cell);
+    emit_membrane_progress(
+        options,
+        "Loaded molecules of candidate target cells: cells=" + std::to_string(wanted.size()) +
+            ", molecules=" + std::to_string(molecules.table.size()),
+        stage_start);
+  }
+  // Factors above the largest label of the loaded molecules have no molecule
+  // in any target cell and add no score rows, so the number of factors of
+  // the summary serves as well as the largest label of the whole table.
+  prepared.n_factors = summary.n_factors;
+  for (const int label : molecules.labels) {
+    prepared.n_factors = std::max(prepared.n_factors, label + 1);
+  }
+  count_cell_factors(molecules.table, molecules.labels, prepared);
+
+  stage_start = std::chrono::steady_clock::now();
+  MembraneTestResult result;
+  result.cell_types = prepared.type_names;
+  result.pair_scores = score_membrane_candidates(
+      molecules.table,
+      molecules.labels,
+      prepared,
+      image,
+      candidates,
+      image_options,
+      options,
+      &molecules.source_row);
   emit_membrane_progress(
       options,
       "Scored membrane candidates: score_rows=" + std::to_string(result.pair_scores.size()),

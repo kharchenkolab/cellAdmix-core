@@ -322,7 +322,9 @@ class CellAdmixScore:
                     member_score = self._score_member(member)
                     member_df = member_score.rules(p_thresh=p_thresh, native_check=False)
                     if not member_df.empty:
-                        raw = _core.ensemble_member_fractions(str(self.fit.run_path), int(member))
+                        raw = _core.ensemble_member_fractions(
+                            str(self.fit.run_path), int(member),
+                            num_threads=int(self.fit.dataset.num_threads))
                         fr = raw["fractions"]
                         cells = self.fit.cell_factors()
                         frame = pd.DataFrame(
