@@ -299,6 +299,9 @@ rows = correction.removed_source_rows()                # or celladmix.read_corre
 keep = rows["state"] == 1                               # one entry per row of the source file
 correction.write_removal_file("sample.removal.parquet")   # or celladmix.write_correction_removal_file(run, path)
 rows = celladmix.read_correction_source_rows("sample.removal.parquet")
+
+held = celladmix.read_input_store_source_rows(ds.store_dir)   # rows of the source file the store holds
+held["in_store"], ds.ensure_store()["has_source_rows"]
 ```
 
 ```r
@@ -309,10 +312,21 @@ rows <- correction$removed_source_rows()               # or celladmix_read_corre
 keep <- rows$state == 1L
 correction$write_removal_file("sample.removal.parquet")   # or celladmix_write_correction_removal_file(run, path)
 rows <- celladmix_read_correction_source_rows("sample.removal.parquet")
+
+held <- celladmix_read_input_store_source_rows(ds$store())   # rows of the source file the store holds
+held$in_store; ds$store()$has_source_rows
 ```
 
 The functions accept the options of the C++ readers by name (`order`,
-`parent_run`, `input_store`, `source_file`, `states`, `num_threads`). The
+`parent_run`, `input_store`, `source_file`, `states`, `rows`,
+`num_threads`). The store manifest that `ds.ensure_store()` (Python) and
+`ds$store()` (R) return carries the fields of the manifest described
+[above](#the-input-store-manifest) that name the molecule file
+(`molecule_source_file`, `molecule_source_size`,
+`molecule_source_signature`, `n_source_rows`, `has_source_rows`), and
+`read_input_store_source_rows` (`celladmix_read_input_store_source_rows`
+in R) returns the flags `in_store` of the
+[rows the store holds](#rows-of-the-source-file-that-a-store-holds). The
 corrections that write a corrected run (`correct()` of a fit or a score,
 `realize()` of a generative model) take `removal_file` (`TRUE` in R, `True`
 in Python) and leave the run's removal file out when it is false. The batch

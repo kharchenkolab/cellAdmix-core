@@ -1949,7 +1949,7 @@ List input_store_manifest_to_r(const celladmix::InputStoreManifest& manifest) {
       _["has_spatial_tiles"] = manifest.has_spatial_tiles,
       _["has_labels"] = manifest.has_labels,
       _["has_factor_scores"] = manifest.has_factor_scores);
-  return List::create(
+  List out = List::create(
       _["path"] = manifest.root_dir,
       _["format_version"] = manifest.format_version,
       _["source_type"] = manifest.source_type,
@@ -1970,6 +1970,14 @@ List input_store_manifest_to_r(const celladmix::InputStoreManifest& manifest) {
       _["has_fov_id"] = manifest.has_fov_id,
       _["has_overlaps_nucleus"] = manifest.has_overlaps_nucleus,
       _["has_nucleus_distance"] = manifest.has_nucleus_distance);
+  // The file that holds the molecule rows of the source, and whether the
+  // store records which of its rows it holds (source_rows.parquet).
+  out["molecule_source_file"] = manifest.molecule_source_file;
+  out["molecule_source_size"] = static_cast<double>(manifest.molecule_source_size);
+  out["molecule_source_signature"] = manifest.molecule_source_signature;
+  out["n_source_rows"] = static_cast<double>(manifest.n_source_rows);
+  out["has_source_rows"] = manifest.has_source_rows;
+  return out;
 }
 
 std::string resolve_xenium_manifest_path_local(const std::string& path_or_dir) {
@@ -3016,6 +3024,41 @@ celladmix::CorrectionSourceRowsOptions correction_source_rows_options(
 }
 
 }  // namespace
+
+extern "C" SEXP _cellAdmixCore_celladmix_read_input_store_source_rows(
+    SEXP store_dir_sexp,
+    SEXP source_file_sexp,
+    SEXP rows_sexp,
+    SEXP num_threads_sexp) {
+  try {
+    celladmix::InputStoreSourceRowsOptions options;
+    options.source_file = as<std::string>(source_file_sexp);
+    options.rows = as<bool>(rows_sexp);
+    options.num_threads = std::max(1, as<int>(num_threads_sexp));
+    const auto result = celladmix::read_input_store_source_rows(as<std::string>(store_dir_sexp), options);
+    SEXP in_store = R_NilValue;
+    if (options.rows) {
+      LogicalVector flags(result.in_store.size());
+      for (std::size_t i = 0; i < result.in_store.size(); ++i) flags[static_cast<R_xlen_t>(i)] = result.in_store[i];
+      in_store = flags;
+    }
+    return List::create(
+        Named("in_store") = in_store,
+        Named("source_file") = result.source_file,
+        Named("source_name") = result.source_name,
+        Named("source_size") = static_cast<double>(result.source_size),
+        Named("source_signature") = result.source_signature,
+        Named("n_source_rows") = count_or_na(result.n_source_rows),
+        Named("n_molecules") = static_cast<double>(result.n_molecules),
+        Named("origin") = result.origin,
+        Named("store_dir") = result.store_dir);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_read_input_store_source_rows: unknown C++ exception");
+  }
+  return R_NilValue;
+}
 
 extern "C" SEXP _cellAdmixCore_celladmix_read_correction_source_rows(
     SEXP path_sexp,

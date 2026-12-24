@@ -477,7 +477,9 @@ input store instead. `correction$removed_source_rows()` (or
 `celladmix_read_correction_source_rows(path)`) gives the states by row of
 the source molecule file (the bundle's transcript file), where -1 also marks
 the rows that are not molecules of the input store, together with the size,
-content signature and number of rows of that file.
+content signature and number of rows of that file;
+`celladmix_read_input_store_source_rows(ds$store())` gives, for every row
+of that file, whether the input store holds it (`in_store`).
 The correction writes these states into its run's directory as a removal
 file, `correction_removal.parquet`: one Parquet file that
 `celladmix_read_correction_source_rows()` reads without the runs and the

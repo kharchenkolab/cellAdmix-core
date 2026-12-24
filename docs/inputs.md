@@ -290,7 +290,12 @@ reads. `source_rows.parquet` tells, for every row of the molecule file,
 whether the store holds it as a molecule, and `store.json` gives that file's
 path, size, content signature and number of rows; with them the molecules of
 the store, and the molecules a correction removed, can be named by row of
-the molecule file ([interface.md](interface.md)). `store.json` also records,
+the molecule file ([interface.md](interface.md)); in Python
+`celladmix.read_input_store_source_rows(store_dir)` and in R
+`celladmix_read_input_store_source_rows(store)` return these flags, and the
+store manifest (`ds.ensure_store()`, `ds$store()`) gives the file's record
+(`molecule_source_file`, `molecule_source_size`,
+`molecule_source_signature`, `n_source_rows`, `has_source_rows`). `store.json` also records,
 for each source file (the Xenium manifest, the transcript table and the cell
 table; for tabular input the molecule table, the mask and the cell metadata),
 its absolute path, size and modification time, and a content signature that

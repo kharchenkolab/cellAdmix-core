@@ -252,6 +252,50 @@ def read_correction_source_rows(
     )
 
 
+def read_input_store_source_rows(store_dir, *, source_file=None, rows: bool = True, num_threads=None) -> dict:
+    """Read which rows of the source molecule file an input store holds.
+
+    The molecules of a store are the rows of the source molecule file (the
+    transcript file of a bundle) that passed the store's filters; the
+    molecule at position ``p`` of the input is the ``p``-th row marked here.
+    The rows come from the store's record (``source_rows.parquet``, origin
+    ``"stored"``) or, for a store of a Xenium Parquet transcript file
+    without that record, from applying the store's recorded filters to the
+    file (origin ``"replayed"``).
+
+    Parameters
+    ----------
+    store_dir
+        Directory of the input store (``ds.store_dir``).
+    source_file
+        The transcript file, when the rows have to be derived and the file
+        is no longer at the path the store recorded; its size must be the
+        recorded one.
+    rows
+        ``False`` returns only the description of the source file, as far
+        as the store records it.
+    num_threads
+        Threads that read row groups when the rows are derived (default:
+        the package default).
+
+    Returns
+    -------
+    dict
+        ``in_store``: a boolean array with one entry per row of the source
+        file (``None`` without rows); ``source_file``, ``source_name``,
+        ``source_size``, ``source_signature`` and ``n_source_rows`` (``None``
+        when not known): the source file; ``n_molecules``: the store's
+        number of molecules; ``origin`` (``"stored"`` or ``"replayed"``) and
+        ``store_dir``.
+    """
+    return _core.read_input_store_source_rows(
+        str(store_dir),
+        source_file="" if source_file is None else str(source_file),
+        rows=bool(rows),
+        num_threads=_reader_threads(num_threads),
+    )
+
+
 def write_correction_removal_file(
     run_path, path, *, parent_run=None, input_store=None, source_file=None, num_threads=None
 ) -> dict:

@@ -8,6 +8,7 @@ from ._core import core_version as _core_version
 from .correction import (
     CellAdmixCorrection,
     read_correction_removal,
+    read_input_store_source_rows,
     read_correction_source_rows,
     write_correction_removal_file,
 )
@@ -41,6 +42,7 @@ __all__ = [
     "CellAdmixCorrection",
     "read_correction_removal",
     "read_correction_source_rows",
+    "read_input_store_source_rows",
     "write_correction_removal_file",
     "CellAdmixCollection",
     "CellAdmixConsensusFit",

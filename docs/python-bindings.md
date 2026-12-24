@@ -391,7 +391,9 @@ instead. `correction.removed_source_rows()` (or
 `ca.read_correction_source_rows(path)`) gives the states by row of the
 source molecule file (the bundle's transcript file), where -1 also marks
 the rows that are not molecules of the input store, together with the size,
-content signature and number of rows of that file.
+content signature and number of rows of that file;
+`ca.read_input_store_source_rows(ds.store_dir)` gives, for every row of
+that file, whether the input store holds it (`in_store`).
 The correction writes these states into its run's directory as a removal
 file, `correction_removal.parquet`: one Parquet file that
 `ca.read_correction_source_rows` reads without the runs and the input store.

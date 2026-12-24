@@ -113,6 +113,45 @@ celladmix_read_correction_source_rows <- function(run, parent_run = NULL, input_
   )
 }
 
+#' Read Which Rows of the Source Molecule File an Input Store Holds
+#'
+#' The molecules of an input store are the rows of the source molecule file
+#' (the transcript file of a Xenium bundle, a tabular molecule file) that
+#' passed the store's filters; the molecule at position `p` of the input is
+#' the `p`-th row marked here. The rows come from the store's record
+#' (`source_rows.parquet`, origin `"stored"`) or, for a store of a Xenium
+#' Parquet transcript file without that record, from applying the store's
+#' recorded filters to the file (origin `"replayed"`).
+#'
+#' @param store Directory of the input store, or the list that a dataset's
+#'   `$store()` returns.
+#' @param source_file The transcript file, when the rows have to be derived
+#'   and the file is no longer at the path the store recorded; its size must
+#'   be the recorded one.
+#' @param rows `FALSE` returns only the description of the source file, as
+#'   far as the store records it.
+#' @param num_threads Threads that read row groups when the rows are derived.
+#' @return A list: `in_store`, a logical vector with one entry per row of the
+#'   source file (`NULL` without rows); `source_file`, `source_name`,
+#'   `source_size`, `source_signature` and `n_source_rows` (`NA` when not
+#'   known), the source file; `n_molecules`, the store's number of
+#'   molecules; `origin` (`"stored"` or `"replayed"`) and `store_dir`.
+#' @export
+celladmix_read_input_store_source_rows <- function(store, source_file = NULL, rows = TRUE,
+                                                   num_threads = 1L) {
+  if (is.list(store)) {
+    store <- store$path
+  }
+  .Call(
+    "_cellAdmixCore_celladmix_read_input_store_source_rows",
+    normalizePath(as.character(store[[1]]), mustWork = FALSE),
+    if (is.null(source_file)) "" else as.character(source_file[[1]]),
+    isTRUE(rows),
+    max(1L, as.integer(num_threads[[1]])),
+    PACKAGE = "cellAdmixCore"
+  )
+}
+
 #' Write a Stored Correction as a Removal File
 #'
 #' A removal file is one Parquet file with the state of every row of the

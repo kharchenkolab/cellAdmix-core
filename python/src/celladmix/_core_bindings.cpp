@@ -198,6 +198,13 @@ py::dict input_manifest_to_dict(const celladmix::InputStoreManifest& manifest) {
   out["has_fov_id"] = manifest.has_fov_id;
   out["has_overlaps_nucleus"] = manifest.has_overlaps_nucleus;
   out["has_nucleus_distance"] = manifest.has_nucleus_distance;
+  // The file that holds the molecule rows of the source, and whether the
+  // store records which of its rows it holds (source_rows.parquet).
+  out["molecule_source_file"] = manifest.molecule_source_file;
+  out["molecule_source_size"] = manifest.molecule_source_size;
+  out["molecule_source_signature"] = manifest.molecule_source_signature;
+  out["n_source_rows"] = manifest.n_source_rows;
+  out["has_source_rows"] = manifest.has_source_rows;
   return out;
 }
 
@@ -961,6 +968,42 @@ PYBIND11_MODULE(_core, m) {
     out["state_digest"] = rows.state_digest;
     return out;
   };
+
+  m.def(
+      "read_input_store_source_rows",
+      [](const std::string& store_dir, const std::string& source_file, bool rows, int num_threads) {
+        celladmix::InputStoreSourceRowsOptions options;
+        options.source_file = source_file;
+        options.rows = rows;
+        options.num_threads = num_threads;
+        celladmix::InputStoreSourceRows result;
+        {
+          py::gil_scoped_release release;
+          result = celladmix::read_input_store_source_rows(store_dir, options);
+        }
+        py::dict out;
+        out["store_dir"] = result.store_dir;
+        out["source_file"] = result.source_file;
+        out["source_name"] = result.source_name;
+        out["source_size"] = result.source_size;
+        out["source_signature"] = result.source_signature;
+        out["n_source_rows"] = result.n_source_rows < 0 ? py::object(py::none()) : py::int_(result.n_source_rows);
+        out["n_molecules"] = result.n_molecules;
+        out["origin"] = result.origin;
+        if (rows) {
+          py::array_t<bool> flags(static_cast<py::ssize_t>(result.in_store.size()));
+          auto view = flags.mutable_unchecked<1>();
+          for (std::size_t i = 0; i < result.in_store.size(); ++i) view(static_cast<py::ssize_t>(i)) = result.in_store[i];
+          out["in_store"] = flags;
+        } else {
+          out["in_store"] = py::none();
+        }
+        return out;
+      },
+      py::arg("store_dir"),
+      py::arg("source_file") = std::string(),
+      py::arg("rows") = true,
+      py::arg("num_threads") = 1);
 
   m.def(
       "read_correction_source_rows",
