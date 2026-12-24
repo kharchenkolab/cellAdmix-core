@@ -685,7 +685,7 @@
 
 .celladmix_correct_run <- function(path, rules, out_dir, cell_types = NULL,
                                    rule_member = NULL, min_votes = 1L,
-                                   limit = NULL) {
+                                   limit = NULL, removal_file = TRUE) {
   .Call(
     "_cellAdmixCore_celladmix_correct_run",
     path,
@@ -695,11 +695,13 @@
     if (is.null(rule_member)) NULL else as.integer(rule_member),
     as.integer(min_votes),
     limit,
+    isTRUE(removal_file),
     PACKAGE = "cellAdmixCore"
   )
 }
 
-.celladmix_realize_run <- function(path, out_dir, cell_ids, genes, amounts, seed = 0L) {
+.celladmix_realize_run <- function(path, out_dir, cell_ids, genes, amounts, seed = 0L,
+                                   removal_file = TRUE) {
   .Call(
     "_cellAdmixCore_celladmix_realize_run",
     path,
@@ -708,6 +710,7 @@
     as.character(genes),
     as.numeric(amounts),
     as.numeric(seed),
+    isTRUE(removal_file),
     PACKAGE = "cellAdmixCore"
   )
 }

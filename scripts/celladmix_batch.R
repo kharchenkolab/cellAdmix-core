@@ -75,8 +75,9 @@ Scoring and correction:
   --targets A,B,C                      Restrict correction rules to target cell types
   --no-correct                         Score only; skip correction
   --correction-name NAME               Correction run name [<score>_clean]
-  --removal-file                       Write correction_removal.parquet: the state of every
-                                      row of the source molecule file under the correction
+  --no-removal-file                    Do not write the correction's removal file
+                                      (correction_removal.parquet in the corrected run: the
+                                      state of every row of the source molecule file)
   --ensemble N                         Ensemble member cap; 1 = single-fit [10]
   --vote X                             Ensemble vote threshold fraction [0.3]
   --max-cells-per-type-pair N          Pair summary cap for membrane/bridge [400]
@@ -108,7 +109,7 @@ Examples:
 parse_args <- function(args) {
   out <- list()
   i <- 1L
-  flags <- c("help", "verbose", "overwrite", "adjust-p", "no-correct", "removal-file",
+  flags <- c("help", "verbose", "overwrite", "adjust-p", "no-correct", "no-removal-file",
     "annotation-report", "auto-annotate", "report", "no-null", "keep-non-gene")
   while (i <= length(args)) {
     arg <- args[[i]]
@@ -624,6 +625,7 @@ score <- do.call(fit$score, c(list(method = score_method), score_args))
 rules <- score$rules(p_thresh = p_thresh, adjust_p = adjust_p, targets = targets)
 
 correction <- NULL
+removal_file <- NA_character_
 if (isTRUE(correct_enabled)) {
   if (!nrow(rules)) {
     warning("No correction rules were called; skipping correction")
@@ -636,15 +638,21 @@ if (isTRUE(correct_enabled)) {
       adjust_p = adjust_p,
       targets = targets,
       ensemble = ensemble,
-      vote = vote
+      vote = vote,
+      removal_file = !as_bool(opt("no_removal_file"), FALSE)
     )
     print(correction$summary())
-    if (as_bool(opt("removal_file"), FALSE)) {
-      removal <- correction$write_removal_file(
-        file.path(output_dir, "correction_removal.parquet"), num_threads = threads)
-      info(sprintf("Wrote %s: %s rows kept, %s removed, %s not seen by the correction",
-        removal$removal_file, format(removal$n_kept, scientific = FALSE),
+    # The removal file the correction wrote into its run, or why it wrote none.
+    if (isTRUE(correction$run$removal_file_written)) {
+      removal_file <- file.path(correction$run$path, "correction_removal.parquet")
+      removal <- celladmix_read_correction_source_rows(removal_file, states = FALSE)
+      info(sprintf("Removal file %s: %s rows kept, %s removed, %s not seen by the correction",
+        removal_file, format(removal$n_kept, scientific = FALSE),
         format(removal$n_removed, scientific = FALSE), format(removal$n_not_seen, scientific = FALSE)))
+    } else {
+      reason <- correction$run$removal_file_reason
+      info(sprintf("No removal file: %s",
+        if (is.null(reason) || !nzchar(reason)) "not recorded" else reason))
     }
   }
 }
@@ -671,6 +679,7 @@ summary <- list(
   n_rules = nrow(rules),
   corrected = !is.null(correction),
   correction_name = if (!is.null(correction)) correction$name else NA_character_,
+  removal_file = removal_file,
   threads = threads
 )
 write_json_flat(summary, file.path(output_dir, "batch_summary.json"))

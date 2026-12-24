@@ -392,13 +392,21 @@ instead. `correction.removed_source_rows()` (or
 source molecule file (the bundle's transcript file), where -1 also marks
 the rows that are not molecules of the input store, together with the size,
 content signature and number of rows of that file.
-`correction.write_removal_file(path)` (or
-`ca.write_correction_removal_file(run_path, path)`) writes these states as
-a removal file, one Parquet file that `ca.read_correction_source_rows`
-reads without the runs and the input store. This lets another tool read the
-cleaned molecules from the bundle, also on a machine that holds only the
-bundle and the removal file; [interface.md](interface.md) gives the
-definitions.
+The correction writes these states into its run's directory as a removal
+file, `correction_removal.parquet`: one Parquet file that
+`ca.read_correction_source_rows` reads without the runs and the input store.
+It is written when the input store records the rows of its source file, as
+stores built from a transcript file do; `correction.manifest` records
+whether it was written (`removal_file_written`) and, if not, why
+(`removal_file_reason`), and `correct(..., removal_file=False)` (or
+`model.realize(fit, removal_file=False)`) leaves it out. Given the directory
+of a corrected run, `ca.read_correction_source_rows` reads the states from
+this file when it matches the run, so a corrected run copied without its fit
+run and store still gives them. `correction.write_removal_file(path)` (or
+`ca.write_correction_removal_file(run_path, path)`) writes the same file to
+another path. This lets another tool read the cleaned molecules from the
+bundle, also on a machine that holds only the bundle and the removal file;
+[interface.md](interface.md) gives the definitions.
 
 ```python
 removal = correction.removed_molecules()

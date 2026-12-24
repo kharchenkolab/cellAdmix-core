@@ -42,17 +42,15 @@ With `--report`, auto-annotation also writes `annotation_report.html`.
 
 The output directory receives:
 
-- `batch_summary.json` and `batch_summary.csv`: run-level metadata;
+- `batch_summary.json` and `batch_summary.csv`: run-level metadata,
+  including `removal_file`, the path of the correction's removal file
+  (empty when none was written);
 - `fit_summary.csv`: compact fit metadata;
 - `factor_top_genes.csv`: top loading genes per factor;
 - `score_summary.csv`: factor/source/target score summaries;
 - `score_rules.csv`: factor/target correction rules;
 - `correction_summary.csv`: compact per-cell-type correction summary when
   correction is run;
-- `correction_removal.parquet`: the removal file of the correction when
-  `--removal-file` is supplied: the state of every row of the bundle's
-  transcript file (kept, removed, or not seen by the correction), readable
-  without the run store (see [interface.md](interface.md));
 - `report_minimal.html`: compact report when `--report` is supplied.
 
 For `--auto-annotate`, the output directory also receives:
@@ -68,7 +66,13 @@ receives `annotation_markers.csv` with one-vs-rest marker summaries for the
 annotated types.
 
 The fit, molecule labels, corrected run, and input-store caches are written
-under the same `output_dir` run-store layout used by the notebook API.
+under the same `output_dir` run-store layout used by the notebook API. The
+corrected run holds its removal file, `correction_removal.parquet`: the
+state of every row of the bundle's transcript file (kept, removed, or not
+seen by the correction), readable without the run store (see
+[interface.md](interface.md)). The log names its path, or the reason when
+none was written (the input store does not record the rows of its source
+file, or `--no-removal-file`).
 
 ## Common Options
 
@@ -93,7 +97,7 @@ Important options:
 - `--annotation-report`: write an annotation report even without the main
   batch report.
 - `--no-correct`: fit and score only.
-- `--removal-file`: write the removal file of the correction.
+- `--no-removal-file`: do not write the removal file of the correction.
 - `--report`: write a compact self-contained HTML report.
 
 ## Current Python Limitations

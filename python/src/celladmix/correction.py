@@ -196,6 +196,15 @@ def read_correction_source_rows(
     records of a delimited text file after the header, empty lines not
     counted).
 
+    Every correction writes its removal file, ``correction_removal.parquet``,
+    into the directory of its corrected run. For a corrected run, and when
+    none of ``parent_run``, ``input_store`` and ``source_file`` is given, the
+    states are read from that file when it records as many kept molecules as
+    the run holds and, when the runs and the store can be found, the same
+    ``correction_id`` as they give; otherwise they are read from the runs. A
+    corrected run copied without its fit run and store is thus read from its
+    file alone.
+
     Parameters
     ----------
     path
@@ -203,6 +212,7 @@ def read_correction_source_rows(
         file written by :func:`write_correction_removal_file`.
     parent_run, input_store
         As in :func:`read_correction_removal`; used for a corrected run.
+        Giving either reads the states from the runs.
     source_file
         The source molecule file, for an input store that does not record
         which rows it holds and whose file is no longer at the recorded path.
@@ -252,7 +262,9 @@ def write_correction_removal_file(
     and, in its metadata, the size, content signature and number of rows of
     the source file and the identity of the correction. It is read by
     :func:`read_correction_source_rows` without the runs and the input store,
-    so it can be carried to another machine in place of them.
+    so it can be carried to another machine in place of them. Every
+    correction writes this file into its corrected run's directory as
+    ``correction_removal.parquet``; this function writes it to another path.
 
     ``run_path`` is the directory of a corrected run (or a removal file to
     copy); the other arguments are those of
@@ -339,16 +351,19 @@ def removal_amounts(source, retain_induced=True):
             coo.data[ok].astype(float).tolist())
 
 
-def realize_correction(fit, model, *, name="generative", seed=0, retain_induced=True):
+def realize_correction(fit, model, *, name="generative", seed=0, retain_induced=True,
+                       removal_file=True):
     """A molecule-level correction from a fitted generative model: in every
     cell and gene the number of molecules the model removes (its fractional
     amount, rounded stochastically with ``seed``) is drawn at random from
     the cell's molecules of that gene, and the corrected store is written
     under the run as ``corrected/<name>`` by the native writer, in the
     layout of the factor-based cleanup. With ``retain_induced=False`` the
-    induced share is removed as well."""
+    induced share is removed as well. ``removal_file`` writes the corrected
+    run's removal file as :meth:`CellAdmixFit.correct` does."""
     cell_ids, genes, amounts = removal_amounts(model, retain_induced=retain_induced)
     out_dir = Path(fit.run_path) / "corrected" / name
-    result = _core.realize_run(str(fit.run_path), str(out_dir), cell_ids, genes, amounts, int(seed))
+    result = _core.realize_run(str(fit.run_path), str(out_dir), cell_ids, genes, amounts, int(seed),
+                               removal_file=bool(removal_file))
     result["realization"]["retained_induced"] = bool(retain_induced)
     return CellAdmixCorrection(str(out_dir), result, rules=None)

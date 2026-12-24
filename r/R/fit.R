@@ -194,7 +194,12 @@ CellAdmixFit <- R6::R6Class(
                        vote = 0.3, cap = NULL, cap_scale = 1, cap_seed = 0L,
                        position_check = FALSE, position_max_nuclear_ratio = 0.9,
                        position_min_relative_distance = 1.0,
-                       position_min_molecules = 2000L, ...) {
+                       position_min_molecules = 2000L, removal_file = TRUE, ...) {
+      # removal_file writes the corrected run's removal file
+      # (correction_removal.parquet: the state of every row of the source
+      # molecule file) into the run's directory; it is written when the
+      # input store records the rows of its source file, and the run's
+      # removal_file_written and removal_file_reason tell whether it was.
       # cap limits the removal in every cell and gene to a count-level
       # amount: a fitted generative model (audit$fit_generative()) or a list
       # with a genes x cells matrix `removed`. The vote still decides which
@@ -276,7 +281,8 @@ CellAdmixFit <- R6::R6Class(
           rules = rules,
           out_dir = out_dir,
           annotation = score_obj$annotation_vector(),
-          limit = limit
+          limit = limit,
+          removal_file = removal_file
         )
       } else {
         min_votes <- max(1L, as.integer(ceiling(vote * length(members))))
@@ -287,7 +293,8 @@ CellAdmixFit <- R6::R6Class(
           annotation = score_obj$annotation_vector(),
           rule_member = member_rules$member,
           min_votes = min_votes,
-          limit = limit
+          limit = limit,
+          removal_file = removal_file
         )
         rules$support <- .celladmix_rule_support(rules, member_rules$pair_sets)
         message(sprintf(

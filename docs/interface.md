@@ -313,6 +313,9 @@ rows <- celladmix_read_correction_source_rows("sample.removal.parquet")
 
 The functions accept the options of the C++ readers by name (`order`,
 `parent_run`, `input_store`, `source_file`, `states`, `num_threads`). The
-batch scripts write the removal file of their correction as
-`correction_removal.parquet` in the output directory when called with
-`--removal-file`.
+corrections that write a corrected run (`correct()` of a fit or a score,
+`realize()` of a generative model) take `removal_file` (`TRUE` in R, `True`
+in Python) and leave the run's removal file out when it is false. The batch
+scripts leave it out with `--no-removal-file`, and otherwise log the path of
+the file in the corrected run and record it as `removal_file` in
+`batch_summary.json`.

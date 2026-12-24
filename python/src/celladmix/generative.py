@@ -928,7 +928,7 @@ class GenerativeModel:
             self._exposure_cache = (exposure, types, pos)
         return self._exposure_cache
 
-    def realize(self, fit, name="generative", seed=0, retain_induced=True):
+    def realize(self, fit, name="generative", seed=0, retain_induced=True, removal_file=True):
         """A molecule-level correction: the model's removal in every cell
         and gene, rounded stochastically, drawn at random from the cell's
         molecules of that gene and written as a corrected store under the
@@ -936,11 +936,13 @@ class GenerativeModel:
         cleanup). ``fit`` is the NMF fit the audit was built from. Within
         one gene in one cell nothing tells a transferred molecule from an
         own one on stacked pairs, and position adds under a point of
-        precision on lateral ones, so the draw is random."""
+        precision on lateral ones, so the draw is random. ``removal_file``
+        writes the corrected run's removal file as
+        :meth:`CellAdmixFit.correct` does."""
         from .correction import realize_correction
 
         return realize_correction(fit, self, name=name, seed=seed,
-                                  retain_induced=retain_induced)
+                                  retain_induced=retain_induced, removal_file=removal_file)
 
     def __repr__(self):
         removed = float(self._removed.sum())

@@ -478,11 +478,20 @@ input store instead. `correction$removed_source_rows()` (or
 the source molecule file (the bundle's transcript file), where -1 also marks
 the rows that are not molecules of the input store, together with the size,
 content signature and number of rows of that file.
-`correction$write_removal_file(path)` (or
-`celladmix_write_correction_removal_file(run, path)`) writes these states as
-a removal file, one Parquet file that
+The correction writes these states into its run's directory as a removal
+file, `correction_removal.parquet`: one Parquet file that
 `celladmix_read_correction_source_rows()` reads without the runs and the
-input store. The same holds for a generative correction realized on the
+input store. It is written when the input store records the rows of its
+source file, as stores built from a transcript or molecule file do;
+`correction$run$removal_file_written` and
+`correction$run$removal_file_reason` tell whether it was written and, if
+not, why, and `correct(removal_file = FALSE)` leaves it out. Given the
+directory of a corrected run, `celladmix_read_correction_source_rows()`
+reads the states from this file when it matches the run, so a corrected run
+copied without its fit run and store still gives them.
+`correction$write_removal_file(path)` (or
+`celladmix_write_correction_removal_file(run, path)`) writes the same file
+to another path. The same holds for a generative correction realized on the
 molecules with `model$realize(fit)`. Another tool can use these readers to
 read the cleaned molecules from the bundle, also on a machine that holds
 only the bundle and the removal file; [interface.md](interface.md) gives the
@@ -600,9 +609,10 @@ Rscript scripts/celladmix_batch.R --input data --output out \
 
 `--score auto` uses membrane scoring when a membrane stain is discovered and
 falls back to bridge scoring otherwise. If no annotation is supplied, the script
-stops unless `--auto-annotate` is passed. With `--removal-file` the script
-writes the removal file of its correction as `correction_removal.parquet` in
-the output directory.
+stops unless `--auto-annotate` is passed. The correction's removal file is
+written into its corrected run as `correction_removal.parquet`; the script
+logs its path and records it as `removal_file` in `batch_summary.json`, and
+`--no-removal-file` leaves it out.
 
 Run:
 

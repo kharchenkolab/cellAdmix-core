@@ -33,5 +33,7 @@ source molecule file (column \code{state}: 1 kept, 0 removed, -1 not seen) and,
 in its metadata, the size, content signature and number of rows of the
 source file and the identity of the correction. It is read by
 \code{\link[=celladmix_read_correction_source_rows]{celladmix_read_correction_source_rows()}} without the runs and the input
-store, so it can be carried to another machine in place of them.
+store, so it can be carried to another machine in place of them. Every
+correction writes this file into its corrected run's directory as
+\code{correction_removal.parquet}; this function writes it to another path.
 }

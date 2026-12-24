@@ -165,6 +165,12 @@ py::dict manifest_to_dict(const celladmix::RunManifest& manifest) {
   } else {
     out["parent_run"] = py::none();
   }
+  if (manifest.run_type == "corrected") {
+    // Whether the run's removal file (correction_removal.parquet) was
+    // written with it, and otherwise why not.
+    out["removal_file_written"] = manifest.removal_file_written;
+    out["removal_file_reason"] = manifest.removal_file_reason;
+  }
   return out;
 }
 
@@ -1571,7 +1577,8 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<std::string>& limit_genes,
          const std::vector<double>& limit_amounts,
          double limit_scale,
-         unsigned int limit_seed) {
+         unsigned int limit_seed,
+         bool removal_file) {
         // Ensemble voting: each rule belongs to one member labeling (-1 =
         // the run's own labels); a molecule is removed when at least
         // min_votes member labelings remove it. Correction rules are
@@ -1593,6 +1600,8 @@ PYBIND11_MODULE(_core, m) {
         options.limit_amounts = limit_amounts;
         options.limit_scale = limit_scale;
         options.limit_seed = limit_seed;
+        // The removal file of the corrected run, written into out_dir.
+        options.removal_file = removal_file;
 
         celladmix::RunCorrectionResult result;
         {
@@ -1631,7 +1640,8 @@ PYBIND11_MODULE(_core, m) {
       py::arg("limit_genes") = std::vector<std::string>{},
       py::arg("limit_amounts") = std::vector<double>{},
       py::arg("limit_scale") = 1.0,
-      py::arg("limit_seed") = 0u);
+      py::arg("limit_seed") = 0u,
+      py::arg("removal_file") = true);
 
   m.def(
       "realize_run",
@@ -1640,14 +1650,15 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<std::string>& cell_ids,
          const std::vector<std::string>& genes,
          const std::vector<double>& amounts,
-         unsigned int seed) {
+         unsigned int seed,
+         bool removal_file) {
         auto run_data = celladmix::load_run_data(run_path);
         const celladmix::CountRemoval removal{cell_ids, genes, amounts};
         auto drawn = celladmix::draw_removal(run_data.transcripts, removal, seed);
         celladmix::RunManifest manifest;
         {
           py::gil_scoped_release release;
-          manifest = celladmix::write_corrected_run(out_dir, run_path, run_data, drawn.keep_mask);
+          manifest = celladmix::write_corrected_run(out_dir, run_path, run_data, drawn.keep_mask, removal_file);
         }
         auto out = manifest_to_dict(manifest);
         out["n_removed"] = drawn.removed;
@@ -1665,7 +1676,8 @@ PYBIND11_MODULE(_core, m) {
       py::arg("cell_ids"),
       py::arg("genes"),
       py::arg("amounts"),
-      py::arg("seed") = 0u);
+      py::arg("seed") = 0u,
+      py::arg("removal_file") = true);
 
   m.def(
       "ensemble_prepare",

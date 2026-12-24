@@ -42,7 +42,9 @@ test_that("the molecules a stored correction removed are read in input order", {
 
   # The same states by row of the bundle's transcript file: the mock bundle
   # holds only molecules of genes in cells, so every row is in the store.
-  rows <- corr$removed_source_rows()
+  # The parent run given: the states are read from the runs, not from the
+  # run's removal file.
+  rows <- corr$removed_source_rows(parent_run = fit$run$path)
   expect_identical(rows$state, removal$state)
   expect_equal(rows$n_source_rows, nrow(input))
   expect_equal(rows$n_removed, removal$n_removed)
@@ -51,7 +53,8 @@ test_that("the molecules a stored correction removed are read in input order", {
   expect_identical(rows$source_rows_origin, "stored")
   expect_identical(rows$source_name, "transcripts.csv.gz")
   expect_equal(rows$source_size, file.size(file.path(td, "transcripts.csv.gz")))
-  described <- celladmix_read_correction_source_rows(corr$run$path, states = FALSE)
+  described <- celladmix_read_correction_source_rows(corr$run$path, states = FALSE,
+    parent_run = fit$run$path)
   expect_null(described$state)
   expect_true(is.na(described$n_kept))
   expect_identical(described$correction_id, rows$correction_id)
@@ -69,6 +72,57 @@ test_that("the molecules a stored correction removed are read in input order", {
     expect_identical(from_file[[key]], rows[[key]])
   }
   expect_error(celladmix_read_correction_source_rows(fit$run$path), "not a corrected run")
+
+  # The correction wrote the removal file into its run; without options the
+  # reader answers from it, with the states the runs give.
+  own_file <- file.path(corr$run$path, "correction_removal.parquet")
+  expect_true(file.exists(own_file))
+  expect_true(corr$run$removal_file_written)
+  expect_identical(corr$run$removal_file_reason, "")
+  own <- corr$removed_source_rows()
+  expect_identical(own$origin, "file")
+  expect_identical(own$state, rows$state)
+  expect_identical(own$correction_id, rows$correction_id)
+
+  # Switched off: no file, and the file of the earlier correction of the
+  # same name is removed.
+  off <- suppressWarnings(fit$correct(score, rules = rules, ensemble = 1, name = "removal_reader",
+    removal_file = FALSE))
+  expect_false(file.exists(own_file))
+  expect_false(off$run$removal_file_written)
+  expect_identical(off$run$removal_file_reason, "not requested")
+  expect_identical(celladmix_read_correction_source_rows(off$run$path)$origin, "runs")
+  corr <- suppressWarnings(fit$correct(score, rules = rules, ensemble = 1, name = "removal_reader"))
+  expect_true(file.exists(own_file))
+
+  # A corrected run copied alone reads its states from its file.
+  alone_root <- tempfile("celladmix_removal_alone_")
+  dir.create(alone_root)
+  file.copy(corr$run$path, alone_root, recursive = TRUE)
+  alone <- file.path(alone_root, basename(corr$run$path))
+  run_json <- readLines(file.path(alone, "run.json"))
+  run_json <- sub('"parent_run": ".*"', '"parent_run": "/nonexistent/fit"', run_json)
+  writeLines(run_json, file.path(alone, "run.json"))
+  alone_rows <- celladmix_read_correction_source_rows(alone)
+  expect_identical(alone_rows$origin, "file")
+  expect_identical(alone_rows$state, rows$state)
+
+  # The file of another correction (a different number of kept molecules)
+  # is ignored: the runs answer.
+  other <- suppressWarnings(fit$correct(score, ensemble = 1, name = "removal_other",
+    rules = data.frame(factor = c(1L, 2L, 1L, 2L),
+      target_cell_type = c("fibroblast", "fibroblast", "malignant", "malignant"),
+      source_cell_type = c("malignant", "malignant", "fibroblast", "fibroblast"),
+      stringsAsFactors = FALSE)))
+  other_file <- file.path(other$run$path, "correction_removal.parquet")
+  expect_false(identical(celladmix_read_correction_source_rows(other_file)$n_kept, rows$n_kept))
+  copy <- file.path(fit$run$paths$corrected_dir, "removal_copy")
+  dir.create(copy)
+  file.copy(list.files(corr$run$path, full.names = TRUE), copy, recursive = TRUE)
+  file.copy(other_file, file.path(copy, "correction_removal.parquet"), overwrite = TRUE)
+  mismatched <- celladmix_read_correction_source_rows(copy)
+  expect_identical(mismatched$origin, "runs")
+  expect_identical(mismatched$state, rows$state)
 
   by_store <- celladmix_read_correction_removal(corr$run$path, order = "store")
   expect_identical(sort(by_store$state), sort(removal$state))

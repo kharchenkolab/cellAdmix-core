@@ -18,7 +18,7 @@ celladmix_read_correction_source_rows(
 removal file written by \code{\link[=celladmix_write_correction_removal_file]{celladmix_write_correction_removal_file()}}.}
 
 \item{parent_run, input_store}{As in \code{\link[=celladmix_read_correction_removal]{celladmix_read_correction_removal()}};
-used for a corrected run.}
+used for a corrected run. Giving either reads the states from the runs.}
 
 \item{source_file}{The source molecule file, for an input store that does
 not record which rows it holds and whose file is no longer at the
@@ -53,4 +53,14 @@ reads the source file itself uses the states to drop the removed
 molecules. Rows are counted from zero in file order (the rows of a Parquet
 file; the records of a delimited text file after the header, empty lines
 not counted); entry \code{i} of \code{state} belongs to row \code{i - 1}.
+}
+\details{
+Every correction writes its removal file, \code{correction_removal.parquet},
+into the directory of its corrected run. For a corrected run, and when
+none of \code{parent_run}, \code{input_store} and \code{source_file} is given, the states
+are read from that file when it records as many kept molecules as the run
+holds and, when the runs and the store can be found, the same
+\code{correction_id} as they give; otherwise they are read from the runs. A
+corrected run copied without its fit run and store is thus read from its
+file alone.
 }

@@ -61,10 +61,19 @@ celladmix_read_correction_removal <- function(run, order = c("input", "store"),
 #' file; the records of a delimited text file after the header, empty lines
 #' not counted); entry `i` of `state` belongs to row `i - 1`.
 #'
+#' Every correction writes its removal file, `correction_removal.parquet`,
+#' into the directory of its corrected run. For a corrected run, and when
+#' none of `parent_run`, `input_store` and `source_file` is given, the states
+#' are read from that file when it records as many kept molecules as the run
+#' holds and, when the runs and the store can be found, the same
+#' `correction_id` as they give; otherwise they are read from the runs. A
+#' corrected run copied without its fit run and store is thus read from its
+#' file alone.
+#'
 #' @param run Directory of a corrected run, a `CellAdmixCorrection`, or a
 #'   removal file written by [celladmix_write_correction_removal_file()].
 #' @param parent_run,input_store As in [celladmix_read_correction_removal()];
-#'   used for a corrected run.
+#'   used for a corrected run. Giving either reads the states from the runs.
 #' @param source_file The source molecule file, for an input store that does
 #'   not record which rows it holds and whose file is no longer at the
 #'   recorded path. The rows are then derived by applying the store's
@@ -111,7 +120,9 @@ celladmix_read_correction_source_rows <- function(run, parent_run = NULL, input_
 #' in its metadata, the size, content signature and number of rows of the
 #' source file and the identity of the correction. It is read by
 #' [celladmix_read_correction_source_rows()] without the runs and the input
-#' store, so it can be carried to another machine in place of them.
+#' store, so it can be carried to another machine in place of them. Every
+#' correction writes this file into its corrected run's directory as
+#' `correction_removal.parquet`; this function writes it to another path.
 #'
 #' @param run Directory of a corrected run, a `CellAdmixCorrection`, or a
 #'   removal file to copy.
@@ -3219,6 +3230,9 @@ celladmix_plot_coherence_heatmap <- function(
 #'   and `seed`: the removal in every cell and gene is capped at `scale`
 #'   times the amount (rounded stochastically), the molecules with the
 #'   fewest votes restored first.
+#' @param removal_file Write the corrected run's removal file
+#'   (`correction_removal.parquet`) into `out_dir`; `FALSE` removes an
+#'   existing one.
 #'
 #' @return A `celladmix_correction_run` object.
 #' @keywords internal
@@ -3232,7 +3246,8 @@ celladmix_correct <- function(
     cell_id_col = "cell_id",
     rule_member = NULL,
     min_votes = 1L,
-    limit = NULL
+    limit = NULL,
+    removal_file = TRUE
   ) {
   if (!inherits(run, "celladmix_run")) {
     stop("celladmix_correct() expects a celladmix_run")
@@ -3246,7 +3261,8 @@ celladmix_correct <- function(
   out_dir <- out_dir %||% file.path(run$paths$corrected_dir, paste0("corrected_", format(Sys.time(), "%Y%m%d_%H%M%S")))
   .celladmix_make_run_object(
     .celladmix_correct_run(run$path, rules, out_dir = out_dir, cell_types = cell_types,
-      rule_member = rule_member, min_votes = min_votes, limit = limit),
+      rule_member = rule_member, min_votes = min_votes, limit = limit,
+      removal_file = removal_file),
     class = "celladmix_correction_run"
   )
 }

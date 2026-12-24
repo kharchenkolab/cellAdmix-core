@@ -128,6 +128,7 @@ class CellAdmixScore:
         position_max_nuclear_ratio: float = 0.9,
         position_min_relative_distance: float = 1.0,
         position_min_molecules: int = 2000,
+        removal_file: bool = True,
     ):
         """Apply score-derived correction rules to the parent fit.
 
@@ -154,6 +155,9 @@ class CellAdmixScore:
         the check is applied to the rules derived here and to every
         ensemble member's rules, each with the positions of that member's
         own labels.
+
+        ``removal_file`` writes the corrected run's removal file
+        (``correction_removal.parquet``) as in :meth:`CellAdmixFit.correct`.
         """
         import math
 
@@ -214,7 +218,8 @@ class CellAdmixScore:
         limit = removal_amounts(cap) if cap is not None else None
         if member_rules is None:
             correction = self.fit.correct(rules, name=name, limit=limit,
-                                          limit_scale=cap_scale, limit_seed=cap_seed)
+                                          limit_scale=cap_scale, limit_seed=cap_seed,
+                                          removal_file=removal_file)
             if cap is not None:
                 print(f"Capped at the count-level amount: {correction.manifest['cap']['restored']:,} "
                       f"molecules restored ({correction.manifest['n_removed']:,} removed).")
@@ -229,6 +234,7 @@ class CellAdmixScore:
             limit=limit,
             limit_scale=cap_scale,
             limit_seed=cap_seed,
+            removal_file=removal_file,
         )
         rules = rules.copy()
         rules["support"] = _rule_support(rules, member_rules["pair_sets"])

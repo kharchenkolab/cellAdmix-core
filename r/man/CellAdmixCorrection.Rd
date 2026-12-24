@@ -12,6 +12,11 @@ cell-state diagnostics, the molecules of the input the correction
 removed (\verb{$removed_molecules()}, see \code{\link[=celladmix_read_correction_removal]{celladmix_read_correction_removal()}}),
 the same by row of the source molecule file (\verb{$removed_source_rows()}, see
 \code{\link[=celladmix_read_correction_source_rows]{celladmix_read_correction_source_rows()}}), and the removal file that
-carries those states without the runs (\verb{$write_removal_file(path)}, see
+carries those states without the runs. The correction writes that file
+into its run's directory as \code{correction_removal.parquet} (unless corrected
+with \code{removal_file = FALSE}) when the input store records the rows of its
+source file; \verb{$run$removal_file_written} and \verb{$run$removal_file_reason}
+tell whether it was written and, if not, why. \verb{$write_removal_file(path)}
+writes it to another path (see
 \code{\link[=celladmix_write_correction_removal_file]{celladmix_write_correction_removal_file()}}).
 }

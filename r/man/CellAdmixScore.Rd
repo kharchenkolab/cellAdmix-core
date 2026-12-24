@@ -20,5 +20,6 @@ when their mean distance from the cell centroid, relative to the mean
 distance of all molecules of the same cell, is at most
 \code{position_min_relative_distance} (1.0; \code{not_at_edge}). \code{correct()} takes
 the same options and applies the check to every ensemble member with
-that member's own labels.
+that member's own labels; its \code{removal_file} (\code{TRUE}) writes the corrected
+run's removal file (see \link{CellAdmixCorrection}).
 }

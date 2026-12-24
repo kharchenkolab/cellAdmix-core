@@ -110,9 +110,9 @@ Notes:
     score.add_argument("--targets", help="Comma-separated target cell types")
     score.add_argument("--no-correct", action="store_true")
     score.add_argument("--correction-name")
-    score.add_argument("--removal-file", action="store_true",
-                       help="Write correction_removal.parquet: the state of every row of the source "
-                            "molecule file under the correction")
+    score.add_argument("--no-removal-file", action="store_true",
+                       help="Do not write the correction's removal file (correction_removal.parquet in "
+                            "the corrected run: the state of every row of the source molecule file)")
     score.add_argument("--ensemble", type=int, default=10,
                        help="Ensemble member cap; 1 = single-fit correction")
     score.add_argument("--vote", type=float, default=0.3,
@@ -338,6 +338,7 @@ def fit_summary(
     score_name: str | None = None,
     n_rules: int | None = None,
     corrected: bool = False,
+    removal_file: str | None = None,
 ) -> dict:
     options = fit.manifest.get("pipeline_options", {}) or {}
     diagnostics = fit.manifest.get("nmf_diagnostics", {}) or {}
@@ -357,8 +358,25 @@ def fit_summary(
         "score_name": score_name,
         "n_rules": n_rules,
         "corrected": bool(corrected),
+        "removal_file": removal_file,
         "threads": int(args.threads),
     }
+
+
+def report_removal_file(correction) -> str | None:
+    """Log the removal file the correction wrote into its run, or why it
+    wrote none, and return the file's path (None without a file)."""
+    from celladmix import read_correction_source_rows
+
+    manifest = correction.manifest
+    if not manifest.get("removal_file_written"):
+        log(f"No removal file: {manifest.get('removal_file_reason') or 'not recorded'}")
+        return None
+    path = Path(correction.run_path) / "correction_removal.parquet"
+    described = read_correction_source_rows(path, states=False)
+    log(f"Removal file {path}: {described['n_kept']} rows kept, {described['n_removed']} removed, "
+        f"{described['n_not_seen']} not seen by the correction")
+    return str(path)
 
 
 def write_outputs(output_dir: Path, fit, score, rules: pd.DataFrame, correction, top_genes: pd.DataFrame, summary: dict) -> None:
@@ -658,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
     targets = csv_list(args.targets)
     rules = score.rules(p_thresh=args.p_thresh, adjust_p=args.adjust_p, targets=targets)
     correction = None
+    removal_file = None
     if not args.no_correct:
         if rules.empty:
             log("No correction rules were called; skipping correction")
@@ -666,13 +685,10 @@ def main(argv: list[str] | None = None) -> int:
             log("Applying correction rules")
             correction = score.correct(
                 rules=rules, name=correction_name,
-                ensemble=args.ensemble, vote=args.vote)
+                ensemble=args.ensemble, vote=args.vote,
+                removal_file=not args.no_removal_file)
             print(correction.summary())
-            if args.removal_file:
-                removal = correction.write_removal_file(
-                    output_dir / "correction_removal.parquet", num_threads=args.threads)
-                log(f"Wrote {removal['removal_file']}: {removal['n_kept']} rows kept, "
-                    f"{removal['n_removed']} removed, {removal['n_not_seen']} not seen by the correction")
+            removal_file = report_removal_file(correction)
 
     top_genes = factor_top_genes(fit, args.top_genes)
     summary = fit_summary(
@@ -682,6 +698,7 @@ def main(argv: list[str] | None = None) -> int:
         score_name=score_name,
         n_rules=len(rules),
         corrected=correction is not None,
+        removal_file=removal_file,
     )
     write_outputs(output_dir, fit, score, rules, correction, top_genes, summary)
 

@@ -1863,7 +1863,7 @@ List run_manifest_to_r(const celladmix::RunManifest& manifest) {
       _["stable_factor_count"] = manifest.nmf_diagnostics.stable_factor_count,
       _["stability_threshold"] = manifest.nmf_diagnostics.stability_threshold);
 
-  return List::create(
+  List out = List::create(
       _["path"] = manifest.paths.root_dir,
       _["run_type"] = manifest.run_type,
       _["package_version"] = manifest.package_version,
@@ -1912,6 +1912,13 @@ List run_manifest_to_r(const celladmix::RunManifest& manifest) {
       _["has_nucleus_id"] = manifest.has_nucleus_id,
       _["has_overlaps_nucleus"] = manifest.has_overlaps_nucleus,
       _["has_nucleus_distance"] = manifest.has_nucleus_distance);
+  if (manifest.run_type == "corrected") {
+    // Whether the run's removal file (correction_removal.parquet) was
+    // written with it, and otherwise why not.
+    out["removal_file_written"] = manifest.removal_file_written;
+    out["removal_file_reason"] = manifest.removal_file_reason;
+  }
+  return out;
 }
 
 // Notices on the reuse or rebuild of an existing input store, shown as R
@@ -5749,7 +5756,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     SEXP cell_types_sexp,
     SEXP rule_member_sexp,
     SEXP min_votes_sexp,
-    SEXP limit_sexp) {
+    SEXP limit_sexp,
+    SEXP removal_file_sexp) {
   try {
     const DataFrame rules = as<DataFrame>(rules_sexp);
     if (!rules.containsElementNamed("factor") || !rules.containsElementNamed("target_cell_type")) {
@@ -5820,6 +5828,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
       limit_seed = static_cast<unsigned int>(as<double>(lim["seed"]));
       options.limit_seed = limit_seed;
     }
+    // The removal file of the corrected run, written into out_dir.
+    options.removal_file = Rf_isNull(removal_file_sexp) ? true : as<bool>(removal_file_sexp);
 
     const auto result = celladmix::correct_run(
         as<std::string>(path_sexp),
@@ -5877,7 +5887,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_realize_run(
     SEXP cell_ids_sexp,
     SEXP genes_sexp,
     SEXP amounts_sexp,
-    SEXP seed_sexp) {
+    SEXP seed_sexp,
+    SEXP removal_file_sexp) {
   try {
     auto run_data = celladmix::load_run_data(as<std::string>(path_sexp));
     const celladmix::CountRemoval removal{
@@ -5886,8 +5897,9 @@ extern "C" SEXP _cellAdmixCore_celladmix_realize_run(
         as<std::vector<double>>(amounts_sexp)};
     const unsigned int seed = static_cast<unsigned int>(as<double>(seed_sexp));
     auto drawn = celladmix::draw_removal(run_data.transcripts, removal, seed);
+    const bool removal_file = Rf_isNull(removal_file_sexp) ? true : as<bool>(removal_file_sexp);
     const auto manifest = celladmix::write_corrected_run(
-        as<std::string>(out_dir_sexp), as<std::string>(path_sexp), run_data, drawn.keep_mask);
+        as<std::string>(out_dir_sexp), as<std::string>(path_sexp), run_data, drawn.keep_mask, removal_file);
     auto out = run_manifest_to_r(manifest);
     out["h"] = load_factor_matrix_from_run(manifest);
     out["genes"] = manifest.genes;

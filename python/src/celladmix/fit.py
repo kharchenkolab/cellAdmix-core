@@ -339,7 +339,8 @@ class CellAdmixFit:
 
     def correct(self, rules: pd.DataFrame, *, name: str = "clean",
                 rule_members=None, min_votes: int = 1, limit=None,
-                limit_scale: float = 1.0, limit_seed: int = 0):
+                limit_scale: float = 1.0, limit_seed: int = 0,
+                removal_file: bool = True):
         """Remove molecules matching factor/target-cell-type correction rules.
 
         With ``rule_members``, each rule row votes with the labeling of one
@@ -349,18 +350,28 @@ class CellAdmixFit:
         ``correction.removal_amounts`` returns) caps the removal in every
         cell and gene at ``limit_scale`` times the amount, restoring the
         molecules with the fewest votes first.
+
+        With ``removal_file`` (the default) the corrected run also holds its
+        removal file, ``correction_removal.parquet``: the state of every row
+        of the source molecule file (see :func:`read_correction_source_rows`).
+        It is written when the input store records the rows of its source
+        file; the run's manifest records whether it was written
+        (``removal_file_written``) and otherwise why not
+        (``removal_file_reason``).
         """
         if rules.empty:
             raise ValueError("rules table is empty")
         manifest = self._correct_run(rules, name=name, rule_members=rule_members, min_votes=min_votes,
-                                     limit=limit, limit_scale=limit_scale, limit_seed=limit_seed)
+                                     limit=limit, limit_scale=limit_scale, limit_seed=limit_seed,
+                                     removal_file=removal_file)
         return self._make_correction(name, manifest, rules)
 
     def _correct_run(self, rules: pd.DataFrame, *, name: str, rule_members=None,
                      min_votes: int = 1, limit=None, limit_scale: float = 1.0,
-                     limit_seed: int = 0) -> dict:
+                     limit_seed: int = 0, removal_file: bool = True) -> dict:
         """Write the corrected run and return its manifest; an empty rule
-        table writes the run unchanged. ``limit`` caps the removal as in
+        table writes the run unchanged. ``limit`` caps the removal and
+        ``removal_file`` writes the run's removal file as in
         :meth:`correct`."""
         cell_ids, labels = annotation_vectors(self.dataset.annotation)
         return _core.correct_run(
@@ -377,6 +388,7 @@ class CellAdmixFit:
             limit_amounts=list(limit[2]) if limit is not None else [],
             limit_scale=float(limit_scale),
             limit_seed=int(limit_seed),
+            removal_file=bool(removal_file),
         )
 
     def _make_correction(self, name: str, manifest: dict, rules: pd.DataFrame):

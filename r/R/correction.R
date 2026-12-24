@@ -56,7 +56,12 @@
 #' removed (`$removed_molecules()`, see [celladmix_read_correction_removal()]),
 #' the same by row of the source molecule file (`$removed_source_rows()`, see
 #' [celladmix_read_correction_source_rows()]), and the removal file that
-#' carries those states without the runs (`$write_removal_file(path)`, see
+#' carries those states without the runs. The correction writes that file
+#' into its run's directory as `correction_removal.parquet` (unless corrected
+#' with `removal_file = FALSE`) when the input store records the rows of its
+#' source file; `$run$removal_file_written` and `$run$removal_file_reason`
+#' tell whether it was written and, if not, why. `$write_removal_file(path)`
+#' writes it to another path (see
 #' [celladmix_write_correction_removal_file()]).
 #'
 #' @export

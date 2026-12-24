@@ -14,7 +14,8 @@
 #' distance of all molecules of the same cell, is at most
 #' `position_min_relative_distance` (1.0; `not_at_edge`). `correct()` takes
 #' the same options and applies the check to every ensemble member with
-#' that member's own labels.
+#' that member's own labels; its `removal_file` (`TRUE`) writes the corrected
+#' run's removal file (see [CellAdmixCorrection]).
 #' @export
 CellAdmixScore <- R6::R6Class(
   "CellAdmixScore",
@@ -188,7 +189,7 @@ CellAdmixScore <- R6::R6Class(
                        vote = 0.3, position_check = FALSE,
                        position_max_nuclear_ratio = 0.9,
                        position_min_relative_distance = 1.0,
-                       position_min_molecules = 2000L, ...) {
+                       position_min_molecules = 2000L, removal_file = TRUE, ...) {
       self$fit$correct(
         self,
         name = name,
@@ -202,6 +203,7 @@ CellAdmixScore <- R6::R6Class(
         position_max_nuclear_ratio = position_max_nuclear_ratio,
         position_min_relative_distance = position_min_relative_distance,
         position_min_molecules = position_min_molecules,
+        removal_file = removal_file,
         ...
       )
     }

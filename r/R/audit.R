@@ -2060,7 +2060,8 @@ CellAdmixGenerativeModel <- R6::R6Class(
       model
     },
 
-    realize = function(fit, name = "generative", seed = 0L, retain_induced = TRUE) {
+    realize = function(fit, name = "generative", seed = 0L, retain_induced = TRUE,
+                       removal_file = TRUE) {
       # A molecule-level correction: the model's removal in every cell and
       # gene, rounded stochastically, drawn at random from the cell's
       # molecules of that gene and written as a corrected store under the
@@ -2068,13 +2069,14 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # by the native writer. fit is the NMF fit the audit was built from.
       # Within one gene in one cell nothing tells a transferred molecule
       # from an own one on stacked pairs, and position adds under a point
-      # of precision on lateral ones, so the draw is random.
+      # of precision on lateral ones, so the draw is random. removal_file
+      # writes the corrected run's removal file as a fit's $correct() does.
       amounts <- .celladmix_removal_amounts(self, retain_induced = retain_induced)
       name <- .celladmix_clean_name(name, "correction")
       out_dir <- file.path(fit$run$paths$corrected_dir, name)
       run <- .celladmix_make_run_object(
         .celladmix_realize_run(fit$run$path, out_dir, amounts$cell_ids,
-          amounts$genes, amounts$amounts, seed),
+          amounts$genes, amounts$amounts, seed, removal_file = removal_file),
         class = "celladmix_correction_run")
       CellAdmixCorrection$new(name, fit, NULL, run,
         params = list(realization = TRUE, seed = seed, retain_induced = retain_induced))
