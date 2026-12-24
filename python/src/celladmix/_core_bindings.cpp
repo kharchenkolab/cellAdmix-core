@@ -1956,7 +1956,7 @@ PYBIND11_MODULE(_core, m) {
         {
           py::gil_scoped_release release;
           celladmix::CellCountMatrix counts;
-          counts.indptr = indptr;
+          counts.indptr.assign(indptr.begin(), indptr.end());
           counts.indices = indices;
           counts.values = values;
           counts.genes = genes;
@@ -1965,11 +1965,11 @@ PYBIND11_MODULE(_core, m) {
           counts.detected_genes.resize(cells.size(), 0);
           for (std::size_t c = 0; c + 1 < counts.indptr.size(); ++c) {
             double total = 0.0;
-            for (int p = counts.indptr[c]; p < counts.indptr[c + 1]; ++p) {
+            for (std::int64_t p = counts.indptr[c]; p < counts.indptr[c + 1]; ++p) {
               total += counts.values[static_cast<std::size_t>(p)];
             }
             counts.transcript_counts[c] = static_cast<int>(total);
-            counts.detected_genes[c] = counts.indptr[c + 1] - counts.indptr[c];
+            counts.detected_genes[c] = static_cast<int>(counts.indptr[c + 1] - counts.indptr[c]);
           }
           counts.crop_ids.assign(cells.size(), "");
           counts.cells.centroid_x.assign(cells.size(), 0.0);

@@ -191,8 +191,9 @@ CompressedTrainingNcv compact_training_ncv(const SparseRowMatrix& x) {
       std::move(kept_cols)};
 }
 
-std::vector<int> subset_int_vector(const std::vector<int>& values, const std::vector<int>& keep) {
-  std::vector<int> out;
+template <class T>
+std::vector<T> subset_vector(const std::vector<T>& values, const std::vector<int>& keep) {
+  std::vector<T> out;
   out.reserve(keep.size());
   for (const int index : keep) {
     out.push_back(values[static_cast<std::size_t>(index)]);
@@ -200,9 +201,12 @@ std::vector<int> subset_int_vector(const std::vector<int>& values, const std::ve
   return out;
 }
 
+// Capacities are molecule counts and may exceed 32 bits (all molecules of a
+// cell type of a large section); the budget and the allocation are bounded
+// by the number of training rows.
 std::vector<int> weighted_capacity_allocation(
     const std::vector<double>& weights,
-    const std::vector<int>& capacities,
+    const std::vector<std::int64_t>& capacities,
     int budget,
     std::mt19937& rng) {
   std::vector<int> allocation(weights.size(), 0);
@@ -222,11 +226,12 @@ std::vector<int> weighted_capacity_allocation(
     std::vector<double> fractional(weights.size(), 0.0);
     int assigned = 0;
     for (const auto idx : active) {
-      const int remaining_capacity = capacities[idx] - allocation[idx];
+      const std::int64_t remaining_capacity = capacities[idx] - allocation[idx];
       if (remaining_capacity <= 0) continue;
       const double expected =
           static_cast<double>(remaining) * std::max(weights[idx], 0.0) / total_weight;
-      const int add = std::min(remaining_capacity, static_cast<int>(std::floor(expected)));
+      const int add = static_cast<int>(
+          std::min<std::int64_t>(remaining_capacity, static_cast<std::int64_t>(std::floor(expected))));
       allocation[idx] += add;
       assigned += add;
       fractional[idx] = expected - std::floor(expected);
@@ -278,8 +283,12 @@ std::vector<std::string> infer_training_cell_strata(
   return out;
 }
 
+// Rows of the input store's molecule table are 64-bit numbers throughout the
+// fit: a store may hold more than 2^31 molecules.
+using StoreRow = std::int64_t;
+
 struct TrainingSelection {
-  std::vector<int> global_rows;
+  std::vector<StoreRow> global_rows;
   std::vector<int> cell_indices;
 };
 
@@ -287,7 +296,7 @@ struct StoreFitScope {
   CellCountMatrix counts;
   std::vector<int> global_cell_by_local;
   std::vector<int> local_cell_by_global;
-  std::vector<std::vector<int>> crop_rows_by_cell;
+  std::vector<std::vector<StoreRow>> crop_rows_by_cell;
   std::size_t n_molecules = 0;
 };
 
@@ -302,9 +311,16 @@ void append_cell_metadata(CellTable& out, const CellTable& source, int cell) {
   if (!source.fov_ids.empty()) out.fov_ids.push_back(source.fov_ids[idx]);
 }
 
+// The scope of a fit of the whole store: the cells, genes and per-cell totals
+// of the store's count matrix. Its cell-gene entries are not copied; the fit
+// reads the genes in use from the store's matrix.
 StoreFitScope build_full_fit_scope(const CellCountMatrix& counts) {
   StoreFitScope scope;
-  scope.counts = counts;
+  scope.counts.cells = counts.cells;
+  scope.counts.genes = counts.genes;
+  scope.counts.transcript_counts = counts.transcript_counts;
+  scope.counts.detected_genes = counts.detected_genes;
+  scope.counts.crop_ids = counts.crop_ids;
   scope.global_cell_by_local.resize(counts.cells.size());
   std::iota(scope.global_cell_by_local.begin(), scope.global_cell_by_local.end(), 0);
   scope.local_cell_by_global.resize(counts.cells.size());
@@ -378,7 +394,7 @@ StoreFitScope build_crop_fit_scope(
       }
       const int local_cell = ensure_local_cell(block.cell_idx[row]);
       const auto local_idx = static_cast<std::size_t>(local_cell);
-      scope.crop_rows_by_cell[local_idx].push_back(static_cast<int>(block.row_index[row]));
+      scope.crop_rows_by_cell[local_idx].push_back(block.row_index[row]);
       scope.counts.transcript_counts[local_idx] += 1;
       gene_counts_by_cell[local_idx][block.gene_idx[row]] += 1;
       scope.n_molecules += 1;
@@ -396,7 +412,7 @@ StoreFitScope build_crop_fit_scope(
       scope.counts.indices.push_back(entry.first);
       scope.counts.values.push_back(static_cast<double>(entry.second));
     }
-    scope.counts.indptr.push_back(static_cast<int>(scope.counts.indices.size()));
+    scope.counts.indptr.push_back(static_cast<std::int64_t>(scope.counts.indices.size()));
   }
   return scope;
 }
@@ -494,12 +510,15 @@ TrainingSelection sample_training_queries_from_offsets(
   std::vector<int> eligible_cells;
   for (std::size_t cell = 0; cell < offsets.size(); ++cell) {
     const auto& offset = offsets[cell];
-    const int size = offset.start < 0 || offset.end <= offset.start
+    const std::int64_t size = offset.start < 0 || offset.end <= offset.start
         ? 0
-        : static_cast<int>(offset.end - offset.start);
+        : offset.end - offset.start;
     if (size <= 0) continue;
+    if (size > std::numeric_limits<int>::max()) {
+      throw std::runtime_error("a cell of the input store holds more than 2^31 - 1 molecules");
+    }
     if (has_explicit_subset && cell_strata[cell].empty()) continue;
-    if (size >= std::max(min_molecules, 1)) eligible_cells.push_back(static_cast<int>(cell));
+    if (size >= static_cast<std::int64_t>(std::max(min_molecules, 1))) eligible_cells.push_back(static_cast<int>(cell));
   }
   if (eligible_cells.empty()) {
     if (has_explicit_subset) {
@@ -512,15 +531,15 @@ TrainingSelection sample_training_queries_from_offsets(
     }
   }
 
-  int eligible_rows = 0;
+  std::int64_t eligible_rows = 0;
   for (const int cell : eligible_cells) {
-    eligible_rows += static_cast<int>(offsets[static_cast<std::size_t>(cell)].end -
-        offsets[static_cast<std::size_t>(cell)].start);
+    eligible_rows += offsets[static_cast<std::size_t>(cell)].end -
+        offsets[static_cast<std::size_t>(cell)].start;
   }
   if (eligible_rows == 0) return {};
 
   std::vector<int> allocation(offsets.size(), 0);
-  if (max_rows <= 0 || max_rows >= eligible_rows) {
+  if (max_rows <= 0 || static_cast<std::int64_t>(max_rows) >= eligible_rows) {
     for (const int cell : eligible_cells) {
       allocation[static_cast<std::size_t>(cell)] =
           static_cast<int>(offsets[static_cast<std::size_t>(cell)].end -
@@ -558,10 +577,10 @@ TrainingSelection sample_training_queries_from_offsets(
     }
     if (remaining > 0) {
       std::vector<double> stratum_weights(cells_by_stratum.size(), 0.0);
-      std::vector<int> stratum_capacities(cells_by_stratum.size(), 0);
+      std::vector<std::int64_t> stratum_capacities(cells_by_stratum.size(), 0);
       std::vector<std::vector<int>> residual_by_cell(cells_by_stratum.size());
       for (std::size_t stratum = 0; stratum < cells_by_stratum.size(); ++stratum) {
-        int total_residual = 0;
+        std::int64_t total_residual = 0;
         for (const int cell : cells_by_stratum[stratum]) {
           const int size = static_cast<int>(offsets[static_cast<std::size_t>(cell)].end -
               offsets[static_cast<std::size_t>(cell)].start);
@@ -577,7 +596,7 @@ TrainingSelection sample_training_queries_from_offsets(
       for (std::size_t stratum = 0; stratum < cells_by_stratum.size(); ++stratum) {
         if (extra_by_stratum[stratum] <= 0) continue;
         std::vector<double> cell_weights(cells_by_stratum[stratum].size(), 0.0);
-        std::vector<int> cell_capacities(cells_by_stratum[stratum].size(), 0);
+        std::vector<std::int64_t> cell_capacities(cells_by_stratum[stratum].size(), 0);
         for (std::size_t local = 0; local < cells_by_stratum[stratum].size(); ++local) {
           const int residual = residual_by_cell[stratum][local];
           cell_capacities[local] = residual;
@@ -598,16 +617,16 @@ TrainingSelection sample_training_queries_from_offsets(
     if (take <= 0) continue;
     const auto start = offsets[cell].start;
     const auto end = offsets[cell].end;
-    std::vector<int> members;
+    std::vector<StoreRow> members;
     members.reserve(static_cast<std::size_t>(end - start));
     for (std::int64_t row = start; row < end; ++row) {
-      members.push_back(static_cast<int>(row));
+      members.push_back(row);
     }
     std::shuffle(members.begin(), members.end(), rng);
     if (take < static_cast<int>(members.size())) {
       members.resize(static_cast<std::size_t>(take));
     }
-    for (const int row : members) {
+    for (const StoreRow row : members) {
       out.global_rows.push_back(row);
       out.cell_indices.push_back(static_cast<int>(cell));
     }
@@ -628,7 +647,7 @@ TrainingSelection sample_training_queries_from_offsets(
 }
 
 TrainingSelection sample_training_queries_from_row_lists(
-    const std::vector<std::vector<int>>& rows_by_cell,
+    const std::vector<std::vector<StoreRow>>& rows_by_cell,
     const std::vector<std::string>& cell_strata,
     int max_rows,
     unsigned int seed,
@@ -642,6 +661,9 @@ TrainingSelection sample_training_queries_from_row_lists(
 
   std::vector<int> eligible_cells;
   for (std::size_t cell = 0; cell < rows_by_cell.size(); ++cell) {
+    if (rows_by_cell[cell].size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error("a cell of the input store holds more than 2^31 - 1 molecules");
+    }
     const int size = static_cast<int>(rows_by_cell[cell].size());
     if (size <= 0) continue;
     if (has_explicit_subset && cell_strata[cell].empty()) continue;
@@ -656,14 +678,14 @@ TrainingSelection sample_training_queries_from_row_lists(
     }
   }
 
-  int eligible_rows = 0;
+  std::int64_t eligible_rows = 0;
   for (const int cell : eligible_cells) {
-    eligible_rows += static_cast<int>(rows_by_cell[static_cast<std::size_t>(cell)].size());
+    eligible_rows += static_cast<std::int64_t>(rows_by_cell[static_cast<std::size_t>(cell)].size());
   }
   if (eligible_rows == 0) return {};
 
   std::vector<int> allocation(rows_by_cell.size(), 0);
-  if (max_rows <= 0 || max_rows >= eligible_rows) {
+  if (max_rows <= 0 || static_cast<std::int64_t>(max_rows) >= eligible_rows) {
     for (const int cell : eligible_cells) {
       allocation[static_cast<std::size_t>(cell)] =
           static_cast<int>(rows_by_cell[static_cast<std::size_t>(cell)].size());
@@ -698,10 +720,10 @@ TrainingSelection sample_training_queries_from_row_lists(
     }
     if (remaining > 0) {
       std::vector<double> stratum_weights(cells_by_stratum.size(), 0.0);
-      std::vector<int> stratum_capacities(cells_by_stratum.size(), 0);
+      std::vector<std::int64_t> stratum_capacities(cells_by_stratum.size(), 0);
       std::vector<std::vector<int>> residual_by_cell(cells_by_stratum.size());
       for (std::size_t stratum = 0; stratum < cells_by_stratum.size(); ++stratum) {
-        int total_residual = 0;
+        std::int64_t total_residual = 0;
         for (const int cell : cells_by_stratum[stratum]) {
           const int size = static_cast<int>(rows_by_cell[static_cast<std::size_t>(cell)].size());
           const int residual = std::max(0, size - allocation[static_cast<std::size_t>(cell)]);
@@ -716,7 +738,7 @@ TrainingSelection sample_training_queries_from_row_lists(
       for (std::size_t stratum = 0; stratum < cells_by_stratum.size(); ++stratum) {
         if (extra_by_stratum[stratum] <= 0) continue;
         std::vector<double> cell_weights(cells_by_stratum[stratum].size(), 0.0);
-        std::vector<int> cell_capacities(cells_by_stratum[stratum].size(), 0);
+        std::vector<std::int64_t> cell_capacities(cells_by_stratum[stratum].size(), 0);
         for (std::size_t local = 0; local < cells_by_stratum[stratum].size(); ++local) {
           const int residual = residual_by_cell[stratum][local];
           cell_capacities[local] = residual;
@@ -738,7 +760,7 @@ TrainingSelection sample_training_queries_from_row_lists(
     auto members = rows_by_cell[cell];
     std::shuffle(members.begin(), members.end(), rng);
     if (take < static_cast<int>(members.size())) members.resize(static_cast<std::size_t>(take));
-    for (const int row : members) {
+    for (const StoreRow row : members) {
       out.global_rows.push_back(row);
       out.cell_indices.push_back(static_cast<int>(cell));
     }
@@ -781,6 +803,12 @@ std::vector<int> build_training_init_groups(
   return next_group >= 2 ? out : std::vector<int>{};
 }
 
+// The training table holds the molecules of the cells that contain sampled
+// rows, in one table indexed by int.
+constexpr const char* kTrainingTableStep =
+    "Building the neighborhoods of the sampled training rows (the molecules of the cells "
+    "that hold them; lower nmf_train_max_rows)";
+
 struct LocalTrainingTable {
   TranscriptTable table;
   std::vector<int> query_indices;
@@ -805,7 +833,7 @@ LocalTrainingTable load_training_table(
     out.table.cells.push_back(cells.cell_ids[cell]);
   }
 
-  std::unordered_map<int, int> global_row_to_local;
+  std::unordered_map<StoreRow, int> global_row_to_local;
   global_row_to_local.reserve(selection.global_rows.size());
   constexpr std::int64_t max_span = 512 * 1024;
   constexpr std::int64_t max_gap = 32 * 1024;
@@ -834,19 +862,21 @@ LocalTrainingTable load_training_table(
         continue;
       }
       const int local_cell = global_to_local_cell[static_cast<std::size_t>(global_cell)];
+      require_molecule_table_capacity(
+          static_cast<std::int64_t>(out.table.x.size()) + 1, kTrainingTableStep);
       const int local_row = static_cast<int>(out.table.x.size());
       out.table.x.push_back(block.x[row]);
       out.table.y.push_back(block.y[row]);
       out.table.z.push_back(block.z[row]);
       out.table.gene_index.push_back(block.gene_idx[row]);
       out.table.cell_index.push_back(local_cell);
-      global_row_to_local.emplace(static_cast<int>(block.row_index[row]), local_row);
+      global_row_to_local.emplace(block.row_index[row], local_row);
     }
     pos = next;
   }
 
   out.query_indices.reserve(selection.global_rows.size());
-  for (const int global : selection.global_rows) {
+  for (const StoreRow global : selection.global_rows) {
     const auto it = global_row_to_local.find(global);
     if (it == global_row_to_local.end()) {
       throw std::runtime_error("sampled training row was not found in loaded store molecules");
@@ -861,7 +891,7 @@ LocalTrainingTable load_training_table_from_row_lists(
     const std::vector<std::string>& genes,
     const CellTable& cells,
     const std::vector<int>& local_cell_by_global,
-    const std::vector<std::vector<int>>& rows_by_cell,
+    const std::vector<std::vector<StoreRow>>& rows_by_cell,
     const TrainingSelection& selection) {
   std::vector<char> selected_cell(cells.size(), 0);
   std::vector<int> scope_to_training_cell(cells.size(), -1);
@@ -877,15 +907,15 @@ LocalTrainingTable load_training_table_from_row_lists(
     out.table.cells.push_back(cells.cell_ids[cell]);
   }
 
-  std::vector<int> wanted_rows;
+  std::vector<StoreRow> wanted_rows;
   for (std::size_t cell = 0; cell < rows_by_cell.size(); ++cell) {
     if (!selected_cell[cell]) continue;
     wanted_rows.insert(wanted_rows.end(), rows_by_cell[cell].begin(), rows_by_cell[cell].end());
   }
   std::sort(wanted_rows.begin(), wanted_rows.end());
   wanted_rows.erase(std::unique(wanted_rows.begin(), wanted_rows.end()), wanted_rows.end());
-  std::unordered_set<int> wanted_lookup(wanted_rows.begin(), wanted_rows.end());
-  std::unordered_map<int, int> global_row_to_local;
+  std::unordered_set<StoreRow> wanted_lookup(wanted_rows.begin(), wanted_rows.end());
+  std::unordered_map<StoreRow, int> global_row_to_local;
   global_row_to_local.reserve(selection.global_rows.size());
 
   constexpr std::int64_t max_span = 512 * 1024;
@@ -905,7 +935,7 @@ LocalTrainingTable load_training_table_from_row_lists(
 
     const auto block = load_input_store_molecule_range(store_dir, range_start, range_end);
     for (std::size_t row = 0; row < block.size(); ++row) {
-      const int global_row = static_cast<int>(block.row_index[row]);
+      const StoreRow global_row = block.row_index[row];
       if (wanted_lookup.find(global_row) == wanted_lookup.end()) continue;
       const int global_cell = block.cell_idx[row];
       if (global_cell < 0 || global_cell >= static_cast<int>(local_cell_by_global.size())) {
@@ -914,6 +944,8 @@ LocalTrainingTable load_training_table_from_row_lists(
       const int scope_cell = local_cell_by_global[static_cast<std::size_t>(global_cell)];
       if (scope_cell < 0 || !selected_cell[static_cast<std::size_t>(scope_cell)]) continue;
       const int training_cell = scope_to_training_cell[static_cast<std::size_t>(scope_cell)];
+      require_molecule_table_capacity(
+          static_cast<std::int64_t>(out.table.x.size()) + 1, kTrainingTableStep);
       const int local_row = static_cast<int>(out.table.x.size());
       out.table.x.push_back(block.x[row]);
       out.table.y.push_back(block.y[row]);
@@ -926,7 +958,7 @@ LocalTrainingTable load_training_table_from_row_lists(
   }
 
   out.query_indices.reserve(selection.global_rows.size());
-  for (const int global : selection.global_rows) {
+  for (const StoreRow global : selection.global_rows) {
     const auto it = global_row_to_local.find(global);
     if (it == global_row_to_local.end()) {
       throw std::runtime_error("sampled training row was not found in loaded crop molecules");
@@ -1183,7 +1215,7 @@ void write_factors_parquet(
 
 void write_training_rows_parquet(
     const std::filesystem::path& path,
-    const std::vector<int>& training_query_indices,
+    const std::vector<StoreRow>& training_query_indices,
     int row_group_size) {
   std::vector<int> training_rank;
   std::vector<std::int64_t> obs_id;
@@ -1282,6 +1314,16 @@ void write_cells_parquet(
 
 }  // namespace
 
+TrainingRowSample sample_store_training_rows(
+    const std::vector<InputStoreCellOffset>& offsets,
+    const std::vector<std::string>& cell_strata,
+    int max_rows,
+    unsigned int seed,
+    int min_molecules) {
+  auto selection = sample_training_queries_from_offsets(offsets, cell_strata, max_rows, seed, min_molecules);
+  return TrainingRowSample{std::move(selection.global_rows), std::move(selection.cell_indices)};
+}
+
 StorePipelineResult run_basic_pipeline_store(
     const std::string& store_dir,
     const RunSourceInfo& source,
@@ -1309,16 +1351,6 @@ StorePipelineResult run_basic_pipeline_store(
   const auto offsets = load_input_store_cell_offsets(store_dir);
   if (offsets.size() != full_counts.cells.size()) {
     throw std::runtime_error("input-store cell offsets do not match cells table");
-  }
-  // The training neighborhoods are sampled and addressed with 32-bit row
-  // numbers of the store's molecule table.
-  {
-    std::int64_t store_rows = 0;
-    for (const auto& offset : offsets) store_rows = std::max<std::int64_t>(store_rows, offset.end);
-    require_molecule_table_capacity(
-        store_rows,
-        "Sampling the training neighborhoods of the fit from this input store (fit the "
-        "section in parts with cell_filter; the steps after a fit have no such limit)");
   }
   stage_start = std::chrono::steady_clock::now();
   StoreFitScope scope = analysis_crop.has_value()
@@ -1353,7 +1385,9 @@ StorePipelineResult run_basic_pipeline_store(
 
   if (options.ncv_k <= 0) {
     std::vector<char> gene_present(counts.genes.size(), 0);
-    for (const int gene : counts.indices) {
+    const std::vector<int>& genes_with_counts =
+        analysis_crop.has_value() ? counts.indices : full_counts.indices;
+    for (const int gene : genes_with_counts) {
       gene_present[static_cast<std::size_t>(gene)] = 1;
     }
     const int genes_present = static_cast<int>(
@@ -1440,9 +1474,9 @@ StorePipelineResult run_basic_pipeline_store(
   }
   if (!compact_training.kept_rows.empty() &&
       compact_training.kept_rows.size() != selection.global_rows.size()) {
-    selection.global_rows = subset_int_vector(selection.global_rows, compact_training.kept_rows);
-    selection.cell_indices = subset_int_vector(selection.cell_indices, compact_training.kept_rows);
-    training_local_query_indices = subset_int_vector(training_local_query_indices, compact_training.kept_rows);
+    selection.global_rows = subset_vector(selection.global_rows, compact_training.kept_rows);
+    selection.cell_indices = subset_vector(selection.cell_indices, compact_training.kept_rows);
+    training_local_query_indices = subset_vector(training_local_query_indices, compact_training.kept_rows);
   }
   result.timing.training_ncv_sec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count();
@@ -1783,8 +1817,8 @@ StorePipelineResult run_basic_pipeline_store(
     report_fit.labels = std::move(report_labels);
     std::vector<std::int64_t> training_obs_ids;
     training_obs_ids.reserve(selection.global_rows.size());
-    for (const int row : selection.global_rows) {
-      training_obs_ids.push_back(static_cast<std::int64_t>(row));
+    for (const StoreRow row : selection.global_rows) {
+      training_obs_ids.push_back(row);
     }
     write_training_molecule_umap_report(
         result.manifest.paths.root_dir,

@@ -442,56 +442,93 @@ TEST_CASE("Rows and molecule counts beyond 2^31 are handled in 64 bits or refuse
   }
 }
 
-TEST_CASE("The fit refuses an input store whose molecule rows exceed 32 bits") {
-  // The fixture's store with the row range of its last cell moved beyond
-  // 2^31: the fit numbers store rows in 32 bits when it samples training
-  // neighborhoods, and must stop before reading any molecule.
-  const auto& f = stream_fixture();
-  const auto dir = stream_dir("celladmix_stream_large_store");
-  std::filesystem::remove_all(dir);
-  std::filesystem::copy(f.root / "input_store", dir, std::filesystem::copy_options::recursive);
-  const auto offsets_path = (dir / "cell_offsets.parquet").string();
-  const auto table = read_parquet(offsets_path);
-  const std::int64_t n = table->num_rows();
-  const std::int64_t shift = (std::int64_t(1) << 31) + 12345;
-  std::vector<std::shared_ptr<arrow::Array>> arrays;
-  for (int c = 0; c < table->num_columns(); ++c) {
-    const auto column = table->column(c)->chunk(0);
-    const std::string name = table->field(c)->name();
-    if (name != "start" && name != "end") {
-      arrays.push_back(column);
-      continue;
-    }
-    const auto& in = static_cast<const arrow::Int64Array&>(*column);
-    arrow::Int64Builder builder;
-    for (std::int64_t i = 0; i < n; ++i) {
-      (void)builder.Append(i + 1 == n && in.Value(i) >= 0 ? in.Value(i) + shift : in.Value(i));
-    }
-    arrays.push_back(builder.Finish().ValueOrDie());
+TEST_CASE("Training rows are sampled alike from a store whose rows lie above 2^31") {
+  static_assert(std::is_same_v<decltype(TrainingRowSample::rows)::value_type, std::int64_t>);
+  static_assert(std::is_same_v<decltype(CellCountMatrix::indptr)::value_type, std::int64_t>);
+
+  // 600 cells of three types with 20 to 420 molecules, some below the
+  // training minimum, one without molecules.
+  std::mt19937 rng(41U);
+  std::vector<InputStoreCellOffset> offsets;
+  std::vector<std::string> strata;
+  std::int64_t row = 0;
+  for (int cell = 0; cell < 600; ++cell) {
+    const std::int64_t size = cell == 17 ? 0 : (cell % 9 == 0 ? 3 : 20 + static_cast<std::int64_t>(rng() % 400U));
+    offsets.push_back(InputStoreCellOffset{cell, size > 0 ? row : -1, size > 0 ? row + size : -1});
+    strata.push_back(cell % 5 == 0 ? "A" : (cell % 5 < 3 ? "B" : "C"));
+    row += size;
   }
+  const std::int64_t total = row;
+  // The same cells with every row moved beyond 2^31: the same molecules of
+  // the same cells are drawn. The three cases take all rows, one row from
+  // some of the cells, and rows by cell type.
+  const std::int64_t shift = (std::int64_t(1) << 31) + 987654321LL;
+  auto moved = offsets;
+  for (auto& offset : moved) {
+    if (offset.start >= 0) {
+      offset.start += shift;
+      offset.end += shift;
+    }
+  }
+  for (const int max_rows : {0, 200, 5000}) {
+    for (const unsigned int seed : {1U, 7U}) {
+      const auto low = sample_store_training_rows(offsets, strata, max_rows, seed, 10);
+      const auto high = sample_store_training_rows(moved, strata, max_rows, seed, 10);
+      REQUIRE(!low.rows.empty());
+      REQUIRE(low.rows.size() == high.rows.size());
+      REQUIRE(low.cells == high.cells);
+      if (max_rows > 0) REQUIRE(static_cast<int>(low.rows.size()) == max_rows);
+      for (std::size_t i = 0; i < low.rows.size(); ++i) {
+        REQUIRE(high.rows[i] == low.rows[i] + shift);
+        REQUIRE(low.rows[i] >= 0 && low.rows[i] < total);
+        const auto& offset = offsets[static_cast<std::size_t>(low.cells[i])];
+        REQUIRE(low.rows[i] >= offset.start && low.rows[i] < offset.end);
+        if (i > 0) REQUIRE(low.rows[i] > low.rows[i - 1]);
+      }
+    }
+  }
+
+  // A store of 3.4 billion molecules in two million cells, 50,000 training
+  // rows: one molecule from each of 50,000 cells, as an independent 64-bit
+  // computation of the same draws gives them.
+  std::vector<InputStoreCellOffset> large;
+  large.reserve(2000000);
+  row = 0;
+  for (int cell = 0; cell < 2000000; ++cell) {
+    const std::int64_t size = 1200 + static_cast<std::int64_t>(rng() % 1000U);
+    large.push_back(InputStoreCellOffset{cell, row, row + size});
+    row += size;
+  }
+  REQUIRE(row > (std::int64_t(3) << 30));
+  const std::vector<std::string> one_type(large.size(), "all");
+  const int max_rows = 50000;
+  const auto sample = sample_store_training_rows(large, one_type, max_rows, 3U, 10);
+  REQUIRE(static_cast<int>(sample.rows.size()) == max_rows);
+  std::vector<std::pair<std::int64_t, int>> expected;
   {
-    const auto moved = arrow::Table::Make(table->schema(), arrays);
-    auto sink = arrow::io::FileOutputStream::Open(offsets_path).ValueOrDie();
-    REQUIRE(parquet::arrow::WriteTable(*moved, arrow::default_memory_pool(), sink, 512).ok());
-    (void)sink->Close();
+    std::mt19937 draw(3U);
+    std::vector<int> cells(large.size());
+    std::iota(cells.begin(), cells.end(), 0);
+    std::shuffle(cells.begin(), cells.end(), draw);
+    cells.resize(static_cast<std::size_t>(max_rows));
+    std::vector<char> chosen(large.size(), 0);
+    for (const int cell : cells) chosen[static_cast<std::size_t>(cell)] = 1;
+    for (std::size_t cell = 0; cell < large.size(); ++cell) {
+      if (!chosen[cell]) continue;
+      std::vector<std::int64_t> members;
+      for (std::int64_t r = large[cell].start; r < large[cell].end; ++r) members.push_back(r);
+      std::shuffle(members.begin(), members.end(), draw);
+      expected.emplace_back(members.front(), static_cast<int>(cell));
+    }
+    std::sort(expected.begin(), expected.end());
   }
-  BasicPipelineOptions options;
-  options.ncv_k = 6;
-  options.rank = 4;
-  options.nmf_n_runs = 1;
-  options.nmf_train_max_rows = 400;
-  RunSourceInfo info;
-  info.type = "tabular";
-  std::string message;
-  try {
-    run_basic_pipeline_store(dir.string(), info, options, RunStorageOptions{}, (dir / "run").string());
-  } catch (const std::runtime_error& e) {
-    message = e.what();
+  std::int64_t above = 0;
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    REQUIRE(sample.rows[i] == expected[i].first);
+    REQUIRE(sample.cells[i] == expected[i].second);
+    above += sample.rows[i] > (std::int64_t(1) << 31) ? 1 : 0;
   }
-  REQUIRE(message.find("Sampling the training neighborhoods") != std::string::npos);
-  REQUIRE(message.find("2147483647") != std::string::npos);
-  REQUIRE(!std::filesystem::exists(dir / "run" / "molecules.parquet"));
-  std::filesystem::remove_all(dir);
+  REQUIRE(above > 10000);
 }
 
 TEST_CASE("Label blocks end where the cell index changes") {

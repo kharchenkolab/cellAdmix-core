@@ -91,7 +91,7 @@ int count_detected_biological_genes(
     int row,
     const std::vector<unsigned char>& gene_keep) {
   int detected = 0;
-  for (int p = counts.indptr[static_cast<std::size_t>(row)];
+  for (std::int64_t p = counts.indptr[static_cast<std::size_t>(row)];
        p < counts.indptr[static_cast<std::size_t>(row + 1)];
        ++p) {
     const int gene = counts.indices[static_cast<std::size_t>(p)];
@@ -355,7 +355,7 @@ CellCountMatrix build_sparse_counts(
     }
     out.detected_genes.push_back(detected);
     out.crop_ids.push_back(crop_id_for_cell(transcript_crop_ids, table, cell, by_cell));
-    out.indptr.push_back(static_cast<int>(out.indices.size()));
+    out.indptr.push_back(static_cast<std::int64_t>(out.indices.size()));
   }
 
   return out;
@@ -375,7 +375,7 @@ std::vector<int> select_variable_genes(
 
   for (int row = 0; row < n_cells; ++row) {
     const double denom = std::max(counts.transcript_counts[static_cast<std::size_t>(row)], 1);
-    for (int p = counts.indptr[static_cast<std::size_t>(row)];
+    for (std::int64_t p = counts.indptr[static_cast<std::size_t>(row)];
          p < counts.indptr[static_cast<std::size_t>(row + 1)];
          ++p) {
       const int gene = counts.indices[static_cast<std::size_t>(p)];
@@ -459,7 +459,7 @@ Eigen::MatrixXd materialize_feature_matrix(
   Eigen::MatrixXd out = Eigen::MatrixXd::Zero(n_features, n_cells);
   for (int row = 0; row < n_cells; ++row) {
     const double denom = std::max(counts.transcript_counts[static_cast<std::size_t>(row)], 1);
-    for (int p = counts.indptr[static_cast<std::size_t>(row)];
+    for (std::int64_t p = counts.indptr[static_cast<std::size_t>(row)];
          p < counts.indptr[static_cast<std::size_t>(row + 1)];
          ++p) {
       const int gene = counts.indices[static_cast<std::size_t>(p)];
@@ -1135,11 +1135,11 @@ CellClusteringResult cluster_cell_counts(
         ? counts_all.detected_genes[row]
         : count_detected_biological_genes(counts_all, source_row, gene_keep));
     counts_subset.crop_ids.push_back(row < counts_all.crop_ids.size() ? counts_all.crop_ids[row] : "");
-    for (int p = counts_all.indptr[row]; p < counts_all.indptr[row + 1]; ++p) {
+    for (std::int64_t p = counts_all.indptr[row]; p < counts_all.indptr[row + 1]; ++p) {
       counts_subset.indices.push_back(counts_all.indices[static_cast<std::size_t>(p)]);
       counts_subset.values.push_back(counts_all.values[static_cast<std::size_t>(p)]);
     }
-    counts_subset.indptr.push_back(static_cast<int>(counts_subset.indices.size()));
+    counts_subset.indptr.push_back(static_cast<std::int64_t>(counts_subset.indices.size()));
   }
 
   emit_progress(

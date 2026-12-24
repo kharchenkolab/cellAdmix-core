@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -69,6 +70,15 @@ struct TranscriptTable {
     const std::size_t n = size();
     if (gene_key.size() != n || orig_cell_id.size() != n || y.size() != n) {
       throw std::runtime_error("TranscriptTable fields must have consistent lengths");
+    }
+    // Rows of a table in memory are addressed by int (gene and cell indices,
+    // per-cell row lists, the spatial index).
+    if (n > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error(
+          "A molecule table loaded into memory holds at most 2147483647 (2^31 - 1) molecules, and this "
+          "one has " + std::to_string(n) + "; inputs of this size are read as a stream into the input "
+          "store (a Xenium bundle with transcripts.parquet, or a tabular molecule file without a "
+          "segmentation mask)");
     }
     if (z.empty()) {
       z.assign(n, 0.0);

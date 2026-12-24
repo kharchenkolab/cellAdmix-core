@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -48,13 +49,17 @@ struct CellClusteringResult {
 
 // Sparse cell-by-gene counts used by store-backed clustering without requiring
 // transcript-level materialization.
+// Sparse cell-by-gene counts, one row per cell. The row pointer is 64-bit:
+// a whole-transcriptome section has about 0.65 nonzero cell-gene entries per
+// molecule, so the entries of a section of three billion molecules approach
+// 2^31.
 struct CellCountMatrix {
   CellTable cells;
   std::vector<std::string> genes;
   std::vector<int> transcript_counts;
   std::vector<int> detected_genes;
   std::vector<std::string> crop_ids;
-  std::vector<int> indptr;
+  std::vector<std::int64_t> indptr;
   std::vector<int> indices;
   std::vector<double> values;
 };

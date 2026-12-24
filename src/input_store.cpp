@@ -1,6 +1,8 @@
 // Normalized disk-backed input store for source-independent downstream access.
 
 #include "celladmix/input_store.hpp"
+
+#include "celladmix/run_stream.hpp"
 #include "celladmix/tabular_mask.hpp"
 
 #include <arrow/api.h>
@@ -1315,7 +1317,7 @@ CellCountMatrix build_counts_from_table(
       out.values.push_back(static_cast<double>(entry.second));
     }
     out.transcript_counts.push_back(static_cast<int>(members.size()));
-    out.indptr.push_back(static_cast<int>(out.indices.size()));
+    out.indptr.push_back(static_cast<std::int64_t>(out.indices.size()));
   }
   return out;
 }
@@ -1418,18 +1420,60 @@ struct XeniumParquetCountsResult {
   std::int64_t kept_rows = 0;
 };
 
+// A vector that grows in blocks: appending never copies what it holds and
+// never keeps spare capacity beyond one block, which matters for the columns
+// of a store of billions of molecules.
+template <class T>
+class SegmentedVector {
+ public:
+  void push_back(const T& value) {
+    if ((size_ & kMask) == 0) {
+      blocks_.emplace_back(new T[kBlock]);
+    }
+    blocks_.back()[size_ & kMask] = value;
+    ++size_;
+  }
+  // Appends n copies of a value.
+  void append(std::size_t n, const T& value) {
+    for (std::size_t i = 0; i < n; ++i) push_back(value);
+  }
+  const T& operator[](std::size_t i) const { return blocks_[i >> kShift][i & kMask]; }
+  std::size_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+  void clear() {
+    blocks_.clear();
+    size_ = 0;
+  }
+
+ private:
+  static constexpr std::size_t kShift = 20;
+  static constexpr std::size_t kBlock = std::size_t(1) << kShift;
+  static constexpr std::size_t kMask = kBlock - 1;
+  std::vector<std::unique_ptr<T[]>> blocks_;
+  std::size_t size_ = 0;
+};
+
+// The molecules of a store while it is built, in the order they were read:
+// the molecule at position p has obs_id p. Positions and counts are 64-bit.
+// The cell-gene counts and the order of the molecules by cell are derived
+// when the reading ends (finalize of the accumulator).
 struct EncodedMoleculeStore {
   CellCountMatrix counts;
-  std::vector<std::int64_t> obs_id;
-  std::vector<int> cell_idx;
-  std::vector<int> gene_idx;
-  std::vector<double> x;
-  std::vector<double> y;
-  std::vector<double> z;
-  std::vector<double> qv;
-  std::vector<int> overlaps_nucleus;
-  std::vector<double> nucleus_distance;
-  std::vector<std::string> crop_id;
+  SegmentedVector<int> cell_idx;
+  SegmentedVector<int> gene_idx;
+  SegmentedVector<double> x;
+  SegmentedVector<double> y;
+  SegmentedVector<double> z;
+  SegmentedVector<double> qv;
+  SegmentedVector<std::int8_t> overlaps_nucleus;
+  SegmentedVector<double> nucleus_distance;
+  // Crop of each molecule as an index into crop_names (0: none); empty as
+  // long as no molecule lies in a crop.
+  SegmentedVector<int> crop_code;
+  std::vector<std::string> crop_names = {std::string()};
+  // Positions of the molecules ordered by cell and, within a cell, by
+  // obs_id: the row order of molecules.parquet.
+  std::vector<std::uint64_t> cell_order;
   bool has_z = true;
   bool has_qv = false;
   bool has_transcript_id = false;
@@ -1441,6 +1485,8 @@ struct EncodedMoleculeStore {
   // of the store (the molecule with obs_id p is the p-th row marked).
   bool has_source_rows = false;
   std::vector<bool> source_rows;
+
+  std::size_t size() const { return cell_idx.size(); }
 };
 
 // The rows of a Parquet file that a batch reader over some of its row groups
@@ -1597,7 +1643,7 @@ class CellGeneCountAccumulator {
         counts_.indices.push_back(entry.first);
         counts_.values.push_back(static_cast<double>(entry.second));
       }
-      counts_.indptr.push_back(static_cast<int>(counts_.indices.size()));
+      counts_.indptr.push_back(static_cast<std::int64_t>(counts_.indices.size()));
     }
     return std::move(counts_);
   }
@@ -1681,7 +1727,6 @@ class EncodedMoleculeAccumulator {
     sum_x_.push_back(0.0);
     sum_y_.push_back(0.0);
     sum_z_.push_back(0.0);
-    cell_gene_counts_.emplace_back();
     if (!out_.counts.cells.cell_types.empty()) out_.counts.cells.cell_types.push_back(cell_type);
     if (!out_.counts.cells.sample_ids.empty()) out_.counts.cells.sample_ids.push_back(sample_id);
     if (!out_.counts.cells.fov_ids.empty()) out_.counts.cells.fov_ids.push_back(fov_id);
@@ -1704,7 +1749,9 @@ class EncodedMoleculeAccumulator {
     const int gene_id = add_gene(gene);
     const int cell_id_int = add_cell(cell_id, crop_id, cell_type, sample_id, fov_id);
     const auto cell = static_cast<std::size_t>(cell_id_int);
-    cell_gene_counts_[cell][gene_id] += 1;
+    if (out_.counts.transcript_counts[cell] == std::numeric_limits<int>::max()) {
+      throw std::runtime_error("a cell of the input holds more than 2^31 - 1 molecules: " + cell_id);
+    }
     out_.counts.transcript_counts[cell] += 1;
     sum_x_[cell] += x;
     sum_y_[cell] += y;
@@ -1713,7 +1760,26 @@ class EncodedMoleculeAccumulator {
       out_.counts.crop_ids[cell] = crop_id;
     }
 
-    out_.obs_id.push_back(static_cast<std::int64_t>(out_.obs_id.size()));
+    // The crop codes are kept only from the first molecule that lies in a
+    // crop on; the molecules before it have none.
+    if (!crop_id.empty() && !crops_seen_) {
+      crops_seen_ = true;
+      out_.crop_code.append(out_.cell_idx.size(), 0);
+    }
+    if (crops_seen_) {
+      int code = 0;
+      if (!crop_id.empty()) {
+        const auto found = crop_lookup_.find(crop_id);
+        if (found != crop_lookup_.end()) {
+          code = found->second;
+        } else {
+          code = static_cast<int>(out_.crop_names.size());
+          crop_lookup_.emplace(crop_id, code);
+          out_.crop_names.push_back(crop_id);
+        }
+      }
+      out_.crop_code.push_back(code);
+    }
     out_.cell_idx.push_back(cell_id_int);
     out_.gene_idx.push_back(gene_id);
     out_.x.push_back(x);
@@ -1723,33 +1789,54 @@ class EncodedMoleculeAccumulator {
       out_.qv.push_back(qv);
     }
     if (store_overlaps_nucleus_) {
-      out_.overlaps_nucleus.push_back(overlaps_nucleus);
+      out_.overlaps_nucleus.push_back(static_cast<std::int8_t>(overlaps_nucleus));
     }
     if (store_nucleus_distance_) {
       out_.nucleus_distance.push_back(nucleus_distance);
     }
-    out_.crop_id.push_back(crop_id);
   }
 
   EncodedMoleculeStore finalize() {
-    out_.counts.indptr.reserve(out_.counts.cells.cell_ids.size() + 1);
+    const std::size_t n_cells = out_.counts.cells.cell_ids.size();
+    const std::size_t n = out_.size();
+    for (std::size_t cell = 0; cell < n_cells; ++cell) {
+      const int molecules = std::max(out_.counts.transcript_counts[cell], 1);
+      out_.counts.cells.centroid_x[cell] = sum_x_[cell] / static_cast<double>(molecules);
+      out_.counts.cells.centroid_y[cell] = sum_y_[cell] / static_cast<double>(molecules);
+      out_.counts.cells.centroid_z[cell] = sum_z_[cell] / static_cast<double>(molecules);
+    }
+    // The molecules ordered by cell and, within a cell, by obs_id: a
+    // counting sort over the cell index, which keeps the order of arrival
+    // within each cell.
+    std::vector<std::uint64_t> next(n_cells + 1, 0);
+    for (std::size_t cell = 0; cell < n_cells; ++cell) {
+      next[cell + 1] = next[cell] + static_cast<std::uint64_t>(out_.counts.transcript_counts[cell]);
+    }
+    out_.cell_order.assign(n, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+      out_.cell_order[next[static_cast<std::size_t>(out_.cell_idx[i])]++] = i;
+    }
+    // Cell-gene counts from the molecules of each cell: its genes sorted,
+    // one entry per distinct gene.
+    out_.counts.indptr.reserve(n_cells + 1);
     out_.counts.indptr.push_back(0);
-    for (std::size_t cell = 0; cell < out_.counts.cells.cell_ids.size(); ++cell) {
-      const int n = std::max(out_.counts.transcript_counts[cell], 1);
-      out_.counts.cells.centroid_x[cell] = sum_x_[cell] / static_cast<double>(n);
-      out_.counts.cells.centroid_y[cell] = sum_y_[cell] / static_cast<double>(n);
-      out_.counts.cells.centroid_z[cell] = sum_z_[cell] / static_cast<double>(n);
-      std::vector<std::pair<int, int>> entries;
-      entries.reserve(cell_gene_counts_[cell].size());
-      for (const auto& kv : cell_gene_counts_[cell]) {
-        entries.emplace_back(kv.first, kv.second);
+    std::vector<int> genes;
+    std::uint64_t position = 0;
+    for (std::size_t cell = 0; cell < n_cells; ++cell) {
+      const std::uint64_t end = position + static_cast<std::uint64_t>(out_.counts.transcript_counts[cell]);
+      genes.clear();
+      for (; position < end; ++position) {
+        genes.push_back(out_.gene_idx[out_.cell_order[position]]);
       }
-      std::sort(entries.begin(), entries.end());
-      for (const auto& entry : entries) {
-        out_.counts.indices.push_back(entry.first);
-        out_.counts.values.push_back(static_cast<double>(entry.second));
+      std::sort(genes.begin(), genes.end());
+      for (std::size_t i = 0; i < genes.size();) {
+        std::size_t j = i;
+        while (j < genes.size() && genes[j] == genes[i]) ++j;
+        out_.counts.indices.push_back(genes[i]);
+        out_.counts.values.push_back(static_cast<double>(j - i));
+        i = j;
       }
-      out_.counts.indptr.push_back(static_cast<int>(out_.counts.indices.size()));
+      out_.counts.indptr.push_back(static_cast<std::int64_t>(out_.counts.indices.size()));
     }
     out_.has_qv = store_qv_;
     out_.has_overlaps_nucleus = store_overlaps_nucleus_;
@@ -1767,7 +1854,8 @@ class EncodedMoleculeAccumulator {
   std::vector<double> sum_x_;
   std::vector<double> sum_y_;
   std::vector<double> sum_z_;
-  std::vector<std::unordered_map<int, int>> cell_gene_counts_;
+  std::unordered_map<std::string, int> crop_lookup_;
+  bool crops_seen_ = false;
 };
 
 XeniumParquetCountsResult build_xenium_counts_from_parquet(
@@ -2591,29 +2679,87 @@ void write_cells(
   write_parquet_table(arrow::Table::Make(std::make_shared<arrow::Schema>(fields), arrays), path, row_group_size);
 }
 
-void write_counts(const std::filesystem::path& path, const CellCountMatrix& counts, int row_group_size) {
-  std::vector<int> cell_idx;
-  std::vector<int> gene_idx;
-  std::vector<int> count;
-  cell_idx.reserve(counts.values.size());
-  gene_idx.reserve(counts.values.size());
-  count.reserve(counts.values.size());
-  for (int cell = 0; cell < static_cast<int>(counts.transcript_counts.size()); ++cell) {
-    for (int p = counts.indptr[static_cast<std::size_t>(cell)];
-         p < counts.indptr[static_cast<std::size_t>(cell + 1)];
-         ++p) {
-      cell_idx.push_back(cell);
-      gene_idx.push_back(counts.indices[static_cast<std::size_t>(p)]);
-      count.push_back(static_cast<int>(counts.values[static_cast<std::size_t>(p)]));
-    }
+// Writes a table handed over in pieces with the row groups one WriteTable
+// call on the whole table gives: groups of row_group_size rows and a shorter
+// last one. Every piece but the last must hold a multiple of row_group_size
+// rows; pieces of that kind are cut with piece_rows().
+class PiecewiseTableWriter {
+ public:
+  PiecewiseTableWriter(
+      const std::filesystem::path& path,
+      std::shared_ptr<arrow::Schema> schema,
+      int row_group_size)
+      : schema_(std::move(schema)), row_group_size_(std::max(row_group_size, 1)) {
+    ensure_directory(path.parent_path());
+    sink_ = arrow_unwrap(arrow::io::FileOutputStream::Open(path.string()), "Open parquet output");
+    writer_ = arrow_unwrap(
+        parquet::arrow::FileWriter::Open(*schema_, arrow::default_memory_pool(), sink_),
+        "Open parquet writer");
   }
-  const auto table = arrow::Table::Make(
-      arrow::schema({
-          arrow::field("cell_idx", arrow::int32()),
-          arrow::field("gene_idx", arrow::int32()),
-          arrow::field("count", arrow::int32())}),
-      {build_int32_array(cell_idx), build_int32_array(gene_idx), build_int32_array(count)});
-  write_parquet_table(table, path, row_group_size);
+
+  // Rows per piece: the multiple of the row-group size nearest above about
+  // four million rows.
+  std::int64_t piece_rows() const {
+    const std::int64_t groups = std::max<std::int64_t>(1, (std::int64_t(4) << 20) / row_group_size_);
+    return groups * row_group_size_;
+  }
+
+  void write(const std::vector<std::shared_ptr<arrow::Array>>& arrays) {
+    const auto table = arrow::Table::Make(schema_, arrays);
+    arrow_check(
+        writer_->WriteTable(
+            *table,
+            std::max<std::int64_t>(1, std::min<std::int64_t>(table->num_rows(), row_group_size_))),
+        "Write parquet table");
+    wrote_ = true;
+  }
+
+  // An empty table still gets its (empty) write, as a whole-table write does.
+  void close(const std::vector<std::shared_ptr<arrow::Array>>& empty_arrays) {
+    if (!wrote_) write(empty_arrays);
+    arrow_check(writer_->Close(), "Close parquet writer");
+    arrow_check(sink_->Close(), "Close parquet sink");
+  }
+
+ private:
+  std::shared_ptr<arrow::Schema> schema_;
+  std::int64_t row_group_size_ = 65536;
+  std::shared_ptr<arrow::io::FileOutputStream> sink_;
+  std::unique_ptr<parquet::arrow::FileWriter> writer_;
+  bool wrote_ = false;
+};
+
+// One row per nonzero cell-gene count, cells in order; written in pieces so
+// that no second copy of the matrix is held.
+void write_counts(const std::filesystem::path& path, const CellCountMatrix& counts, int row_group_size) {
+  const auto schema = arrow::schema({
+      arrow::field("cell_idx", arrow::int32()),
+      arrow::field("gene_idx", arrow::int32()),
+      arrow::field("count", arrow::int32())});
+  PiecewiseTableWriter writer(path, schema, row_group_size);
+  const std::int64_t n = static_cast<std::int64_t>(counts.values.size());
+  const std::int64_t piece = writer.piece_rows();
+  std::size_t cell = 0;
+  for (std::int64_t start = 0; start < n; start += piece) {
+    const std::int64_t end = std::min(n, start + piece);
+    arrow::Int32Builder cell_idx;
+    arrow::Int32Builder gene_idx;
+    arrow::Int32Builder count;
+    arrow_check(cell_idx.Reserve(end - start), "Reserve count rows");
+    arrow_check(gene_idx.Reserve(end - start), "Reserve count rows");
+    arrow_check(count.Reserve(end - start), "Reserve count rows");
+    for (std::int64_t p = start; p < end; ++p) {
+      while (counts.indptr[cell + 1] <= p) ++cell;
+      cell_idx.UnsafeAppend(static_cast<int>(cell));
+      gene_idx.UnsafeAppend(counts.indices[static_cast<std::size_t>(p)]);
+      count.UnsafeAppend(static_cast<int>(counts.values[static_cast<std::size_t>(p)]));
+    }
+    writer.write({
+        arrow_unwrap(cell_idx.Finish(), "Finish count rows"),
+        arrow_unwrap(gene_idx.Finish(), "Finish count rows"),
+        arrow_unwrap(count.Finish(), "Finish count rows")});
+  }
+  writer.close({build_int32_array({}), build_int32_array({}), build_int32_array({})});
 }
 
 void write_molecules(
@@ -2724,67 +2870,22 @@ void write_molecules(
   write_parquet_table(offsets, offsets_path, row_group_size);
 }
 
+// molecules.parquet and cell_offsets.parquet of a store: the molecules by
+// cell and, within a cell, by obs_id, written in pieces gathered from the
+// columns held in reading order.
 void write_encoded_molecules(
     const std::filesystem::path& path,
     const std::filesystem::path& offsets_path,
     const EncodedMoleculeStore& store,
     int row_group_size) {
-  const std::size_t n = store.obs_id.size();
-  const bool has_crop_id =
-      std::any_of(store.crop_id.begin(), store.crop_id.end(), [](const std::string& value) {
-        return !value.empty();
-      });
-  std::vector<std::size_t> order(n);
-  std::iota(order.begin(), order.end(), 0U);
-  std::stable_sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
-    if (store.cell_idx[lhs] != store.cell_idx[rhs]) return store.cell_idx[lhs] < store.cell_idx[rhs];
-    return store.obs_id[lhs] < store.obs_id[rhs];
-  });
-
-  std::vector<std::int64_t> obs_id;
-  std::vector<int> cell_idx;
-  std::vector<int> gene_idx;
-  std::vector<double> x;
-  std::vector<double> y;
-  std::vector<double> z;
-  std::vector<double> qv;
-  std::vector<int> overlaps_nucleus;
-  std::vector<double> nucleus_distance;
-  std::vector<std::string> crop_id;
-  obs_id.reserve(n);
-  cell_idx.reserve(n);
-  gene_idx.reserve(n);
-  x.reserve(n);
-  y.reserve(n);
-  z.reserve(n);
-  if (!store.qv.empty()) qv.reserve(n);
-  if (!store.overlaps_nucleus.empty()) overlaps_nucleus.reserve(n);
-  if (!store.nucleus_distance.empty()) nucleus_distance.reserve(n);
-  if (has_crop_id) crop_id.reserve(n);
-
-  std::vector<int> offset_cell_idx(store.counts.cells.cell_ids.size());
-  std::vector<std::int64_t> offset_start(store.counts.cells.cell_ids.size(), -1);
-  std::vector<std::int64_t> offset_end(store.counts.cells.cell_ids.size(), -1);
-  std::iota(offset_cell_idx.begin(), offset_cell_idx.end(), 0);
-
-  for (std::size_t sorted = 0; sorted < order.size(); ++sorted) {
-    const std::size_t row = order[sorted];
-    const int cell = store.cell_idx[row];
-    if (offset_start[static_cast<std::size_t>(cell)] < 0) {
-      offset_start[static_cast<std::size_t>(cell)] = static_cast<std::int64_t>(sorted);
-    }
-    offset_end[static_cast<std::size_t>(cell)] = static_cast<std::int64_t>(sorted + 1);
-    obs_id.push_back(store.obs_id[row]);
-    cell_idx.push_back(cell);
-    gene_idx.push_back(store.gene_idx[row]);
-    x.push_back(store.x[row]);
-    y.push_back(store.y[row]);
-    z.push_back(store.z[row]);
-    if (!store.qv.empty()) qv.push_back(store.qv[row]);
-    if (!store.overlaps_nucleus.empty()) overlaps_nucleus.push_back(store.overlaps_nucleus[row]);
-    if (!store.nucleus_distance.empty()) nucleus_distance.push_back(store.nucleus_distance[row]);
-    if (has_crop_id) crop_id.push_back(store.crop_id[row]);
+  const std::size_t n = store.size();
+  if (store.cell_order.size() != n) {
+    throw std::runtime_error("the molecules of the store being written have not been ordered by cell");
   }
+  const bool has_qv = !store.qv.empty();
+  const bool has_overlaps = !store.overlaps_nucleus.empty();
+  const bool has_distance = !store.nucleus_distance.empty();
+  const bool has_crop_id = store.crop_code.size() == n && n > 0;
 
   std::vector<std::shared_ptr<arrow::Field>> fields = {
       arrow::field("obs_id", arrow::int64()),
@@ -2793,31 +2894,86 @@ void write_encoded_molecules(
       arrow::field("x", arrow::float64()),
       arrow::field("y", arrow::float64()),
       arrow::field("z", arrow::float64())};
-  std::vector<std::shared_ptr<arrow::Array>> arrays = {
-      build_int64_array(obs_id),
-      build_int32_array(cell_idx),
-      build_int32_array(gene_idx),
-      build_double_array(x),
-      build_double_array(y),
-      build_double_array(z)};
-  if (!qv.empty()) {
-    fields.push_back(arrow::field("qv", arrow::float64()));
-    arrays.push_back(build_double_array(qv));
-  }
-  if (!overlaps_nucleus.empty()) {
-    fields.push_back(arrow::field("overlaps_nucleus", arrow::int32()));
-    arrays.push_back(build_int32_array(overlaps_nucleus));
-  }
-  if (!nucleus_distance.empty()) {
-    fields.push_back(arrow::field("nucleus_distance", arrow::float64()));
-    arrays.push_back(build_double_array(nucleus_distance));
-  }
-  if (has_crop_id) {
-    fields.push_back(arrow::field("crop_id", arrow::utf8()));
-    arrays.push_back(build_string_array(crop_id));
-  }
-  write_parquet_table(arrow::Table::Make(std::make_shared<arrow::Schema>(fields), arrays), path, row_group_size);
+  if (has_qv) fields.push_back(arrow::field("qv", arrow::float64()));
+  if (has_overlaps) fields.push_back(arrow::field("overlaps_nucleus", arrow::int32()));
+  if (has_distance) fields.push_back(arrow::field("nucleus_distance", arrow::float64()));
+  if (has_crop_id) fields.push_back(arrow::field("crop_id", arrow::utf8()));
+  PiecewiseTableWriter writer(path, std::make_shared<arrow::Schema>(fields), row_group_size);
 
+  auto write_piece = [&](std::size_t start, std::size_t end) {
+    const std::int64_t rows = static_cast<std::int64_t>(end - start);
+    arrow::Int64Builder obs_id;
+    arrow::Int32Builder cell_idx;
+    arrow::Int32Builder gene_idx;
+    arrow::DoubleBuilder x;
+    arrow::DoubleBuilder y;
+    arrow::DoubleBuilder z;
+    arrow::DoubleBuilder qv;
+    arrow::Int32Builder overlaps_nucleus;
+    arrow::DoubleBuilder nucleus_distance;
+    arrow::StringBuilder crop_id;
+    arrow_check(obs_id.Reserve(rows), "Reserve molecule rows");
+    arrow_check(cell_idx.Reserve(rows), "Reserve molecule rows");
+    arrow_check(gene_idx.Reserve(rows), "Reserve molecule rows");
+    arrow_check(x.Reserve(rows), "Reserve molecule rows");
+    arrow_check(y.Reserve(rows), "Reserve molecule rows");
+    arrow_check(z.Reserve(rows), "Reserve molecule rows");
+    if (has_qv) arrow_check(qv.Reserve(rows), "Reserve molecule rows");
+    if (has_overlaps) arrow_check(overlaps_nucleus.Reserve(rows), "Reserve molecule rows");
+    if (has_distance) arrow_check(nucleus_distance.Reserve(rows), "Reserve molecule rows");
+    if (has_crop_id) arrow_check(crop_id.Reserve(rows), "Reserve molecule rows");
+    for (std::size_t sorted = start; sorted < end; ++sorted) {
+      const std::size_t row = static_cast<std::size_t>(store.cell_order[sorted]);
+      obs_id.UnsafeAppend(static_cast<std::int64_t>(row));
+      cell_idx.UnsafeAppend(store.cell_idx[row]);
+      gene_idx.UnsafeAppend(store.gene_idx[row]);
+      x.UnsafeAppend(store.x[row]);
+      y.UnsafeAppend(store.y[row]);
+      z.UnsafeAppend(store.z[row]);
+      if (has_qv) qv.UnsafeAppend(store.qv[row]);
+      if (has_overlaps) overlaps_nucleus.UnsafeAppend(static_cast<int>(store.overlaps_nucleus[row]));
+      if (has_distance) nucleus_distance.UnsafeAppend(store.nucleus_distance[row]);
+      if (has_crop_id) {
+        arrow_check(
+            crop_id.Append(store.crop_names[static_cast<std::size_t>(store.crop_code[row])]),
+            "Append crop id");
+      }
+    }
+    std::vector<std::shared_ptr<arrow::Array>> arrays = {
+        arrow_unwrap(obs_id.Finish(), "Finish molecule rows"),
+        arrow_unwrap(cell_idx.Finish(), "Finish molecule rows"),
+        arrow_unwrap(gene_idx.Finish(), "Finish molecule rows"),
+        arrow_unwrap(x.Finish(), "Finish molecule rows"),
+        arrow_unwrap(y.Finish(), "Finish molecule rows"),
+        arrow_unwrap(z.Finish(), "Finish molecule rows")};
+    if (has_qv) arrays.push_back(arrow_unwrap(qv.Finish(), "Finish molecule rows"));
+    if (has_overlaps) arrays.push_back(arrow_unwrap(overlaps_nucleus.Finish(), "Finish molecule rows"));
+    if (has_distance) arrays.push_back(arrow_unwrap(nucleus_distance.Finish(), "Finish molecule rows"));
+    if (has_crop_id) arrays.push_back(arrow_unwrap(crop_id.Finish(), "Finish molecule rows"));
+    return arrays;
+  };
+  const std::size_t piece = static_cast<std::size_t>(writer.piece_rows());
+  for (std::size_t start = 0; start < n; start += piece) {
+    writer.write(write_piece(start, std::min(n, start + piece)));
+  }
+  writer.close(write_piece(0, 0));
+
+  // Row range of each cell: consecutive, in cell order; a cell without
+  // molecules has none.
+  const std::size_t n_cells = store.counts.cells.cell_ids.size();
+  std::vector<int> offset_cell_idx(n_cells);
+  std::vector<std::int64_t> offset_start(n_cells, -1);
+  std::vector<std::int64_t> offset_end(n_cells, -1);
+  std::iota(offset_cell_idx.begin(), offset_cell_idx.end(), 0);
+  std::int64_t position = 0;
+  for (std::size_t cell = 0; cell < n_cells; ++cell) {
+    const std::int64_t molecules = store.counts.transcript_counts[cell];
+    if (molecules > 0) {
+      offset_start[cell] = position;
+      offset_end[cell] = position + molecules;
+    }
+    position += molecules;
+  }
   const auto offsets = arrow::Table::Make(
       arrow::schema({
           arrow::field("cell_idx", arrow::int32()),
@@ -3218,7 +3374,7 @@ InputStoreManifest write_encoded_full_store(
   manifest.has_molecule_rows = true;
   manifest.has_cell_gene_counts = true;
   manifest.has_cell_offsets = true;
-  manifest.n_molecules = encoded.obs_id.size();
+  manifest.n_molecules = encoded.size();
   manifest.n_cells = encoded.counts.cells.cell_ids.size();
   manifest.n_genes = encoded.counts.genes.size();
   manifest.has_z = encoded.has_z;
@@ -3715,30 +3871,65 @@ InputStoreMoleculeBlock load_input_store_molecule_range(
   return out;
 }
 
+// The store's cell-gene counts as a matrix with one row per cell. The file
+// is read row group by row group, twice: once for the number of entries of
+// each cell, once to place them, so that only the matrix itself is held.
 CellCountMatrix load_input_store_counts(const std::string& store_dir) {
   const auto paths = make_input_store_paths(store_dir);
   CellCountMatrix out;
   out.genes = load_input_store_gene_names(paths);
   out.cells = load_input_store_cell_table(paths, &out.transcript_counts, &out.crop_ids);
 
-  const auto counts = read_parquet_table(paths.counts_parquet);
-  const auto count_cell = read_int32_column(counts, "cell_idx");
-  const auto count_gene = read_int32_column(counts, "gene_idx");
-  const auto count_value = read_int32_column(counts, "count");
-  out.indptr.assign(out.cells.cell_ids.size() + 1, 0);
-  for (const int cell : count_cell) {
-    out.indptr[static_cast<std::size_t>(cell + 1)] += 1;
+  auto input = arrow_unwrap(arrow::io::ReadableFile::Open(paths.counts_parquet), "Open input-store counts parquet");
+  parquet::arrow::FileReaderBuilder builder;
+  arrow_check(builder.Open(input), "Open input-store counts parquet reader");
+  auto reader = arrow_unwrap(builder.Build(), "Build input-store counts parquet reader");
+  reader->set_use_threads(true);
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Read input-store counts schema");
+  const int cell_col = schema->GetFieldIndex("cell_idx");
+  const int gene_col = schema->GetFieldIndex("gene_idx");
+  const int count_col = schema->GetFieldIndex("count");
+  if (cell_col < 0 || gene_col < 0 || count_col < 0) {
+    throw std::runtime_error("input-store counts parquet is missing required columns");
+  }
+  const int n_row_groups = reader->num_row_groups();
+  const std::size_t n_cells = out.cells.cell_ids.size();
+  auto check_cell = [&](int cell) {
+    if (cell < 0 || static_cast<std::size_t>(cell) >= n_cells) {
+      throw std::runtime_error("cell_idx out of range in the input store's cell-gene counts");
+    }
+  };
+
+  out.indptr.assign(n_cells + 1, 0);
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    std::shared_ptr<arrow::Table> table;
+    arrow_check(reader->ReadRowGroup(rg, {cell_col}, &table), "Read input-store counts row group");
+    for (const int cell : read_int32_column(table, "cell_idx")) {
+      check_cell(cell);
+      out.indptr[static_cast<std::size_t>(cell) + 1] += 1;
+    }
   }
   for (std::size_t i = 1; i < out.indptr.size(); ++i) {
     out.indptr[i] += out.indptr[i - 1];
   }
-  out.indices.assign(count_cell.size(), 0);
-  out.values.assign(count_cell.size(), 0.0);
-  std::vector<int> write_pos = out.indptr;
-  for (std::size_t i = 0; i < count_cell.size(); ++i) {
-    const int pos = write_pos[static_cast<std::size_t>(count_cell[i])]++;
-    out.indices[static_cast<std::size_t>(pos)] = count_gene[i];
-    out.values[static_cast<std::size_t>(pos)] = static_cast<double>(count_value[i]);
+  const std::size_t n_entries = static_cast<std::size_t>(out.indptr.back());
+  out.indices.assign(n_entries, 0);
+  out.values.assign(n_entries, 0.0);
+  std::vector<std::int64_t> write_pos = out.indptr;
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    std::shared_ptr<arrow::Table> table;
+    arrow_check(
+        reader->ReadRowGroup(rg, {cell_col, gene_col, count_col}, &table),
+        "Read input-store counts row group");
+    const auto count_cell = read_int32_column(table, "cell_idx");
+    const auto count_gene = read_int32_column(table, "gene_idx");
+    const auto count_value = read_int32_column(table, "count");
+    for (std::size_t i = 0; i < count_cell.size(); ++i) {
+      const std::int64_t pos = write_pos[static_cast<std::size_t>(count_cell[i])]++;
+      out.indices[static_cast<std::size_t>(pos)] = count_gene[i];
+      out.values[static_cast<std::size_t>(pos)] = static_cast<double>(count_value[i]);
+    }
   }
   return out;
 }
@@ -3750,6 +3941,9 @@ InputStoreData load_input_store_numeric_data(const std::string& store_dir) {
   if (!out.manifest.has_molecules) {
     throw std::runtime_error("input store does not contain materialized molecules");
   }
+  require_molecule_table_capacity(
+      static_cast<std::int64_t>(out.manifest.n_molecules),
+      "Loading every molecule of the input store into one table (the fit reads the store in blocks of cells instead)");
 
   const auto gene_names = load_input_store_gene_names(paths);
   out.cells = load_input_store_cell_table(paths, nullptr, nullptr);
@@ -3786,6 +3980,9 @@ InputStoreData load_input_store_data(const std::string& store_dir) {
   if (!out.manifest.has_molecules) {
     throw std::runtime_error("input store does not contain materialized molecules");
   }
+  require_molecule_table_capacity(
+      static_cast<std::int64_t>(out.manifest.n_molecules),
+      "Loading every molecule of the input store into one table (the fit reads the store in blocks of cells instead)");
   const auto gene_names = load_input_store_gene_names(paths);
   out.cells = load_input_store_cell_table(paths, nullptr, nullptr);
   const auto molecules = read_parquet_table(paths.molecules_parquet);

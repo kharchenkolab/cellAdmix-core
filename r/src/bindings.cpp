@@ -2353,9 +2353,23 @@ NumericMatrix counts_to_r(
   return out;
 }
 
+// The row pointer of a count matrix as R integers. R's sparse matrix classes
+// index their entries with 32-bit integers, so a matrix of more entries
+// cannot be handed to R.
+IntegerVector count_row_pointer_to_r(const std::vector<std::int64_t>& indptr) {
+  if (!indptr.empty() && indptr.back() > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    throw std::runtime_error(
+        "The sparse count matrix has " + std::to_string(indptr.back()) +
+        " nonzero cell-gene entries; R's sparse matrices hold at most 2147483647 (2^31 - 1)");
+  }
+  IntegerVector out(indptr.size());
+  for (std::size_t i = 0; i < indptr.size(); ++i) out[static_cast<R_xlen_t>(i)] = static_cast<int>(indptr[i]);
+  return out;
+}
+
 List sparse_counts_to_r_list(const celladmix::CellCountMatrix& counts) {
   return List::create(
-      _["p"] = wrap(counts.indptr),
+      _["p"] = count_row_pointer_to_r(counts.indptr),
       _["i"] = wrap(counts.indices),
       _["x"] = wrap(counts.values),
       _["genes"] = wrap(counts.genes),
@@ -4002,7 +4016,10 @@ extern "C" SEXP _cellAdmixCore_celladmix_cluster_counts_matrix(
     SEXP seed_sexp) {
   try {
     celladmix::CellCountMatrix counts;
-    counts.indptr = as<std::vector<int>>(p_sexp);
+    {
+      const auto p = as<std::vector<int>>(p_sexp);
+      counts.indptr.assign(p.begin(), p.end());
+    }
     counts.indices = as<std::vector<int>>(i_sexp);
     counts.values = as<std::vector<double>>(x_sexp);
     counts.genes = as<std::vector<std::string>>(genes_sexp);
@@ -4012,11 +4029,11 @@ extern "C" SEXP _cellAdmixCore_celladmix_cluster_counts_matrix(
     counts.detected_genes.resize(counts.cells.cell_ids.size(), 0);
     for (std::size_t c = 0; c + 1 < counts.indptr.size(); ++c) {
       double total = 0.0;
-      for (int p = counts.indptr[c]; p < counts.indptr[c + 1]; ++p) {
+      for (std::int64_t p = counts.indptr[c]; p < counts.indptr[c + 1]; ++p) {
         total += counts.values[static_cast<std::size_t>(p)];
       }
       counts.transcript_counts[c] = static_cast<int>(total);
-      counts.detected_genes[c] = counts.indptr[c + 1] - counts.indptr[c];
+      counts.detected_genes[c] = static_cast<int>(counts.indptr[c + 1] - counts.indptr[c]);
     }
     counts.crop_ids.assign(counts.cells.cell_ids.size(), "");
     counts.cells.centroid_x.assign(counts.cells.cell_ids.size(), 0.0);

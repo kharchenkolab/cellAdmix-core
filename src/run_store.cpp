@@ -1878,10 +1878,7 @@ CellCountMatrix collect_run_counts(const std::string& path_or_dir, const RunLoad
       out.indices.push_back(entry.first);
       out.values.push_back(static_cast<double>(entry.second));
     }
-    if (out.indices.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-      throw std::runtime_error("Sparse run count matrix exceeds R dgCMatrix index capacity");
-    }
-    out.indptr.push_back(static_cast<int>(out.indices.size()));
+    out.indptr.push_back(static_cast<std::int64_t>(out.indices.size()));
   }
   return out;
 }
