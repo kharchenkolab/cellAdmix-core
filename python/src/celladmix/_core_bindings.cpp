@@ -42,6 +42,29 @@ std::vector<T> array_to_vector(const py::array_t<T, py::array::c_style | py::arr
   return std::vector<T>(a.data(), a.data() + a.size());
 }
 
+// The row (or column) pointer of a sparse matrix handed in from Python.
+// The steps that take such a matrix index its entries with int. The pointer
+// is received in 64 bits (scipy uses 64-bit positions for a matrix of more
+// than 2^31 - 1 entries) and a matrix beyond that size is refused; received
+// as 32-bit integers its positions would wrap without notice.
+//   indptr: the pointer array, one position per row (or column) and the total.
+//   what: the name of the binding function, for the message.
+using SparsePointerArray = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
+std::vector<int> sparse_pointer_to_int(const SparsePointerArray& indptr, const char* what) {
+  const std::int64_t* p = indptr.data();
+  std::vector<int> out(static_cast<std::size_t>(indptr.size()));
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    if (p[i] < 0 || p[i] > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error(
+          std::string(what) + ": the sparse matrix has a row pointer of " + std::to_string(p[i]) +
+          "; this step indexes the nonzero entries of a matrix with 32-bit integers and holds at most "
+          "2147483647 (2^31 - 1) of them");
+    }
+    out[i] = static_cast<int>(p[i]);
+  }
+  return out;
+}
+
 template <class T>
 py::array_t<T> vector_to_array(const std::vector<T>& v) {
   py::array_t<T> out(static_cast<py::ssize_t>(v.size()));
@@ -1070,7 +1093,7 @@ PYBIND11_MODULE(_core, m) {
 
   m.def(
       "fit_association_terms",
-      [](const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indptr,
+      [](const SparsePointerArray& counts_indptr,
          const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indices,
          const py::array_t<double, py::array::c_style | py::array::forcecast>& counts_values,
          int n_genes,
@@ -1086,7 +1109,7 @@ PYBIND11_MODULE(_core, m) {
         std::vector<celladmix::LowRankTerm> term_list;
         for (const auto& t : terms) term_list.push_back(low_rank_term(t.cast<py::tuple>()));
         const auto fixed_term = low_rank_term(fixed);
-        const auto indptr = array_to_vector<int>(counts_indptr);
+        const auto indptr = sparse_pointer_to_int(counts_indptr, "fit_association_terms");
         const auto indices = array_to_vector<int>(counts_indices);
         const auto values = array_to_vector<double>(counts_values);
         const auto cov = array_to_vector<double>(covariates);
@@ -1199,7 +1222,7 @@ PYBIND11_MODULE(_core, m) {
 
   m.def(
       "fit_generative",
-      [](const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indptr_in,
+      [](const SparsePointerArray& counts_indptr_in,
          const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indices_in,
          const py::array_t<double, py::array::c_style | py::array::forcecast>& counts_values_in,
          int n_genes,
@@ -1331,7 +1354,7 @@ PYBIND11_MODULE(_core, m) {
         if (verbose) opt.progress = make_progress_logger(true);
         // the counts, coordinates and labels arrive as arrays and are copied
         // once, without a Python object per entry
-        const auto counts_indptr = array_to_vector<int>(counts_indptr_in);
+        const auto counts_indptr = sparse_pointer_to_int(counts_indptr_in, "fit_generative");
         const auto counts_indices = array_to_vector<int>(counts_indices_in);
         const auto counts_values = array_to_vector<double>(counts_values_in);
         const auto x = array_to_vector<double>(x_in);
