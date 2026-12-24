@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 
 #include "celladmix/graph.hpp"
 #include "celladmix/ncv.hpp"
@@ -1043,13 +1044,30 @@ void write_ensemble_member_labels(
   auto label_rows = [&](std::int64_t end) {
     TranscriptTable local;
     local.genes = block.genes;
-    local.cells = block.cells;
     const auto take = static_cast<std::ptrdiff_t>(end);
     local.x.assign(block.x.begin(), block.x.begin() + take);
     local.y.assign(block.y.begin(), block.y.begin() + take);
     local.z.assign(block.z.begin(), block.z.begin() + take);
     local.gene_index.assign(block.gene_index.begin(), block.gene_index.begin() + take);
-    local.cell_index.assign(block.cell_index.begin(), block.cell_index.begin() + take);
+    // The cells of the block are numbered within the block, as the fit
+    // numbers the cells of its blocks. Projection and smoothing work cell by
+    // cell and split the cells of the table over the threads; with the cell
+    // numbers of the whole run, the few thousand cells of a block would all
+    // fall to one thread.
+    local.cell_index.reserve(static_cast<std::size_t>(end));
+    std::unordered_map<int, int> block_cell_of;
+    for (std::int64_t i = 0; i < end; ++i) {
+      const int cell = block.cell_index[static_cast<std::size_t>(i)];
+      if (cell < 0 || static_cast<std::size_t>(cell) >= block.cells.size()) {
+        throw std::runtime_error("cell_idx out of range in molecules.parquet");
+      }
+      auto found = block_cell_of.find(cell);
+      if (found == block_cell_of.end()) {
+        found = block_cell_of.emplace(cell, static_cast<int>(local.cells.size())).first;
+        local.cells.push_back(block.cells[static_cast<std::size_t>(cell)]);
+      }
+      local.cell_index.push_back(found->second);
+    }
     if (selected_writer) selected_writer->append(block_labels.data(), static_cast<std::size_t>(end));
     if (!pending.empty()) {
       const CellGraphs cell_graphs = build_cell_graphs(local, opts.graph_k, threads);
