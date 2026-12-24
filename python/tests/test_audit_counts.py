@@ -1,0 +1,188 @@
+"""The audit on counts held in the core against the audit on the same counts
+as a sparse matrix: the compact counts and their sums, every audit table,
+the evaluation of a correction stored as a run and of one that exists as a
+matrix, the exposure and remaining tables, the audit from the dataset, and
+the matrix built on demand. Every comparison is for exact equality."""
+
+import pickle
+import sys
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import sparse
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_generative import make_split_bundle  # noqa: E402
+
+AUDIT = dict(neighbor_k=6, min_target_cells=50, min_reference_cells=20, min_excess=50)
+
+
+def frames_equal(test, a, b):
+    pd.testing.assert_frame_equal(a.reset_index(drop=True), b.reset_index(drop=True), check_exact=True)
+
+
+class MatrixOnly:
+    """A correction that offers its counts as a matrix only, as the audit
+    took every correction before counts were held in the core."""
+
+    def __init__(self, correction):
+        self._correction = correction
+
+    def counts(self):
+        return self._correction.counts()
+
+
+class AuditCountsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from celladmix import CellAdmix
+        from celladmix.audit import CellAdmixAudit
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        annotation, cls.planted = make_split_bundle(root / "bundle")
+        cls.annotation = annotation.set_index("cell_id")["cell_type"]
+        cls.ds = CellAdmix(str(root / "bundle"), output_dir=str(root / "out"),
+                           annotation=cls.annotation, num_threads=2)
+        cls.fit = cls.ds.fit(rank=2, ncv_k=6, graph_k=4, nmf_iterations=20, nmf_n_runs=1,
+                             nmf_train_max_rows=200, seed=11, verbose=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            cls.core = cls.fit.audit_admixture(**AUDIT)
+            cls.matrix = CellAdmixAudit(cls.fit.counts(), cls.fit.cell_factors(), cls.ds.annotation, **AUDIT)
+            cls.model = cls.core.fit_generative(num_threads=2, verbose=False)
+            cls.realized = cls.model.realize(cls.fit, name="realized_for_counts", seed=3)
+            cls.count_level = cls.model.correct()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_compact_counts_and_their_sums_equal_the_matrix(self):
+        from celladmix import _core
+
+        matrix, genes, cells = self.fit.counts()
+        for threads in (1, 3):
+            held = _core.run_cell_gene_counts(str(self.fit.run_path), threads)
+            self.assertEqual((held.n_genes, held.n_cells, held.n_entries), (*matrix.shape, matrix.nnz))
+            self.assertEqual(held.genes(), list(genes))
+            self.assertEqual(held.cells(), list(cells))
+            arrays = held.to_arrays()
+            np.testing.assert_array_equal(arrays["data"], matrix.data)
+            np.testing.assert_array_equal(arrays["indices"], matrix.indices)
+            np.testing.assert_array_equal(arrays["indptr"], matrix.indptr)
+            np.testing.assert_array_equal(held.totals(threads), np.asarray(matrix.sum(axis=0)).ravel())
+            some_cells = np.arange(0, matrix.shape[1], 3)
+            some_genes = np.array([matrix.shape[0] - 1, 0, 2])
+            np.testing.assert_array_equal(held.gene_sums(some_cells, threads),
+                                          np.asarray(matrix[:, some_cells].sum(axis=1)).ravel())
+            np.testing.assert_array_equal(held.set_sums(some_genes, some_cells, threads),
+                                          np.asarray(matrix[some_genes][:, some_cells].sum(axis=0)).ravel())
+        with self.assertRaises(RuntimeError):
+            held.gene_sums(np.array([matrix.shape[1]]), 1)
+        # The count accessors give their arrays as numpy arrays.
+        raw = _core.collect_counts(str(self.fit.run_path), 2)
+        for key in ("data", "indices", "indptr"):
+            self.assertIsInstance(raw[key], np.ndarray)
+        self.assertEqual(raw["indptr"].dtype, np.int64)
+
+    def test_audit_tables_are_those_of_the_matrix_audit(self):
+        from celladmix.audit import _CoreCounts, _MatrixCounts
+
+        self.assertIsInstance(self.core._counts, _CoreCounts)
+        self.assertIsInstance(self.matrix._counts, _MatrixCounts)
+        pairs = self.core.pairs()
+        self.assertTrue(pairs["detected"].any())
+        frames_equal(self, pairs, self.matrix.pairs())
+        frames_equal(self, self.core.skipped_pairs(), self.matrix.skipped_pairs())
+        frames_equal(self, self.core.detection_evidence(), self.matrix.detection_evidence())
+        for source, target in zip(pairs["source"], pairs["target"]):
+            a, b = self.core.markers(source, target), self.matrix.markers(source, target)
+            self.assertEqual((a["pool"], a["strict"], a["induced"]), (b["pool"], b["strict"], b["induced"]))
+            frames_equal(self, a["induced_stats"], b["induced_stats"])
+        frames_equal(self, self.core.exposure(), self.matrix.exposure())
+        np.testing.assert_array_equal(self.core._totals, self.matrix._totals)
+        self.assertTrue(self.core._genes.identical(self.matrix._genes))
+        self.assertTrue(self.core._cells.identical(self.matrix._cells))
+        np.testing.assert_array_equal(self.core._profiles, self.matrix._profiles)
+
+    def reports_equal(self, a, b):
+        frames_equal(self, a.pairs(), b.pairs())
+        frames_equal(self, a.false_removal(), b.false_removal())
+        frames_equal(self, a.yardstick(), b.yardstick())
+        frames_equal(self, a.yardstick_genes(), b.yardstick_genes())
+        self.assertEqual({k: repr(v) for k, v in a.summary().items()}, {k: repr(v) for k, v in b.summary().items()})
+
+    def test_evaluation_of_a_stored_correction_and_of_a_matrix_correction(self):
+        from celladmix.audit import _CoreCounts, _MatrixCounts
+
+        pair = self.core.pairs(detected_only=True).iloc[0]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            # A correction stored as a run: its counts are held in the core
+            # for the audit of a fit, and taken as a matrix otherwise.
+            self.assertIsInstance(self.core._counts_after(self.realized), _CoreCounts)
+            self.assertIsInstance(self.core._counts_after(MatrixOnly(self.realized)), _MatrixCounts)
+            self.assertIsInstance(self.matrix._counts_after(self.realized), _MatrixCounts)
+            # A correction that exists as a matrix of fractional counts.
+            self.assertIsInstance(self.core._counts_after(self.count_level), _MatrixCounts)
+            self.assertTrue(np.any(self.count_level.counts()[0].data % 1 != 0))
+            for correction in (self.realized, self.count_level):
+                on_core = self.core.evaluate(correction, yardstick_min_molecules=50)
+                self.assertGreater(len(on_core.pairs()), 0)
+                self.assertGreater(len(on_core.yardstick_genes()), 0)
+                self.reports_equal(on_core, self.matrix.evaluate(correction, yardstick_min_molecules=50))
+                self.reports_equal(on_core, self.core.evaluate(MatrixOnly(correction), yardstick_min_molecules=50))
+                for audit in (self.matrix,):
+                    frames_equal(self, self.core.exposure(correction=correction), audit.exposure(correction=correction))
+                    frames_equal(self, self.core.exposure(pair.source, pair.target, correction=correction),
+                                 audit.exposure(pair.source, pair.target, correction=correction))
+                    frames_equal(self, self.core.exposure(pair.source, pair.target, correction=correction, strict=False),
+                                 audit.exposure(pair.source, pair.target, correction=correction, strict=False))
+                    frames_equal(self, self.core.remaining({"c": correction}), audit.remaining({"c": correction}))
+
+    def test_matrix_on_demand_and_a_stored_audit(self):
+        from celladmix.audit import _MatrixCounts
+
+        matrix, genes, cells = self.fit.counts()
+        built = self.core._matrix
+        self.assertTrue(sparse.isspmatrix_csc(built))
+        self.assertEqual((built != matrix).nnz, 0)
+        np.testing.assert_array_equal(built.indices, matrix.indices)
+        self.assertIs(self.core._matrix, built)   # built once
+        # The generative model of the audit on core counts is that of the matrix audit.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            other = self.matrix.fit_generative(num_threads=2, init="clusters", verbose=False)
+            mine = self.core.fit_generative(num_threads=2, init="clusters", verbose=False)
+        np.testing.assert_array_equal(np.asarray(mine._removed), np.asarray(other._removed))
+        # A stored audit carries its counts as a matrix and gives the same tables.
+        restored = pickle.loads(pickle.dumps(self.core))
+        self.assertIsInstance(restored._counts, _MatrixCounts)
+        frames_equal(self, restored.pairs(), self.core.pairs())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.reports_equal(restored.evaluate(self.realized, yardstick_min_molecules=50),
+                               self.core.evaluate(self.realized, yardstick_min_molecules=50))
+
+    def test_dataset_audit_is_that_of_the_store_matrix(self):
+        from celladmix.audit import CellAdmixAudit, _CoreCounts
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from_dataset = self.ds.audit_admixture(**AUDIT)
+            matrix, genes, cells, table = self.ds._store_counts()
+            from_matrix = CellAdmixAudit((matrix, genes, cells), table, self.ds.annotation, **AUDIT)
+        self.assertIsInstance(from_dataset._counts, _CoreCounts)
+        self.assertTrue(from_dataset.pairs()["detected"].any())
+        frames_equal(self, from_dataset.pairs(), from_matrix.pairs())
+        frames_equal(self, from_dataset.detection_evidence(), from_matrix.detection_evidence())
+        frames_equal(self, from_dataset.exposure(), from_matrix.exposure())
+
+
+if __name__ == "__main__":
+    unittest.main()

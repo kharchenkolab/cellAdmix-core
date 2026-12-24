@@ -30,12 +30,118 @@ SPECIFIC_RATIO = 3.0
 MIN_SPECIFIC_MARKERS = 3
 
 
-def _pseudobulk(matrix, cell_index, cells, scale=1e6):
+class _MatrixCounts:
+    """Counts given as a sparse matrix (genes x cells), as for an audit
+    built from a matrix and for a correction that exists as a matrix (the
+    count-level correction of the generative model). The sums are taken
+    with the matrix expressions the audit has always used, so a matrix of
+    fractional values gives the same floating-point results as before."""
+
+    def __init__(self, matrix, genes, cells):
+        self._given = matrix
+        self.matrix = matrix.tocsc()
+        self.genes = pd.Index(genes)
+        self.cells = pd.Index([str(c) for c in cells])
+        self._rows = None
+
+    def totals(self):
+        # summed over the matrix as it was given; only the matrix
+        # compressed by column is kept afterwards
+        given, self._given = self._given, None
+        return np.asarray((self.matrix if given is None else given).sum(axis=0)).ravel()
+
+    def rows(self):
+        # the same counts compressed by row, for the per-pair gene blocks
+        if self._rows is None:
+            self._rows = self.matrix.tocsr()
+        return self._rows
+
+    def release_rows(self):
+        self._rows = None
+
+    def gene_sums(self, cols):
+        """Per gene, the sum over the cells ``cols``."""
+        return np.asarray(self.matrix[:, cols].sum(axis=1)).ravel()
+
+    def gene_block_sums(self, genes, cols):
+        """Per listed gene, the sum over the cells ``cols``."""
+        return _row_block_sum(self.rows(), genes, cols, axis=1)
+
+    def set_sums(self, genes, cols):
+        """Per cell of ``cols``, the sum over the listed genes (from the
+        matrix compressed by row)."""
+        return _row_block_sum(self.rows(), genes, cols, axis=0)
+
+    def set_sums_by_column(self, genes, cols):
+        """The same sums taken from the matrix compressed by column."""
+        return np.asarray(self.matrix[genes][:, cols].sum(axis=0)).ravel()
+
+
+class _CoreCounts:
+    """Counts of a run or an input store held in the core
+    (``_core.CellGeneCounts``, 8 bytes per nonzero entry). The audit takes
+    its sums there, on the dataset's threads, and Python holds no matrix.
+    The counts are whole molecules, so every sum is exact and equals the
+    sum a sparse matrix of the same counts gives. ``matrix`` builds the
+    sparse matrix when a step asks for it (the generative model, the
+    annotation tree)."""
+
+    def __init__(self, handle, num_threads=1, gene_name=None):
+        self.handle = handle
+        self.num_threads = max(1, int(num_threads or 1))
+        # (the count accessor of a fit names its gene index)
+        self.genes = pd.Index(handle.genes(), name=gene_name)
+        self.cells = pd.Index([str(c) for c in handle.cells()])
+        self._matrix = None
+
+    @property
+    def matrix(self):
+        if self._matrix is None:
+            from scipy import sparse
+
+            raw = self.handle.to_arrays()
+            self._matrix = sparse.csc_matrix(
+                (raw["data"], raw["indices"], raw["indptr"]),
+                shape=(len(self.genes), len(self.cells)))
+        return self._matrix
+
+    def totals(self):
+        return self.handle.totals(self.num_threads)
+
+    def rows(self):
+        return None
+
+    def release_rows(self):
+        pass
+
+    def gene_sums(self, cols):
+        return self.handle.gene_sums(np.asarray(cols, dtype=np.int32), self.num_threads)
+
+    def gene_block_sums(self, genes, cols):
+        return self.gene_sums(cols)[np.asarray(genes, dtype=int)]
+
+    def set_sums(self, genes, cols):
+        return self.handle.set_sums(np.asarray(genes, dtype=np.int32),
+                                    np.asarray(cols, dtype=np.int32), self.num_threads)
+
+    set_sums_by_column = set_sums
+
+
+def _gene_sums(counts, cols):
+    """Per gene, the sum over the cells ``cols`` of counts held in either
+    form or given as a sparse matrix (genes x cells)."""
+    if isinstance(counts, (_MatrixCounts, _CoreCounts)):
+        return counts.gene_sums(cols)
+    return np.asarray(counts[:, cols].sum(axis=1)).ravel()
+
+
+def _pseudobulk(counts, cell_index, cells, scale=1e6):
     cols = cell_index.get_indexer(cells)
     cols = cols[cols >= 0]
     if not len(cols):
-        return np.full(matrix.shape[0], np.nan)
-    sums = np.asarray(matrix[:, cols].sum(axis=1)).ravel()
+        n_genes = len(counts.genes) if isinstance(counts, (_MatrixCounts, _CoreCounts)) else counts.shape[0]
+        return np.full(n_genes, np.nan)
+    sums = _gene_sums(counts, cols)
     return sums / max(sums.sum(), 1) * scale
 
 
@@ -168,7 +274,7 @@ def _excess_vs_ref(rates, ref_rate):
     return float((np.maximum(rates["rate"] - ref_rate, 0) * rates["totals"]).sum())
 
 
-def _interface_profile(matrix, s_cols, dist_T, radii=(30.0, 100.0, np.inf),
+def _interface_profile(counts, s_cols, dist_T, radii=(30.0, 100.0, np.inf),
                        min_molecules=3e4):
     """Expression profile of the source cells that actually border the
     target type. Cell states are not uniform across a tissue: source cells
@@ -184,14 +290,14 @@ def _interface_profile(matrix, s_cols, dist_T, radii=(30.0, 100.0, np.inf),
         sel = s_cols[d <= r]
         if not len(sel):
             continue
-        cnt = np.asarray(matrix[:, sel].sum(axis=1), dtype=float).ravel()
+        cnt = np.asarray(_gene_sums(counts, sel), dtype=float).ravel()
         if cnt.sum() >= min_molecules or not np.isfinite(r):
             return cnt / max(cnt.sum(), 1.0)
-    cnt = np.asarray(matrix[:, s_cols].sum(axis=1), dtype=float).ravel()
+    cnt = np.asarray(_gene_sums(counts, s_cols), dtype=float).ravel()
     return cnt / max(cnt.sum(), 1.0)
 
 
-def _screen_panel(rows_matrix, totals, candidates, cols_exposed, cols_unexposed,
+def _screen_panel(counts, totals, candidates, cols_exposed, cols_unexposed,
                   source_profile, n_pool=20, z_min=8.0,
                   excess_min=50.0, profile_cv=0.15):
     """Exclude likely induced genes from the marker panel.
@@ -217,8 +323,12 @@ def _screen_panel(rows_matrix, totals, candidates, cols_exposed, cols_unexposed,
     if t_exp <= 0 or t_un <= 0 or not len(gset):
         return (np.asarray(candidates[:n_pool]), np.array([], dtype=int),
                 empty_stats)
-    m_exp = _row_block_sum(rows_matrix, gset, cols_exposed, axis=1)
-    m_un = _row_block_sum(rows_matrix, gset, cols_unexposed, axis=1)
+    if isinstance(counts, (_MatrixCounts, _CoreCounts)):
+        m_exp = counts.gene_block_sums(gset, cols_exposed)
+        m_un = counts.gene_block_sums(gset, cols_unexposed)
+    else:  # a sparse matrix compressed by row
+        m_exp = _row_block_sum(counts, gset, cols_exposed, axis=1)
+        m_un = _row_block_sum(counts, gset, cols_unexposed, axis=1)
     excess = m_exp - m_un / t_un * t_exp
     var_count = m_exp + (t_exp / t_un) ** 2 * m_un + 1
     psi = np.maximum(source_profile[gset], 0.0)
@@ -250,7 +360,8 @@ class CellAdmixAudit:
         ``(matrix, genes, cell_ids)``, a cell table with ``cell_id``/``x``/
         ``y`` columns, and a cell-type annotation. No factorization is
         involved; ``from_fit`` and ``from_dataset`` construct these from
-        the respective objects."""
+        the respective objects, with the counts held in the core instead
+        of a matrix."""
         from ._score_utils import source_exposure_counts, source_nearest_distance
 
         if annotation is None:
@@ -259,14 +370,12 @@ class CellAdmixAudit:
             q_thresh=q_thresh, min_excess=min_excess)
         self._default_init = "clusters"
         self._cells_table = cells
-        matrix, genes, cell_ids = counts
-        self._matrix = matrix.tocsc()
-        self._genes = pd.Index(genes)
-        self._cells = pd.Index([str(c) for c in cell_ids])
-        self._totals = np.asarray(matrix.sum(axis=0)).ravel()
-        # the same counts compressed by row, for the per-pair gene blocks
-        # (not kept: the audit is pickled with the models it serves)
-        rows_matrix = self._matrix.tocsr()
+        if not isinstance(counts, (_CoreCounts, _MatrixCounts)):
+            counts = _MatrixCounts(*counts)
+        self._counts = counts
+        self._genes = counts.genes
+        self._cells = counts.cells
+        self._totals = counts.totals()
         exp_counts, types = source_exposure_counts(cells, annotation,
             neighbor_k=neighbor_k)
         exp_df = pd.DataFrame(exp_counts, columns=types,
@@ -290,7 +399,7 @@ class CellAdmixAudit:
         near_df = pd.DataFrame(near_dist, columns=near_types,
             index=cells["cell_id"].astype(str))
         profiles = np.column_stack([
-            _pseudobulk(self._matrix, self._cells,
+            _pseudobulk(counts, self._cells,
                 ctypes.index[ctypes == t]) for t in types])
         self._profiles = profiles
         top = np.array(types)[np.argmax(profiles, axis=1)]
@@ -320,7 +429,7 @@ class CellAdmixAudit:
                     self._skip(source, target, "few target cells without a source neighbor",
                                len(T_cells), int((expo == 0).sum()))
                     continue
-                baseline = _pseudobulk(self._matrix, self._cells, T_cells[expo == 0])
+                baseline = _pseudobulk(counts, self._cells, T_cells[expo == 0])
                 bins = pd.cut(expo, BIN_EDGES, labels=BIN_LABELS).astype(str)
                 cols = self._cells.get_indexer(T_cells)
                 tot = self._totals[cols]
@@ -328,10 +437,10 @@ class CellAdmixAudit:
                     np.nan_to_num(baseline), n_pool=10 * n_pool)
                 S_cells = ctypes.index[ctypes == source]
                 S_cells = S_cells[self._cells.get_indexer(S_cells) >= 0]
-                psi_interface = _interface_profile(self._matrix,
+                psi_interface = _interface_profile(counts,
                     self._cells.get_indexer(S_cells),
                     near_df.loc[S_cells, target].to_numpy())
-                pool, induced, induced_stats = _screen_panel(rows_matrix,
+                pool, induced, induced_stats = _screen_panel(counts,
                     self._totals, list(candidates), cols[expo > 0], cols[expo == 0],
                     psi_interface, n_pool=n_pool)
                 if len(pool) < 3:
@@ -340,7 +449,7 @@ class CellAdmixAudit:
                     continue
                 strict = pool[np.nan_to_num(baseline)[pool] <
                     0.05 * profiles[pool, s_idx]]
-                mk_by_cell = _row_block_sum(rows_matrix, pool, cols, axis=0)
+                mk_by_cell = counts.set_sums(pool, cols)
                 rates = _bin_rates(mk_by_cell, tot, bins)
                 excess_gradient, p = _excess(rates)
                 # The reported leakage is measured against the ambient
@@ -360,7 +469,7 @@ class CellAdmixAudit:
                     totals=[float(tot[z].sum()) for z in zero_by_K.values()]))
                 excess = _excess_vs_ref(rates, ref_rate)
                 if len(strict) >= 2:
-                    mks = _row_block_sum(rows_matrix, strict, cols, axis=0)
+                    mks = counts.set_sums(strict, cols)
                     rates_strict = _bin_rates(mks, tot, bins)
                     ref_s, _, _, _ = _reference_rate(mks, tot, zero_by_K)
                     excess_strict = _excess_vs_ref(rates_strict, ref_s)
@@ -381,7 +490,9 @@ class CellAdmixAudit:
                     reference_rate_unexposed=ref_unexposed,
                     excess_strict=excess_strict, coverage=coverage,
                     target_molecules=float(tot.sum()))
-        del rows_matrix
+        # (the counts by row are not kept: the audit is pickled with the
+        # models it serves)
+        counts.release_rows()
         pvals = np.array([d["p"] for d in self._pairs.values()])
         if len(pvals):
             order = np.argsort(pvals)
@@ -470,7 +581,7 @@ class CellAdmixAudit:
         against)."""
         if "marker_ratio" not in d:
             base_cols = d["cols"][np.asarray(d["bins"]) == "0"]
-            sums = np.asarray(self._matrix[:, base_cols].sum(axis=1)).ravel()
+            sums = self._counts.gene_sums(base_cols)
             baseline = sums[d["pool"]] / max(float(sums.sum()), 1.0) * 1e6
             s_idx = self._types.index(d["source"])
             d["marker_ratio"] = self._profiles[d["pool"], s_idx] / np.maximum(baseline, 1e-9)
@@ -484,8 +595,15 @@ class CellAdmixAudit:
         expression-program initialization to this fit's factor-labeled
         molecules — the validated configuration, and the one that
         preserves the most induced biology on large panels."""
+        from . import _core
+
         annotation = getattr(getattr(fit, "dataset", None), "annotation", None)
-        audit = cls(fit.counts(), fit.cell_factors(), annotation, **kwargs)
+        if annotation is None:
+            raise ValueError("audit_admixture requires a cell-type annotation")
+        threads = getattr(getattr(fit, "dataset", None), "num_threads", 1) or 1
+        counts = _CoreCounts(_core.run_cell_gene_counts(str(fit.run_path), int(threads)), threads,
+                             gene_name="gene")
+        audit = cls(counts, fit.cell_factors(), annotation, **kwargs)
         audit._default_init = fit
         return audit
 
@@ -493,8 +611,15 @@ class CellAdmixAudit:
     def from_dataset(cls, dataset, **kwargs):
         """The audit straight from the dataset's input store — no
         factorization of any kind is run or required."""
-        matrix, genes, cells, table = dataset._store_counts()
-        return cls((matrix, genes, cells), table, dataset.annotation, **kwargs)
+        from . import _core
+
+        if dataset.annotation is None:
+            raise ValueError("audit_admixture requires a cell-type annotation")
+        dataset.ensure_store(materialize_molecules=False, verbose=False)
+        handle = _core.store_cell_gene_counts(str(dataset.store_dir))
+        table = pd.DataFrame(dict(cell_id=handle.cells(), x=handle.cell_x(), y=handle.cell_y()))
+        counts = _CoreCounts(handle, getattr(dataset, "num_threads", 1) or 1)
+        return cls(counts, table, dataset.annotation, **kwargs)
 
     def fit_generative(self, **kwargs):
         """Fit the generative admixture model on the detected pairs.
@@ -592,7 +717,39 @@ class CellAdmixAudit:
             else "admixed molecules")
         return ax
 
-    def _state_rates(self, matrix, source=None, target=None, strict=True):
+    @property
+    def _matrix(self):
+        """The counts as a sparse matrix (genes x cells). An audit of a fit
+        or a dataset holds its counts in the core and builds the matrix
+        only when a step asks for it."""
+        return self._counts.matrix
+
+    def __getstate__(self):
+        # A stored audit carries its counts as a matrix: the counts held in
+        # the core belong to the process.
+        state = dict(self.__dict__)
+        counts = state.get("_counts")
+        if isinstance(counts, _CoreCounts):
+            state["_counts"] = _MatrixCounts(counts.matrix, counts.genes, counts.cells)
+        return state
+
+    def _counts_after(self, correction):
+        """The counts after ``correction`` in the audit's gene and cell
+        order: the counts of its run held in the core when the audit's own
+        counts are and the correction is stored as a run of the same genes
+        and cells, and its aligned matrix otherwise."""
+        own = self._counts
+        collect = getattr(correction, "_cell_gene_counts", None)
+        if isinstance(own, _CoreCounts) and collect is not None:
+            after = _CoreCounts(collect(own.num_threads), own.num_threads)
+            if after.genes.equals(self._genes) and after.cells.equals(self._cells):
+                return after
+        after, genes, cells = correction.counts()
+        after = _align_counts(after, pd.Index(genes),
+            pd.Index([str(c) for c in cells]), self._genes, self._cells)
+        return _MatrixCounts(after, self._genes, self._cells)
+
+    def _state_rates(self, counts, source=None, target=None, strict=True):
         if source is None:
             # Pool each pair's excess over its own ambient reference.
             # Pooling raw rates would mix pairs with very different
@@ -607,7 +764,7 @@ class CellAdmixAudit:
                     continue
                 n_pairs += 1
                 genes = d["strict"] if strict and len(d["strict"]) >= 2 else d["pool"]
-                mk = np.asarray(matrix[genes][:, d["cols"]].sum(axis=0)).ravel()
+                mk = counts.set_sums_by_column(genes, d["cols"])
                 rates = _bin_rates(mk, self._totals[d["cols"]], np.asarray(d["bins"]))
                 # each pair's excess over its own ambient reference, so the
                 # zero-neighbor bin shows its structured contamination too
@@ -629,7 +786,7 @@ class CellAdmixAudit:
                 rate_hi=(excess + 1.96 * sd) / denom))
         d = self._pair(source, target)
         genes = d["strict"] if strict and len(d["strict"]) >= 2 else d["pool"]
-        mk = np.asarray(matrix[genes][:, d["cols"]].sum(axis=0)).ravel()
+        mk = counts.set_sums_by_column(genes, d["cols"])
         return _bin_rates(mk, self._totals[d["cols"]], np.asarray(d["bins"]))
 
     def plot_annotation_tree(self, annotation=None, *, levels=None, **kwargs):
@@ -656,12 +813,9 @@ class CellAdmixAudit:
         ``reference_kind``."""
         if (source is None) != (target is None):
             raise ValueError("Provide both source and target, or neither for the cumulative view")
-        states = [("before", self._matrix)]
+        states = [("before", self._counts)]
         if correction is not None:
-            after, genes, cells = correction.counts()
-            after = _align_counts(after, pd.Index(genes),
-                pd.Index([str(c) for c in cells]), self._genes, self._cells)
-            states.append(("after cleanup", after))
+            states.append(("after cleanup", self._counts_after(correction)))
         frames = []
         for name, mat in states:
             rates = self._state_rates(mat, source, target, strict).copy()
@@ -671,7 +825,7 @@ class CellAdmixAudit:
         if source is not None:
             d = self._pair(source, target)
             genes = d["strict"] if strict and len(d["strict"]) >= 2 else d["pool"]
-            mk0 = np.asarray(self._matrix[genes][:, d["cols"]].sum(axis=0)).ravel()
+            mk0 = self._counts.set_sums_by_column(genes, d["cols"])
             df["reference_rate"] = float(mk0[d["ref_mask"]].sum()) / max(
                 float(self._totals[d["cols"]][d["ref_mask"]].sum()), 1.0)
             df["reference_kind"] = d["reference_kind"]
@@ -715,11 +869,9 @@ class CellAdmixAudit:
         the dataset, as % of all molecules before any correction, uncorrected
         and after each given correction, with 95% intervals."""
         corrections = corrections or {}
-        states = {"uncorrected": self._matrix}
+        states = {"uncorrected": self._counts}
         for name, corr in corrections.items():
-            after, genes, cells = corr.counts()
-            states[name] = _align_counts(after, pd.Index(genes),
-                pd.Index([str(c) for c in cells]), self._genes, self._cells)
+            states[name] = self._counts_after(corr)
         denom = max(self._totals.sum(), 1)
         ys, los, his = [], [], []
         for mat in states.values():
@@ -727,7 +879,7 @@ class CellAdmixAudit:
             for d in self._pairs.values():
                 if not d["detected"]:
                     continue
-                mk = np.asarray(mat[d["pool"]][:, d["cols"]].sum(axis=0)).ravel()
+                mk = mat.set_sums_by_column(d["pool"], d["cols"])
                 rates = _bin_rates(mk, self._totals[d["cols"]], np.asarray(d["bins"]))
                 r0 = float(rates.loc[rates["bin"] == "0", "rate"].iloc[0])
                 exposed = rates[rates["bin"] != "0"]
@@ -762,11 +914,8 @@ class CellAdmixAudit:
         did not detect, such as the pairs a group's correction fitted
         because other samples detected them; they are reported with
         ``detected`` false and left out of the summary."""
-        after, genes, cells = correction.counts()
-        after = _align_counts(after, pd.Index(genes),
-            pd.Index([str(c) for c in cells]), self._genes, self._cells)
-        rows_after = after.tocsr()
-        rows_before = self._matrix.tocsr()
+        after = self._counts_after(correction)
+        before = self._counts
         extra = set() if extra_pairs is None else set(zip(extra_pairs["source"], extra_pairs["target"]))
         rows = []
         for d in self._pairs.values():
@@ -781,7 +930,7 @@ class CellAdmixAudit:
                     float(tot[mask].sum()), 1.0)
 
             def power_vs_ref(genes, rates_before, ref_before):
-                mk = _row_block_sum(rows_after, genes, cols, axis=0)
+                mk = after.set_sums(genes, cols)
                 rates_a = _bin_rates(mk, tot, d["bins"])
                 eb = _excess_vs_ref(rates_before, ref_before)
                 ea = _excess_vs_ref(rates_a, min(ref_of(mk), ref_before))
@@ -790,7 +939,7 @@ class CellAdmixAudit:
             sens = power_vs_ref(d["pool"], d["rates"], d["reference_rate"])
             sens_strict = np.nan
             if d["rates_strict"] is not None:
-                mks_b = _row_block_sum(rows_before, d["strict"], cols, axis=0)
+                mks_b = before.set_sums(d["strict"], cols)
                 sens_strict = power_vs_ref(d["strict"], d["rates_strict"],
                     ref_of(mks_b))
             rows.append(dict(source=d["source"], target=d["target"],
@@ -807,13 +956,15 @@ class CellAdmixAudit:
             tc = self._ctypes.index[self._ctypes == t]
             cols = self._cells.get_indexer(tc)
             cols = cols[cols >= 0]
-            before = float(_row_block_sum(rows_before, gene_idx, cols, axis=0).sum())
-            post = float(_row_block_sum(rows_after, gene_idx, cols, axis=0).sum())
-            fr_rows.append(dict(cell_type=t, own_marker_molecules=before,
-                false_removal=1 - post / max(before, 1)))
+            own = float(before.set_sums(gene_idx, cols).sum())
+            post = float(after.set_sums(gene_idx, cols).sum())
+            fr_rows.append(dict(cell_type=t, own_marker_molecules=own,
+                false_removal=1 - post / max(own, 1)))
         false_removal = pd.DataFrame(fr_rows)
         yardstick_genes = self._yardstick_genes(after, yardstick_min_molecules)
         yardstick = _yardstick_by_type(yardstick_genes)
+        before.release_rows()
+        after.release_rows()
         severe = false_removal[(false_removal["false_removal"] > 0.25)
             & (false_removal["own_marker_molecules"] >= OWN_MARKER_WARN_MIN)]
         for _, row in severe.iterrows():
@@ -857,8 +1008,8 @@ class CellAdmixAudit:
             cols = next(iter(pairs_in.values()))["cols"]
             tot = self._totals[cols]
             total = float(tot.sum())
-            content = np.asarray(self._matrix[:, cols].sum(axis=1)).ravel()
-            kept = np.asarray(after[:, cols].sum(axis=1)).ravel()
+            content = self._counts.gene_sums(cols)
+            kept = after.gene_sums(cols)
             others = np.array([i for i in range(len(types)) if i != ti])
             shedding = types[others[np.argmax(self._profiles[:, others], axis=1)]]
             for source, d in pairs_in.items():
@@ -868,7 +1019,7 @@ class CellAdmixAudit:
                                        & (content >= min_molecules))
                 if far_total <= 0 or len(genes) == 0:
                     continue
-                far = np.asarray(self._matrix[:, cols[mask]].sum(axis=1)).ravel()
+                far = self._counts.gene_sums(cols[mask])
                 for g in genes:
                     expected_own = far[g] / far_total * total
                     rows.append(dict(cell_type=t, gene=str(self._genes[g]),

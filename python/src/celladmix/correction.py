@@ -44,6 +44,12 @@ class CellAdmixCorrection:
             path = self.run_path / "correction_summary.parquet"
         return pd.read_parquet(path)
 
+    def _cell_gene_counts(self, num_threads: int = 1):
+        """The corrected run's counts held in the core (see
+        ``_core.CellGeneCounts``), read from its molecules on
+        ``num_threads`` threads; the audit takes its sums there."""
+        return _core.run_cell_gene_counts(str(self.run_path), int(num_threads))
+
     def counts(self):
         """Return corrected counts as a scipy CSC matrix with genes x cells orientation."""
         from scipy import sparse

@@ -240,7 +240,8 @@ class CellAdmixFit:
         from scipy import sparse
         import numpy as np
 
-        raw = _core.collect_counts(str(self.run_path))
+        threads = int(getattr(self.dataset, "num_threads", 1) or 1)
+        raw = _core.collect_counts(str(self.run_path), threads)
         data = np.asarray(raw["data"], dtype=float)
         indices = np.asarray(raw["indices"], dtype=np.int32)
         indptr = np.asarray(raw["indptr"], dtype=np.int64)
