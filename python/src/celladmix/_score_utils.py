@@ -141,29 +141,45 @@ def _benjamini_hochberg(values: pd.Series) -> np.ndarray:
     out[order] = np.minimum(ranked, 1.0)
     return out
 
-def source_exposure_counts(cells: pd.DataFrame, annotation, *, neighbor_k: int = 15, types=None):
+def cell_annotation_labels(cell_ids, annotation) -> list:
+    """The label of each cell id as text, ``str(annotation.get(id, None))``:
+    the text of the label, and ``"None"`` for a cell without one. For a
+    Series with one entry per cell the labels are looked up in one pass
+    over its index, with the same result."""
+    ids = [str(c) for c in cell_ids]
+    if isinstance(annotation, pd.Series) and annotation.index.is_unique:
+        found = annotation.index.get_indexer(ids)
+        values = annotation.to_numpy(dtype=object)
+        return [str(values[i]) if i >= 0 else "None" for i in found]
+    return [str(annotation.get(c, None)) for c in ids]
+
+
+def source_exposure_counts(cells: pd.DataFrame, annotation, *, neighbor_k: int = 15, types=None,
+                           labels=None, num_threads: int = 1):
     """Count annotated cell types among each cell's k nearest neighbor cells.
 
     Returns ``(counts, types)`` where counts is an ``len(cells) x len(types)``
     array aligned to the rows of ``cells``. Unannotated cells occupy space as
     neighbors but contribute no counts. ``types`` fixes the column set, so
     counts computed sample by sample (each within its own neighborhoods) can
-    be stacked.
+    be stacked. ``labels`` gives the cells' labels when they were looked up
+    already (:func:`cell_annotation_labels`); the neighbors are searched on
+    ``num_threads`` threads, with the same result.
     """
     from . import _core
 
     types = list(types) if types is not None else sorted(map(str, pd.Series(annotation).dropna().unique()))
     type_index = {t: i for i, t in enumerate(types)}
-    codes = [
-        type_index.get(str(annotation.get(str(c), None)), -1)
-        for c in cells["cell_id"].astype(str)
-    ]
+    if labels is None:
+        labels = cell_annotation_labels(cells["cell_id"], annotation)
+    codes = [type_index.get(label, -1) for label in labels]
     raw = _core.cell_neighbor_type_counts(
         cells["x"].astype(float).tolist(),
         cells["y"].astype(float).tolist(),
         codes,
         len(types),
         int(neighbor_k),
+        int(num_threads),
     )
     counts = np.asarray(raw["data"], dtype=float).reshape(raw["rows"], raw["cols"])
     return counts, types
@@ -198,25 +214,26 @@ def source_range_density(cells: pd.DataFrame, annotation, *, r_in: float = 20.0,
     return counts / area, types
 
 
-def source_nearest_distance(cells: pd.DataFrame, annotation):
+def source_nearest_distance(cells: pd.DataFrame, annotation, *, labels=None, num_threads: int = 1):
     """Distance from every cell to the nearest cell of each annotated type.
 
     Returns ``(dist, types)`` with dist aligned to the rows of ``cells``;
-    infinity for types with no cells.
+    infinity for types with no cells. ``labels`` and ``num_threads`` as in
+    :func:`source_exposure_counts`.
     """
     from . import _core
 
     types = sorted(map(str, pd.Series(annotation).dropna().unique()))
     type_index = {t: i for i, t in enumerate(types)}
-    codes = [
-        type_index.get(str(annotation.get(str(c), None)), -1)
-        for c in cells["cell_id"].astype(str)
-    ]
+    if labels is None:
+        labels = cell_annotation_labels(cells["cell_id"], annotation)
+    codes = [type_index.get(label, -1) for label in labels]
     raw = _core.cell_nearest_type_distance(
         cells["x"].astype(float).tolist(),
         cells["y"].astype(float).tolist(),
         codes,
         len(types),
+        int(num_threads),
     )
     dist = np.asarray(raw["data"], dtype=float).reshape(raw["rows"], raw["cols"])
     return dist, types

@@ -135,6 +135,15 @@ def _gene_sums(counts, cols):
     return np.asarray(counts[:, cols].sum(axis=1)).ravel()
 
 
+def _pseudobulk_cols(counts, cols, scale=1e6):
+    """Counts per million over the cells at the positions ``cols`` of counts
+    held in either form."""
+    if not len(cols):
+        return np.full(len(counts.genes), np.nan)
+    sums = counts.gene_sums(cols)
+    return sums / max(sums.sum(), 1) * scale
+
+
 def _pseudobulk(counts, cell_index, cells, scale=1e6):
     cols = cell_index.get_indexer(cells)
     cols = cols[cols >= 0]
@@ -362,7 +371,8 @@ class CellAdmixAudit:
         involved; ``from_fit`` and ``from_dataset`` construct these from
         the respective objects, with the counts held in the core instead
         of a matrix."""
-        from ._score_utils import source_exposure_counts, source_nearest_distance
+        from ._score_utils import (
+            cell_annotation_labels, source_exposure_counts, source_nearest_distance)
 
         if annotation is None:
             raise ValueError("audit_admixture requires a cell-type annotation")
@@ -376,31 +386,38 @@ class CellAdmixAudit:
         self._genes = counts.genes
         self._cells = counts.cells
         self._totals = counts.totals()
+        # The neighbors of the cells are searched on the threads of the
+        # counts (those of the dataset for an audit of a fit or a dataset).
+        threads = int(getattr(counts, "num_threads", 1) or 1)
+        # Each cell's label is looked up once, for the exposure counts at
+        # every neighborhood size, the nearest distances and the type table.
+        ids = cells["cell_id"].astype(str)
+        labels = cell_annotation_labels(ids, annotation)
         exp_counts, types = source_exposure_counts(cells, annotation,
-            neighbor_k=neighbor_k)
-        exp_df = pd.DataFrame(exp_counts, columns=types,
-            index=cells["cell_id"].astype(str))
+            neighbor_k=neighbor_k, labels=labels, num_threads=threads)
         # Exposure at growing neighborhood sizes, used only to pick each
         # pair's reference cells (zero source neighbors among the K nearest).
         ladder_K = sorted({int(neighbor_k), 30, 60, 120, 240})
         ladder_K = [K for K in ladder_K if K >= int(neighbor_k)]
         expo_ladder = {}
         for K in ladder_K:
-            cts, _ = source_exposure_counts(cells, annotation, neighbor_k=K)
-            expo_ladder[f"k{K}"] = pd.DataFrame(cts, columns=types,
-                index=cells["cell_id"].astype(str))
-        ctypes = pd.Series(
-            [str(annotation.get(str(c), None)) for c in cells["cell_id"].astype(str)],
-            index=cells["cell_id"].astype(str))
+            expo_ladder[f"k{K}"] = exp_counts if K == int(neighbor_k) else source_exposure_counts(
+                cells, annotation, neighbor_k=K, labels=labels, num_threads=threads)[0]
+        ctypes = pd.Series(labels, index=ids)
         self._types = list(types)
         # Distance from every cell to the nearest cell of each type, for
         # selecting the interface-local source cells of each pair's screen.
-        near_dist, near_types = source_nearest_distance(cells, annotation)
-        near_df = pd.DataFrame(near_dist, columns=near_types,
-            index=cells["cell_id"].astype(str))
+        near_dist, near_types = source_nearest_distance(cells, annotation, labels=labels,
+                                                       num_threads=threads)
+        near_col = {t: i for i, t in enumerate(near_types)}
+        # Per type: the rows of the cell table that are of the type and have
+        # counts, and their positions among the cells of the counts.
+        label_array = np.asarray(labels, dtype=object)
+        col_of_row = self._cells.get_indexer(ids)
+        type_rows = {t: np.flatnonzero((label_array == t) & (col_of_row >= 0)) for t in types}
+        type_cols = {t: col_of_row[rows] for t, rows in type_rows.items()}
         profiles = np.column_stack([
-            _pseudobulk(counts, self._cells,
-                ctypes.index[ctypes == t]) for t in types])
+            _pseudobulk_cols(counts, type_cols[t]) for t in types])
         self._profiles = profiles
         top = np.array(types)[np.argmax(profiles, axis=1)]
         self._native_markers = {}
@@ -419,32 +436,28 @@ class CellAdmixAudit:
             for target in types:
                 if target == source:
                     continue
-                T_cells = ctypes.index[ctypes == target]
-                T_cells = T_cells[self._cells.get_indexer(T_cells) >= 0]
-                if len(T_cells) < min_target_cells:
-                    self._skip(source, target, "few target cells", len(T_cells))
+                T_rows = type_rows[target]
+                cols = type_cols[target]
+                if len(T_rows) < min_target_cells:
+                    self._skip(source, target, "few target cells", len(T_rows))
                     continue
-                expo = exp_df.loc[T_cells, source].to_numpy()
+                expo = exp_counts[T_rows, s_idx]
                 if (expo == 0).sum() < min_reference_cells:
                     self._skip(source, target, "few target cells without a source neighbor",
-                               len(T_cells), int((expo == 0).sum()))
+                               len(T_rows), int((expo == 0).sum()))
                     continue
-                baseline = _pseudobulk(counts, self._cells, T_cells[expo == 0])
+                baseline = _pseudobulk_cols(counts, cols[expo == 0])
                 bins = pd.cut(expo, BIN_EDGES, labels=BIN_LABELS).astype(str)
-                cols = self._cells.get_indexer(T_cells)
                 tot = self._totals[cols]
                 candidates = _marker_pool(profiles, self._types, source,
                     np.nan_to_num(baseline), n_pool=10 * n_pool)
-                S_cells = ctypes.index[ctypes == source]
-                S_cells = S_cells[self._cells.get_indexer(S_cells) >= 0]
-                psi_interface = _interface_profile(counts,
-                    self._cells.get_indexer(S_cells),
-                    near_df.loc[S_cells, target].to_numpy())
+                psi_interface = _interface_profile(counts, type_cols[source],
+                    near_dist[type_rows[source], near_col[target]])
                 pool, induced, induced_stats = _screen_panel(counts,
                     self._totals, list(candidates), cols[expo > 0], cols[expo == 0],
                     psi_interface, n_pool=n_pool)
                 if len(pool) < 3:
-                    self._skip(source, target, "fewer than 3 markers", len(T_cells),
+                    self._skip(source, target, "fewer than 3 markers", len(T_rows),
                                int((expo == 0).sum()), len(pool))
                     continue
                 strict = pool[np.nan_to_num(baseline)[pool] <
@@ -456,8 +469,8 @@ class CellAdmixAudit:
                 # reference (zero source neighbors among the largest
                 # sufficiently populated neighborhood); detection stays
                 # gradient-based.
-                zero_by_K = {label: df.loc[T_cells, source].to_numpy() == 0
-                             for label, df in expo_ladder.items()}
+                zero_by_K = {label: cts[T_rows, s_idx] == 0
+                             for label, cts in expo_ladder.items()}
                 ref_rate, ref_kind, ref_unexposed, ref_fitted = _reference_rate(
                     mk_by_cell, tot, zero_by_K)
                 ref_mask = zero_by_K[ref_kind]
