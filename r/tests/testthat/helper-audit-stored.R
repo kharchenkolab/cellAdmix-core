@@ -4,9 +4,8 @@
 # in an order other than that of the counts which also holds cells without
 # counts, labels, and the counts after a correction (the same file as in the
 # Python tests). data/audit_stored_tables.rds holds the tables the audit
-# gave for it when the audit summed a sparse matrix (the library of commit
-# 4f3960a). write_audit_stored_tables() writes them with the installed
-# library.
+# gave for it when the audit summed a sparse matrix.
+# write_audit_stored_tables() writes them with the installed library.
 
 audit_stored_args <- list(neighbor_k = 6L, min_target_cells = 50L,
   min_reference_cells = 20L, min_excess = 50)

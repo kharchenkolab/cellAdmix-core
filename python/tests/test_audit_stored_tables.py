@@ -4,7 +4,7 @@
 genes, a cell table in an order other than that of the counts which also
 holds cells without counts, labels, and the counts after a correction.
 ``data/audit_stored_tables.json`` holds the tables the audit gave for it
-when the audit summed a sparse matrix (the build of commit 4f3960a). The
+when the audit summed a sparse matrix. The
 audit on the matrix and the audit on counts held in the core must both give
 these tables: a mistake in the loop over the pairs, which both share, shows
 here and not in a comparison of the two with each other.
