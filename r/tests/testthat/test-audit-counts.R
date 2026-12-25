@@ -166,3 +166,11 @@ test_that("the neighbor counts and nearest distances do not depend on the number
   near <- cellAdmixCore:::.celladmix_source_nearest_distance(cells, s$annotation)
   expect_identical(cellAdmixCore:::.celladmix_source_nearest_distance(cells, s$annotation, num_threads = 4L), near)
 })
+
+test_that("a count matrix of more entries than an R sparse matrix holds is refused", {
+  # The counts held in the core have no such limit; the limit applies where
+  # a sparse matrix is built from them for R.
+  expect_identical(cellAdmixCore:::.celladmix_count_row_pointer(c(0, 2, 2147483647)), c(0L, 2L, 2147483647L))
+  expect_error(cellAdmixCore:::.celladmix_count_row_pointer(c(0, 2, 2147483653)),
+    "2147483653 nonzero cell-gene entries.*2147483647 \\(2\\^31 - 1\\)")
+})

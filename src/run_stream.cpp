@@ -1422,11 +1422,14 @@ CellGeneCounts collect_run_cell_gene_counts(const std::string& run_path_or_dir, 
   const int threads = std::max(1, num_threads);
   std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
 
-  // Room for one entry per molecule is reserved and not given back: memory
-  // that is reserved and never written takes no place, and growing the
-  // arrays step by step would hold two copies of them at each step.
-  out.gene.reserve(static_cast<std::size_t>(molecules.layout.n_rows));
-  out.count.reserve(static_cast<std::size_t>(molecules.layout.n_rows));
+  // Room for one and a half entries per molecule is reserved and not given
+  // back: memory that is reserved and never written takes no place, and
+  // growing the arrays step by step would hold two copies of them at each
+  // step. The entries number at most the molecules, and the entries
+  // appended below for cells in several stretches at most half of those.
+  const std::size_t n_molecules = static_cast<std::size_t>(molecules.layout.n_rows);
+  out.gene.reserve(n_molecules + n_molecules / 2);
+  out.count.reserve(n_molecules + n_molecules / 2);
 
   // Stretches in row order: the cell of each and where its entries start.
   std::vector<int> stretch_cell;

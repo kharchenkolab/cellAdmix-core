@@ -4927,6 +4927,24 @@ extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_sparse(SEXP ptr_sexp) 
   return R_NilValue;
 }
 
+// The row pointer of a sparse count matrix (given as doubles, which hold
+// every position exactly) as the integers of an R sparse matrix: the
+// conversion every count matrix handed to R goes through, with its refusal
+// of more entries than such a matrix holds.
+extern "C" SEXP _cellAdmixCore_celladmix_count_row_pointer(SEXP indptr_sexp) {
+  try {
+    NumericVector given(indptr_sexp);
+    std::vector<std::int64_t> indptr(static_cast<std::size_t>(given.size()));
+    for (R_xlen_t i = 0; i < given.size(); ++i) indptr[static_cast<std::size_t>(i)] = static_cast<std::int64_t>(given[i]);
+    return count_row_pointer_to_r(indptr);
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_count_row_pointer: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_bridge_scores_run(
     SEXP path_sexp,
     SEXP analysis_crop_sexp,

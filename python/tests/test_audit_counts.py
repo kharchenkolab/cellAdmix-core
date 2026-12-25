@@ -89,6 +89,9 @@ class AuditCountsTests(unittest.TestCase):
         for key in ("data", "indices", "indptr"):
             self.assertIsInstance(raw[key], np.ndarray)
         self.assertEqual(raw["indptr"].dtype, np.int64)
+        # The row pointer of the held counts is 64-bit as well, so a matrix
+        # built from more than 2^31 - 1 entries keeps its positions.
+        self.assertEqual(held.to_arrays()["indptr"].dtype, np.int64)
 
     def test_audit_tables_are_those_of_the_matrix_audit(self):
         from celladmix.audit import _CoreCounts, _MatrixCounts

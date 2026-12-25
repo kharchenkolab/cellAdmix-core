@@ -1011,6 +1011,12 @@
   )
 }
 
+# The row pointer of a sparse count matrix as the integers of an R sparse
+# matrix; stops when the matrix has more entries than such a matrix holds.
+.celladmix_count_row_pointer <- function(indptr) {
+  .Call("_cellAdmixCore_celladmix_count_row_pointer", as.numeric(indptr), PACKAGE = "cellAdmixCore")
+}
+
 .celladmix_fit_generative <- function(counts_indptr, counts_indices,
                                       counts_values, n_genes, cell_ids,
                                       x, y, type_codes, n_types,
