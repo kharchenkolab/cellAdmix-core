@@ -365,16 +365,19 @@ Everything the audit takes from the counts is a sum: the molecules of a
 marker panel in each cell of a type, and the molecules of each gene over a
 group of cells. For a fit, a dataset and a correction stored as a run, the
 counts of cells by genes are therefore held once in the core, in 8 bytes per
-nonzero cell-gene entry (a whole-transcriptome panel gives about 0.65
+nonzero cell-gene entry (a whole-transcriptome panel gives about 0.6
 entries per molecule), and both bindings receive only the sums, computed on
 the dataset's threads; neither R nor Python builds a sparse matrix. The
 counts of a run are read from its molecule table by row groups, without a
 structure per molecule. `evaluate()`, and `exposure()` and `remaining()`
 when given a correction, hold the counts of the corrected run in the same
-form while they run, so the audit with its evaluation needs about 16 to 19
-bytes per nonzero entry (the entries of a corrected run, which is stored
-tile by tile, take up to a third more than 8 bytes each), whatever the
-number of molecules. The counts are whole molecules and their sums are
+form while they run (the entries of a corrected run, which is stored tile
+by tile, take up to a third more than 8 bytes each). With the tables per
+cell and the session itself, the audit takes 11 to 14 bytes per nonzero
+entry of the audited run and the audit with its evaluation 21 to 23,
+whatever the number of molecules: a section of 1.1 billion molecules in
+0.7 million cells with 0.68 billion entries is audited in 7 GB and
+evaluated in 13 GB. The counts are whole molecules and their sums are
 accumulated as integers, so each sum is the one a sparse matrix of the same
 counts gives, on any number of threads. The number of entries is not limited
 to what a sparse matrix of R holds (2^31 - 1).
