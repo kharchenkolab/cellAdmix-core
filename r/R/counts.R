@@ -303,11 +303,20 @@
   if (isTRUE(env$released)) stop("the removal of this generative model was released (model$release())")
   if (is.null(env$kept)) {
     stop(paste0("the removal of this generative model was held in the core of the session that fitted it and ",
-      "was not stored with the model; call model$for_saving() before saveRDS(), or fit the model again"))
+      "was not stored with the model; call model$for_saving() (for the model of a collection, its for_saving()) ",
+      "before saveRDS(), or fit the model again"))
   }
   env$ptr <- .Call("_cellAdmixCore_celladmix_removal_from_values", env$kept$row_pointer, env$kept$removed,
     env$kept$removed_without_retention, NULL, PACKAGE = "cellAdmixCore")
   env$ptr
+}
+
+# Whether the removal can be used: it is held in the core of this session,
+# or a copy of it was stored with the model (.celladmix_removal_keep()).
+.celladmix_removal_available <- function(removal) {
+  env <- removal$env
+  .Call("_cellAdmixCore_celladmix_removal_valid", env$ptr, PACKAGE = "cellAdmixCore") ||
+    (!isTRUE(env$released) && !is.null(env$kept))
 }
 
 # One of the two removals as a numeric vector (a copy of the core's).

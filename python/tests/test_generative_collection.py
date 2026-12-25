@@ -62,6 +62,21 @@ class GenerativeCollectionTests(unittest.TestCase):
         b = div.set_index("cell_type").loc["B"]
         self.assertGreater(float(b["tv_before"]), 0.0)
 
+    def test_a_stored_collection_model_carries_its_removals(self):
+        import pickle
+
+        import pandas as pd
+
+        back = pickle.loads(pickle.dumps(self.model))
+        for s, model in self.model.models.items():
+            self.assertTrue(np.array_equal(np.asarray(back.models[s]._removed), np.asarray(model._removed)), s)
+            self.assertTrue(np.array_equal(np.asarray(back.models[s]._removed_strict),
+                                           np.asarray(model._removed_strict)), s)
+        pd.testing.assert_frame_equal(back.cell_summary(), self.model.cell_summary())
+        pd.testing.assert_frame_equal(back.correct().cell_summary(), self.model.correct().cell_summary())
+        pd.testing.assert_frame_equal(back.removed_shares(min_molecules=10),
+                                      self.model.removed_shares(min_molecules=10))
+
     def test_the_fits_and_tables_of_the_collection_leave_no_count_matrix(self):
         self.assertGreater(len(self.model.pairs), 0)
         self.model.induced

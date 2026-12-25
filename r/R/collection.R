@@ -1660,6 +1660,14 @@ CellAdmixCollectionGenerativeModel <- R6::R6Class(
 
     samples = function() names(self$models),
 
+    for_saving = function() {
+      # Copy the removals of every sample's model into the R objects, so
+      # that saveRDS() stores them with the collection model (see
+      # for_saving() of the generative model). Returns the collection model.
+      for (s in names(self$models)) self$models[[s]]$for_saving()
+      invisible(self)
+    },
+
     pairs = function() {
       .celladmix_stack_samples(lapply(self$models, function(m) m$pairs),
         empty_columns = c("source", "target"))

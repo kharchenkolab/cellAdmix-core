@@ -585,7 +585,11 @@ its earlier fit is released before the next one starts, so that only the
 final models remain. The tables above take the molecules per type and gene
 from sums over the counts in the core and build no count matrix;
 `removed_shares()` and `divergence()` build each sample's removal as a
-sparse matrix for the time of the call.
+sparse matrix for the time of the call. A collection model is stored as a
+single model is: with `pickle` in Python, and in R with
+`saveRDS(model$for_saving(), file)`, which copies the removals of every
+sample into the R object first ([generative.md](generative.md), "Memory
+and run size").
 
 The decisions are also a plain object. Every fitted model carries the
 ones it used (`model$decisions`, `model.decisions`).

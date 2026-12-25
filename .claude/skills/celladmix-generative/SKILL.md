@@ -62,6 +62,8 @@ adata = correction.to_anndata()          # one AnnData object in the shared layo
 
 The returned correction (`CellAdmixGenerativeCorrection` / `GenerativeCorrection`) exposes `counts()`, `rules` (the pairs it acted on), `retained_induced`, and `cell_state_umap()`; it is accepted by `audit$evaluate()`.
 
+Storing a model: `saveRDS(model$for_saving(), file)` in R (the collection model has `for_saving()` too; a model saved without it keeps its tables and stops at the first use of its removal with a message that names the call), `pickle` in Python for a model, a correction or a collection model.
+
 ## Reading the outputs
 
 - `model$pairs`: per source -> target pair, the molecules removed as contamination plus ambient and the molecules retained as induced.

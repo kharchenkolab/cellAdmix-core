@@ -1767,7 +1767,9 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # Copy the two removals into the R object, so that saveRDS() stores
       # them with the model: the removal is held in the core and does not
       # outlast the session, and a model read back from a file restores it
-      # from this copy at its first use. Returns the model.
+      # from this copy at its first use. A model saved without this call
+      # keeps its tables, and every method that needs the removal stops
+      # with a message that names this call. Returns the model.
       .celladmix_removal_keep(private$.removal)
       invisible(self)
     },
@@ -2323,8 +2325,16 @@ CellAdmixGenerativeModel <- R6::R6Class(
       cat("cellAdmix generative model\n")
       cat("  pairs:", nrow(self$pairs), "\n")
       cat("  induced genes retained:", nrow(self$induced), "\n")
+      # (a model read from a file without its removal, or a released one, says so here and stops at the
+      # first use of the removal)
       cat("  removed molecules (expected):",
-        format(round(.celladmix_removal_total(private$.removal, TRUE)), big.mark = ","), "\n")
+        if (.celladmix_removal_available(private$.removal)) {
+          format(round(.celladmix_removal_total(private$.removal, TRUE)), big.mark = ",")
+        } else if (isTRUE(private$.removal$env$released)) {
+          "released with model$release()"
+        } else {
+          "not stored with this model (model$for_saving() before saveRDS() stores the removal)"
+        }, "\n")
       cat("  initialization:", self$init, "\n")
       invisible(self)
     }

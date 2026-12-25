@@ -69,7 +69,16 @@ test_that("a model prepared for saving carries its removal, and one saved withou
   bare <- tempfile(fileext = ".rds")
   saveRDS(model, bare)
   back <- readRDS(bare)
+  # every use of the removal stops with a message that names for_saving(); the tables of the model remain
   expect_error(back$removed(), "for_saving")
+  expect_error(back$cell_summary(), "for_saving")
+  expect_error(back$correct(), "for_saving")
+  expect_error(back$corrected_counts(), "for_saving")
+  expect_error(back$write_corrected_counts(tempfile(fileext = ".parquet")), "for_saving")
+  expect_error(back$type_totals(), "for_saving")
+  expect_identical(back$pairs, model$pairs)
+  expect_output(print(back), "not stored with this model")
+  expect_output(print(model), "removed molecules \\(expected\\): [0-9]")
 
   kept <- tempfile(fileext = ".rds")
   saveRDS(model$for_saving(), kept)

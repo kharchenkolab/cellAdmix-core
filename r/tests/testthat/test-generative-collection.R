@@ -32,6 +32,32 @@ test_that("the removals of samples with different gene lists are compared, a gen
   expect_gt(div$tv_before[div$cell_type == "B"], 0)
 })
 
+test_that("a collection model prepared for saving carries its removals, and one saved without them says so", {
+  fitted <- generative_collection_model()
+  model <- fitted$model
+  summary <- model$cell_summary()
+  removed <- lapply(model$models, function(m) m$removed())
+  corrected <- model$correct()$cell_summary()
+
+  bare <- tempfile(fileext = ".rds")
+  saveRDS(model, bare)
+  back <- readRDS(bare)
+  expect_error(back$cell_summary(), "for_saving")
+  expect_error(back$correct(), "for_saving")
+  expect_error(back$removed_shares(min_molecules = 10), "for_saving")
+  expect_identical(back$pairs(), model$pairs())
+
+  kept <- tempfile(fileext = ".rds")
+  expect_identical(model$for_saving(), model)
+  saveRDS(model, kept)
+  back <- readRDS(kept)
+  expect_identical(back$cell_summary(), summary)
+  expect_identical(lapply(back$models, function(m) m$removed()), removed)
+  expect_identical(back$correct()$cell_summary(), corrected)
+  expect_identical(back$removed_shares(min_molecules = 10), model$removed_shares(min_molecules = 10))
+  unlink(c(bare, kept))
+})
+
 test_that("the fits and tables of the collection leave no count matrix with the samples' audits", {
   fitted <- generative_collection_model()
   model <- fitted$model

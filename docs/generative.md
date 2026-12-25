@@ -849,6 +849,18 @@ it: a Python model stored with pickle carries its removals, and an R model
 is prepared for `saveRDS()` with `model$for_saving()`, which copies the
 removals into the R object, from which a model read back restores them.
 
+In R the call returns the model, so that `saveRDS(model$for_saving(), file)`
+stores a complete model (the copy takes 16 bytes per count entry), and a
+model read back restores its removals from the copy at their first use.
+The collection model has the same method, `for_saving()`, which prepares
+the model of every sample; a Python collection model is stored with
+`pickle` as a single model is. An R model saved without the call keeps its
+tables (`pairs`, `induced`, the programs and decisions), and every method
+that needs a removal (`removed()`, `cell_summary()`, `correct()`,
+`realize()`, the corrected counts, the tables that compare samples) stops
+with a message that names `for_saving()`; `print()` states that the
+removal was not stored.
+
 ### Worked examples
 
 Worked examples with figures accompany the package: a
