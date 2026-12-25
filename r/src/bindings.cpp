@@ -4845,6 +4845,41 @@ extern "C" SEXP _cellAdmixCore_celladmix_store_cell_gene_counts(SEXP store_dir_s
   return R_NilValue;
 }
 
+// Counts held in the core made from a sparse matrix of genes by cells
+// (column pointer as doubles, row indices, values) of whole counts.
+extern "C" SEXP _cellAdmixCore_celladmix_matrix_cell_gene_counts(
+    SEXP p_sexp, SEXP i_sexp, SEXP x_sexp, SEXP genes_sexp, SEXP cells_sexp) {
+  try {
+    celladmix::CellCountMatrix matrix;
+    matrix.genes = as<std::vector<std::string>>(genes_sexp);
+    matrix.cells.cell_ids = as<std::vector<std::string>>(cells_sexp);
+    matrix.cells.centroid_x.assign(matrix.cells.cell_ids.size(), 0.0);
+    matrix.cells.centroid_y.assign(matrix.cells.cell_ids.size(), 0.0);
+    NumericVector p(p_sexp);
+    matrix.indptr.resize(static_cast<std::size_t>(p.size()));
+    for (R_xlen_t k = 0; k < p.size(); ++k) matrix.indptr[static_cast<std::size_t>(k)] = static_cast<std::int64_t>(p[k]);
+    matrix.indices = as<std::vector<int>>(i_sexp);
+    matrix.values = as<std::vector<double>>(x_sexp);
+    if (matrix.indptr.size() != matrix.cells.cell_ids.size() + 1 || matrix.indices.size() != matrix.values.size() ||
+        matrix.indptr.front() != 0 || matrix.indptr.back() != static_cast<std::int64_t>(matrix.values.size()) ||
+        !std::is_sorted(matrix.indptr.begin(), matrix.indptr.end())) {
+      throw std::runtime_error("the sparse matrix of counts is not consistent with its cells");
+    }
+    return cell_gene_counts_to_r(celladmix::to_cell_gene_counts(matrix));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_matrix_cell_gene_counts: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// Whether an external pointer to counts held in the core still points to
+// them: it is empty after a release and in an object read back from a file.
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_valid(SEXP ptr_sexp) {
+  return Rf_ScalarLogical(TYPEOF(ptr_sexp) == EXTPTRSXP && R_ExternalPtrAddr(ptr_sexp) != nullptr);
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_totals(SEXP ptr_sexp, SEXP num_threads_sexp) {
   try {
     XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);

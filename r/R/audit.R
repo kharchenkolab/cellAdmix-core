@@ -299,8 +299,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
   }
   threads <- .celladmix_fit_threads(fit)
   audit <- .celladmix_audit_from_data(
-    counts = .celladmix_run_core_counts(fit$run$path, threads,
-      matrix_source = function() fit$counts()),
+    counts = .celladmix_run_core_counts(fit$run$path, threads, accessor = TRUE),
     cells = fit$cell_factors(), annotation = ann, neighbor_k = neighbor_k,
     n_pool = n_pool, q_thresh = q_thresh, min_excess = min_excess,
     min_target_cells = min_target_cells,
@@ -1043,9 +1042,9 @@ CellAdmixAudit <- R6::R6Class(
         stop("Provide both source and target, or neither for the cumulative view")
       }
       pooled <- is.null(source)
-      build <- function(counts_mat, state) {
-        shared <- identical(counts_mat, private$.counts) ||
-          .celladmix_same_cells(counts_mat, private$.counts)
+      build <- function(counts_mat, state, own = FALSE) {
+        # (own: the audit's own counts, whose cells need no comparison)
+        shared <- own || .celladmix_same_cells(counts_mat, private$.counts)
         if (pooled) {
           # Pool each pair's excess over its own unexposed reference. Pooling
           # the raw rates instead would mix pairs with very different
@@ -1096,7 +1095,7 @@ CellAdmixAudit <- R6::R6Class(
           rates
         }
       }
-      df <- build(private$.counts, "before")
+      df <- build(private$.counts, "before", own = TRUE)
       if (!is.null(counts_after)) {
         df <- rbind(df, build(counts_after, "after cleanup"))
       }
@@ -1130,10 +1129,9 @@ CellAdmixAudit <- R6::R6Class(
       if (length(corrections) && is.null(names(corrections))) {
         stop("corrections must be a named list, e.g. list(membrane = corr)")
       }
-      state_excess <- function(counts_mat) {
+      state_excess <- function(counts_mat, own = FALSE) {
         tot <- 0; var_tot <- 0
-        shared <- identical(counts_mat, private$.counts) ||
-          .celladmix_same_cells(counts_mat, private$.counts)
+        shared <- own || .celladmix_same_cells(counts_mat, private$.counts)
         for (d in private$.pair_defs) {
           if (!d$detected) next
           rates <- .celladmix_audit_bin_rates(
@@ -1156,7 +1154,7 @@ CellAdmixAudit <- R6::R6Class(
       # before those of the next are read
       state_names <- c("uncorrected", names(corrections))
       est <- t(vapply(seq_along(state_names), function(i) {
-        if (i == 1L) return(state_excess(private$.counts))
+        if (i == 1L) return(state_excess(private$.counts, own = TRUE))
         counts_after <- .celladmix_held_counts_after(corrections[[i - 1L]], private$.counts)
         on.exit(.celladmix_release_counts_after(counts_after), add = TRUE)
         state_excess(counts_after)

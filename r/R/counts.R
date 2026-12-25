@@ -12,32 +12,102 @@
 # count-level correction of the generative model) are summed with the
 # matrix expressions, as before.
 
-# A handle to counts held in the core: the external pointer with the gene
-# and cell names, the thread count for its sums, and an environment for the
-# sparse matrix built on demand and the cell positions looked up last.
-# matrix_source, when given, is a function that returns the sparse matrix
-# as the count accessor of the fit or dataset does (with the attributes
-# that accessor sets); without it the matrix is made from the counts held.
-.celladmix_core_counts <- function(raw, num_threads = 1L, matrix_source = NULL) {
-  structure(list(ptr = raw$ptr, genes = raw$genes, cells = raw$cells,
+# A handle to counts held in the core: the gene and cell names, the thread
+# count for its sums, where the counts came from, and an environment with
+# the external pointer, the sparse matrix built on demand and the cell
+# positions looked up last.
+#
+# source says where the counts came from: list(kind = "run" or "store",
+# path = the run directory or the input store, accessor = whether the
+# sparse matrix on demand is the one the count accessor of the fit or the
+# dataset gives, with the attributes that accessor sets). It holds no
+# reference to the fit or the dataset, so an audit saved with saveRDS()
+# carries the path and not the objects. The counts themselves belong to the
+# session: in an audit read back from a file the pointer is empty, and the
+# counts are read again from the source at their first use
+# (.celladmix_core_ptr).
+.celladmix_core_counts <- function(raw, num_threads = 1L, source = NULL) {
+  env <- new.env(parent = emptyenv())
+  env$ptr <- raw$ptr
+  structure(list(genes = raw$genes, cells = raw$cells,
     cell_x = raw$cell_x, cell_y = raw$cell_y, n_entries = raw$n_entries,
-    num_threads = max(1L, as.integer(num_threads)), matrix_source = matrix_source,
-    env = new.env(parent = emptyenv())),
+    num_threads = max(1L, as.integer(num_threads)), source = source, env = env),
     class = "celladmix_core_counts")
 }
 
-.celladmix_run_core_counts <- function(run_path, num_threads = 1L, matrix_source = NULL) {
-  .celladmix_core_counts(.Call("_cellAdmixCore_celladmix_run_cell_gene_counts",
-    as.character(run_path[[1]]), as.integer(num_threads), PACKAGE = "cellAdmixCore"),
-    num_threads, matrix_source)
+.celladmix_read_core_counts <- function(source, num_threads = 1L) {
+  path <- as.character(source$path[[1]])
+  switch(source$kind,
+    run = .Call("_cellAdmixCore_celladmix_run_cell_gene_counts", path,
+      as.integer(num_threads), PACKAGE = "cellAdmixCore"),
+    store = .Call("_cellAdmixCore_celladmix_store_cell_gene_counts", path,
+      PACKAGE = "cellAdmixCore"),
+    stop("unknown source of counts: ", source$kind))
 }
 
-.celladmix_store_core_counts <- function(store_dir, num_threads = 1L, matrix_source = NULL) {
-  .celladmix_core_counts(.Call("_cellAdmixCore_celladmix_store_cell_gene_counts",
-    as.character(store_dir[[1]]), PACKAGE = "cellAdmixCore"), num_threads, matrix_source)
+.celladmix_run_core_counts <- function(run_path, num_threads = 1L, accessor = FALSE) {
+  source <- list(kind = "run", path = as.character(run_path[[1]]), accessor = isTRUE(accessor))
+  .celladmix_core_counts(.celladmix_read_core_counts(source, num_threads), num_threads, source)
+}
+
+.celladmix_store_core_counts <- function(store_dir, num_threads = 1L, accessor = FALSE) {
+  source <- list(kind = "store", path = as.character(store_dir[[1]]), accessor = isTRUE(accessor))
+  .celladmix_core_counts(.celladmix_read_core_counts(source, num_threads), num_threads, source)
+}
+
+# Counts held in the core made from a sparse matrix (genes x cells) of
+# whole counts.
+.celladmix_matrix_core_counts <- function(matrix, num_threads = 1L) {
+  matrix <- methods::as(methods::as(matrix, "CsparseMatrix"), "generalMatrix")
+  .celladmix_core_counts(.Call("_cellAdmixCore_celladmix_matrix_cell_gene_counts",
+    as.numeric(matrix@p), as.integer(matrix@i), as.numeric(matrix@x),
+    as.character(rownames(matrix)), as.character(colnames(matrix)),
+    PACKAGE = "cellAdmixCore"), num_threads)
 }
 
 .celladmix_is_core_counts <- function(counts) inherits(counts, "celladmix_core_counts")
+
+# The external pointer of counts held in the core. When the pointer is
+# empty because the object was saved and read back, the counts are read
+# again from their source, which must still hold the same genes, cells and
+# number of entries.
+.celladmix_core_ptr <- function(counts) {
+  env <- counts$env
+  if (.Call("_cellAdmixCore_celladmix_cell_gene_counts_valid", env$ptr, PACKAGE = "cellAdmixCore")) {
+    return(env$ptr)
+  }
+  if (isTRUE(env$released)) stop("these counts were released after their use")
+  source <- counts$source
+  if (is.null(source)) {
+    stop("the counts held in the core do not outlast the session and these have no source to be read from again")
+  }
+  what <- if (identical(source$kind, "run")) "run" else "input store"
+  if (!file.exists(source$path)) {
+    stop(sprintf(paste0("the counts of an audit read back from a file are read again from the %s the audit ",
+      "was made from, and there is none at %s any more"), what, source$path))
+  }
+  raw <- .celladmix_read_core_counts(source, counts$num_threads)
+  if (!identical(raw$genes, counts$genes) || !identical(raw$cells, counts$cells) ||
+      !identical(raw$n_entries, counts$n_entries)) {
+    stop(sprintf("the %s at %s no longer holds the counts the audit was made from", what, source$path))
+  }
+  env$ptr <- raw$ptr
+  env$ptr
+}
+
+# Positions of cells among the cells of counts held in the core, given from
+# 1, as zero-based integers for the core. A logical mask is not taken: it
+# would be read as the positions 0 and 1.
+.celladmix_core_positions <- function(counts, cells) {
+  if (is.logical(cells)) {
+    stop("cells are given by id or by position; a logical mask is not taken (use which())")
+  }
+  if (!is.numeric(cells)) stop("cells are given by id or by position")
+  if (anyNA(cells) || any(cells < 1) || any(cells > length(counts$cells)) || any(cells != floor(cells))) {
+    stop("cell positions must be whole numbers from 1 to the number of cells of the counts")
+  }
+  as.integer(cells) - 1L
+}
 
 .celladmix_held_genes <- function(counts) {
   if (.celladmix_is_core_counts(counts)) counts$genes else rownames(counts)
@@ -68,8 +138,16 @@
 .celladmix_held_matrix <- function(counts) {
   if (!.celladmix_is_core_counts(counts)) return(counts)
   if (is.null(counts$env$matrix)) {
-    counts$env$matrix <- if (is.function(counts$matrix_source)) counts$matrix_source() else {
-      raw <- .Call("_cellAdmixCore_celladmix_cell_gene_counts_sparse", counts$ptr, PACKAGE = "cellAdmixCore")
+    source <- counts$source
+    counts$env$matrix <- if (isTRUE(source$accessor) && identical(source$kind, "run")) {
+      # as fit$counts() gives it
+      .celladmix_sparse_counts_from_raw(.celladmix_collect_run_counts_sparse(source$path))
+    } else if (isTRUE(source$accessor) && identical(source$kind, "store")) {
+      # as the count accessor of the dataset gives it
+      .celladmix_sparse_counts_from_raw(.celladmix_collect_input_store_counts(source$path))
+    } else {
+      raw <- .Call("_cellAdmixCore_celladmix_cell_gene_counts_sparse", .celladmix_core_ptr(counts),
+        PACKAGE = "cellAdmixCore")
       raw$cell_type <- rep(NA_character_, length(raw$cells))
       .celladmix_sparse_counts_from_raw(raw)
     }
@@ -80,7 +158,7 @@
 # Molecules of each cell, named by cell.
 .celladmix_held_totals <- function(counts) {
   if (!.celladmix_is_core_counts(counts)) return(Matrix::colSums(counts))
-  stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_totals", counts$ptr,
+  stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_totals", .celladmix_core_ptr(counts),
     counts$num_threads, PACKAGE = "cellAdmixCore"), counts$cells)
 }
 
@@ -97,8 +175,8 @@
     found <- .celladmix_core_cells(counts, cells)
     if (!found$complete) stop("cells asked for are not among the cells of the counts")
     found$positions
-  } else as.integer(cells) - 1L
-  stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_gene_sums", counts$ptr,
+  } else .celladmix_core_positions(counts, cells)
+  stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_gene_sums", .celladmix_core_ptr(counts),
     positions, counts$num_threads, PACKAGE = "cellAdmixCore"), counts$genes)
 }
 
@@ -122,9 +200,10 @@
   if (is.character(cells)) {
     found <- .celladmix_core_cells(counts, cells)
   } else {
-    found <- list(cells = counts$cells[cells], positions = as.integer(cells) - 1L)
+    positions <- .celladmix_core_positions(counts, cells)
+    found <- list(cells = counts$cells[positions + 1L], positions = positions)
   }
-  stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_set_sums", counts$ptr,
+  stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_set_sums", .celladmix_core_ptr(counts),
     match(genes, counts$genes) - 1L, found$positions, counts$num_threads,
     PACKAGE = "cellAdmixCore"), found$cells)
 }
@@ -136,14 +215,19 @@
 }
 
 # The counts after a correction for the sums of an audit: held in the core
-# when the audit's own counts are and the correction is stored as a run,
-# its sparse matrix otherwise. The caller releases them when it is done
-# (.celladmix_release_counts_after).
+# when the audit's own counts are and the correction is stored as a run (or
+# offers its counts in that form, as a function .cell_gene_counts of the
+# thread count), its sparse matrix otherwise. The caller releases them when
+# it is done (.celladmix_release_counts_after).
 .celladmix_held_counts_after <- function(correction, own) {
-  path <- tryCatch(correction$run$path, error = function(e) NULL)
-  if (.celladmix_is_core_counts(own) && inherits(correction, "CellAdmixCorrection") &&
-      is.character(path) && length(path) == 1L && nzchar(path)) {
-    return(.celladmix_run_core_counts(path, own$num_threads))
+  if (.celladmix_is_core_counts(own)) {
+    collect <- tryCatch(correction$.cell_gene_counts, error = function(e) NULL)
+    if (is.function(collect)) return(collect(own$num_threads))
+    path <- tryCatch(correction$run$path, error = function(e) NULL)
+    if (inherits(correction, "CellAdmixCorrection") &&
+        is.character(path) && length(path) == 1L && nzchar(path)) {
+      return(.celladmix_run_core_counts(path, own$num_threads))
+    }
   }
   correction$counts()
 }
@@ -153,7 +237,8 @@
 # collector runs, and R does not see its size.
 .celladmix_release_counts_after <- function(counts) {
   if (.celladmix_is_core_counts(counts)) {
-    .Call("_cellAdmixCore_celladmix_cell_gene_counts_release", counts$ptr, PACKAGE = "cellAdmixCore")
+    .Call("_cellAdmixCore_celladmix_cell_gene_counts_release", counts$env$ptr, PACKAGE = "cellAdmixCore")
+    counts$env$released <- TRUE
   }
   invisible(NULL)
 }
