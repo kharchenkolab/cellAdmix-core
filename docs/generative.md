@@ -606,7 +606,9 @@ adata.write_h5ad("corrected.h5ad")
 
 Both objects hold the corrected and the original counts as matrices in
 memory. For a section too large for that, `correction$write_counts(path)`
-(`correction.write_counts(path)` in Python) writes the corrected counts to
+(`correction.write_counts(path)` in Python), or from the model
+`model$write_corrected_counts(path, retain_induced = TRUE)`
+(`model.write_corrected_counts(path, retain_induced=True)`), writes the corrected counts to
 one Parquet file, row group by row group, without building a matrix: one
 row per nonzero count, cell after cell, with the positions of the cell and
 the gene (`cell_idx`, `gene_idx`, from 0), the id of the cell (`cell_id`),
@@ -618,6 +620,13 @@ the unit separator character), and the file holds any number of cells.
 `celladmix_read_corrected_counts(path)` in R and
 `celladmix.read_corrected_counts(path)` in Python read it back as the
 matrix `counts()` gives, and any Parquet reader reads it by row groups.
+
+The model gives the same quantities in both languages without a
+correction: `genes()` and `cells()`, in the order of the counts;
+`removed(retain_induced)`, the removal of every nonzero count in the
+order of the entries of the count matrix by cell; and
+`corrected_counts(retain_induced)`, the matrix that `counts()` of the
+corresponding correction gives.
 
 ### A molecule-level correction
 
@@ -784,8 +793,8 @@ the number of entries is not limited to what a sparse matrix of R holds
   too), one value per entry each: 16 bytes per entry. They stay in the
   core. The fitted model holds a handle to them, takes the per-cell sums
   of `cell_summary()` there, and hands out a vector only when asked
-  (`model$removed()` in R copies it; `model._removed` in Python reads the
-  core's memory without a copy);
+  (`model$removed()` in R copies it; `model.removed()` in Python reads the
+  core's memory without a copy and is not writable);
 - while the source profiles are made, the molecule tallies of a fit
   initialized from an NMF fit: the run's molecule table is read by row
   groups, four columns of it, on the fit's threads, into the molecules of

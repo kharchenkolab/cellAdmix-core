@@ -50,28 +50,13 @@ class GenerativeCorrection:
         return self._model._corrected_matrix(self.retained_induced), list(self._genes), list(self._cells)
 
     def write_counts(self, path, rows_per_group=1 << 20):
-        """Write the corrected counts to one Parquet file, row group by
-        row group, without building their matrix: one row per nonzero
-        count, cell after cell, with ``cell_idx`` and ``gene_idx``
-        (positions among the cells and genes), ``cell_id``, ``count``
-        (before the correction) and ``corrected``; a cell without counts
-        has one row with empty ``gene_idx``, ``count`` and ``corrected``.
-        The gene names are stored in the footer of the file.
-        :func:`celladmix.read_corrected_counts` reads it back. Returns the
-        path."""
-        from . import _core
-
-        model = self._model
-        if model._held_in_core():
-            _core.write_corrected_counts(model._removal, bool(self.retained_induced), str(path), int(rows_per_group),
-                                         counts=model._counts.handle)
-        else:
-            matrix = model._matrix.tocsc()
-            _core.write_corrected_counts(model._removal, bool(self.retained_induced), str(path), int(rows_per_group),
-                                         counts_indptr=matrix.indptr, counts_indices=matrix.indices,
-                                         counts_values=matrix.data, genes=[str(g) for g in self._genes],
-                                         cell_ids=[str(c) for c in self._cells])
-        return str(path)
+        """Write the corrected counts to one Parquet file by row groups,
+        without building their matrix (see the model's
+        :meth:`GenerativeModel.write_corrected_counts`);
+        :func:`celladmix.read_corrected_counts` reads the file back.
+        Returns the path."""
+        return self._model.write_corrected_counts(path, retain_induced=self.retained_induced,
+                                                  rows_per_group=rows_per_group)
 
     def cell_summary(self):
         """Molecule removal per cell, as :meth:`GenerativeModel.cell_summary`
@@ -405,6 +390,51 @@ class GenerativeModel:
         self._removal = _core.GenerativeRemoval.from_arrays(
             np.asarray(stored["row_pointer"], dtype=np.int64), np.asarray(stored["removed"], dtype=float),
             np.asarray(stored["removed_without_retention"], dtype=float))
+
+    def genes(self):
+        """The genes of the model, in the order of the counts."""
+        return list(self._genes)
+
+    def cells(self):
+        """The cells of the model, in the order of the counts."""
+        return list(self._cells)
+
+    def removed(self, retain_induced=True):
+        """The model's removal as a vector with one value per nonzero count,
+        in the order of the entries of the count matrix by cell (fractional
+        molecules); with ``retain_induced=False`` the removal that takes the
+        induced share too. The array reads the core's memory (no copy) and
+        is not writable."""
+        return self._removal.values(bool(retain_induced))
+
+    def corrected_counts(self, retain_induced=True):
+        """The corrected counts as a new sparse matrix (genes x cells): in
+        every cell and gene the count less the removal, never below zero.
+        The matrix is built at each call and not kept by the model."""
+        return self._corrected_matrix(retain_induced)
+
+    def write_corrected_counts(self, path, retain_induced=True, rows_per_group=1 << 20):
+        """Write the corrected counts to one Parquet file, row group by
+        row group, without building their matrix: one row per nonzero
+        count, cell after cell, with ``cell_idx`` and ``gene_idx``
+        (positions among the cells and genes, from 0), ``cell_id``,
+        ``count`` (before the correction) and ``corrected``; a cell without
+        counts has one row with empty ``gene_idx``, ``count`` and
+        ``corrected``. The gene names are stored in the footer of the file.
+        :func:`celladmix.read_corrected_counts` reads it back. Returns the
+        path."""
+        from . import _core
+
+        if self._held_in_core():
+            _core.write_corrected_counts(self._removal, bool(retain_induced), str(path), int(rows_per_group),
+                                         counts=self._counts.handle)
+        else:
+            matrix = self._matrix.tocsc()
+            _core.write_corrected_counts(self._removal, bool(retain_induced), str(path), int(rows_per_group),
+                                         counts_indptr=matrix.indptr, counts_indices=matrix.indices,
+                                         counts_values=matrix.data, genes=[str(g) for g in self._genes],
+                                         cell_ids=[str(c) for c in self._cells])
+        return str(path)
 
     @property
     def _matrix(self):

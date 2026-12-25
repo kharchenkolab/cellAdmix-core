@@ -333,6 +333,10 @@ model.realize(nmf_fit)             # a molecule-level corrected store: the
 model.expectation("Ductal/tumor epithelial")  # the fitted components per cell and gene
 model.detect_responses()           # neighbor-type associations, per type and gene
 model.retain_responses(responses)  # ... kept in the correction
+model.genes(), model.cells()       # the model's genes and cells, in the order of the counts
+model.removed()                    # the removal per nonzero count (retain_induced=False: strict)
+model.corrected_counts()           # the corrected counts as a sparse matrix (genes x cells)
+model.write_corrected_counts("corrected.parquet")  # ... or as a Parquet file, by row groups
 ```
 
 The `init` argument selects the expression-program initialization: an

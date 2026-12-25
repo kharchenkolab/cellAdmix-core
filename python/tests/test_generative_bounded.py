@@ -235,6 +235,50 @@ class GenerativeBoundedTests(unittest.TestCase):
         with self.assertRaises(Exception):
             read_corrected_counts(str(Path(self.fit.run_path) / "molecules.parquet"))
 
+    def test_the_public_accessors_of_the_model_equal_its_internals_and_its_corrections(self):
+        from celladmix import read_corrected_counts
+        from celladmix.audit import CellAdmixAudit
+
+        audit = self.audit()
+        model = self.model(audit)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from_matrix = CellAdmixAudit(self.fit.counts(), self.fit.cell_factors(), self.ds.annotation, **AUDIT)
+        on_matrix = self.model(from_matrix, init=self.fit)
+        root = Path(self.tmp.name)
+        for name, m in (("core", model), ("matrix", on_matrix)):
+            genes, cells = m.genes(), m.cells()
+            self.assertEqual(genes, list(m._genes))
+            self.assertEqual(cells, list(m._cells))
+            self.assertTrue(np.array_equal(m.removed(), m._removed))
+            self.assertTrue(np.array_equal(m.removed(retain_induced=False), m._removed_strict))
+            self.assertFalse(m.removed().flags.writeable)
+            self.assertGreater(float(m.removed(retain_induced=False).sum()), float(m.removed().sum()) + 1.0)
+            for retain in (True, False):
+                correction = m.correct(retain_induced=retain)
+                expected, correction_genes, correction_cells = correction.counts()
+                self.assertEqual(correction_genes, genes)
+                self.assertEqual(correction_cells, cells)
+                corrected = m.corrected_counts(retain_induced=retain)
+                self.assertEqual(corrected.shape, (len(genes), len(cells)))
+                self.assertEqual(abs(corrected - expected).sum(), 0.0)
+                path = root / f"model_corrected_{name}_{retain}.parquet"
+                self.assertEqual(m.write_corrected_counts(path, retain_induced=retain, rows_per_group=250), str(path))
+                matrix, file_genes, file_cells = read_corrected_counts(path)
+                self.assertEqual(file_genes, [str(g) for g in genes])
+                self.assertEqual(file_cells, [str(c) for c in cells])
+                self.assertTrue(np.array_equal(matrix.indptr, expected.indptr))
+                self.assertTrue(np.array_equal(matrix.indices, expected.indices))
+                self.assertTrue(np.array_equal(matrix.data, expected.data))
+            # the default keeps the induced share, as the default correction does
+            self.assertEqual(abs(m.corrected_counts() - m.correct().counts()[0]).sum(), 0.0)
+        # a pickled model gives the same accessors
+        back = pickle.loads(pickle.dumps(model))
+        self.assertEqual(back.genes(), model.genes())
+        self.assertEqual(back.cells(), model.cells())
+        self.assertTrue(np.array_equal(back.removed(), model.removed()))
+        self.assertEqual(abs(back.corrected_counts() - model.corrected_counts()).sum(), 0.0)
+
     def test_the_outputs_of_a_correction_do_not_leave_a_count_matrix_with_the_audit(self):
         from celladmix.outputs import output_parts
 
