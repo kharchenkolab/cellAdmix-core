@@ -120,6 +120,19 @@ test_that("retained responses change the removal at the entries of the called ge
   called <- data.frame(source = source, target = target, gene = genes[c(1, 3)], contact_rate = c(0.5, 0.25),
     called = TRUE, stringsAsFactors = FALSE)
   kept <- model$retain_responses(called)
+  # the positions taken one gene at a time, and all genes at once, give the same removal
+  expect_identical(cellAdmixCore:::.celladmix_position_genes(1e6), 4L)
+  one_at_a_time <- local({
+    old <- options(cellAdmixCore.position_values = 1)
+    on.exit(options(old))
+    expect_identical(cellAdmixCore:::.celladmix_position_genes(length(comp$cells_of[[target]])), 1L)
+    more <- rbind(called, data.frame(source = source, target = target, gene = c(genes[c(2, 4, 1)], "not_a_gene"),
+      contact_rate = c(0.1, 0.2, 0.3, 0.4), called = TRUE, stringsAsFactors = FALSE))
+    list(two = model$retain_responses(called)$removed(), six = model$retain_responses(more)$removed(), rows = more)
+  })
+  expect_identical(one_at_a_time$two, kept$removed())
+  expect_identical(one_at_a_time$six, model$retain_responses(one_at_a_time$rows)$removed())
+  expect_lt(sum(one_at_a_time$six), sum(one_at_a_time$two))
 
   # the same change made on the matrix
   counts <- model$counts()

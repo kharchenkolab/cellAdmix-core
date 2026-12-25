@@ -2158,19 +2158,24 @@ CellAdmixGenerativeModel <- R6::R6Class(
             dens <- private$.range(c(rows$range_in_um[[1]], rows$range_out_um[[1]]))
             at_range <- as.numeric(dens$counts[pos[cols], s])
           }
-          # where the genes of the called rows lie among the entries of the target cells
+          # where the genes of the called rows lie among the entries of the
+          # target cells: taken for some genes at a time, so that the table
+          # of positions (genes by target cells) stays small whatever the
+          # number of called genes and target cells
           row_genes <- match(rows$gene, genes)
-          where <- .celladmix_held_entry_positions(counts, row_genes[!is.na(row_genes)], cols,
-            private$.num_threads)
-          at <- 0L
-          for (i in seq_len(nrow(rows))) {
-            if (is.na(row_genes[[i]])) next
-            at <- at + 1L
-            response <- rows$contact_rate[[i]] * contact
-            if (with_range) response <- response + rows$range_rate[[i]] * at_range
-            idx <- where[at, ]
-            ok <- idx > 0
-            removed[idx[ok]] <- pmax(removed[idx[ok]] - response[ok], 0)
+          known <- which(!is.na(row_genes))
+          at_a_time <- .celladmix_position_genes(length(cols))
+          for (first in seq(1L, by = at_a_time, length.out = ceiling(length(known) / at_a_time))) {
+            taken <- known[first:min(first + at_a_time - 1L, length(known))]
+            where <- .celladmix_held_entry_positions(counts, row_genes[taken], cols, private$.num_threads)
+            for (j in seq_along(taken)) {
+              i <- taken[[j]]
+              response <- rows$contact_rate[[i]] * contact
+              if (with_range) response <- response + rows$range_rate[[i]] * at_range
+              idx <- where[j, ]
+              ok <- idx > 0
+              removed[idx[ok]] <- pmax(removed[idx[ok]] - response[ok], 0)
+            }
           }
         }
       }

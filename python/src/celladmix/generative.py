@@ -17,6 +17,11 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+# The entry positions of genes among cells (retain_responses) are taken for
+# some genes at a time: one table of positions, genes by cells, holds at
+# most about this many values (32 MB).
+_POSITION_VALUES = 1 << 22
+
 
 class GenerativeCorrection:
     """Corrected counts derived from a fitted generative model: in every
@@ -1016,19 +1021,25 @@ class GenerativeModel:
                 r0 = rows.iloc[0]
                 density, _, _ = self._range((float(r0.range_in_um), float(r0.range_out_um)))
                 at_range = density[pos[cols], types.index(s)]
-            # where the genes of the called rows lie among the entries of the target cells
-            row_genes = [gene_index.get_loc(str(r.gene)) for r in rows.itertuples()]
-            where = self._counts.handle.entry_positions(
-                np.asarray(row_genes, dtype=np.int64), np.asarray(cols, dtype=np.int64),
-                int(getattr(self, "_num_threads", 1) or 1)) if held else None
-            for k, r in enumerate(rows.itertuples()):
-                g = row_genes[k]
-                response = r.contact_rate * contact
-                if with_range:
-                    response = response + r.range_rate * at_range
-                p = where[k] if held else np.asarray(position[g, cols].todense()).ravel() - 1
-                ok = p >= 0
-                removed[p[ok]] = np.maximum(removed[p[ok]] - response[ok], 0.0)
+            # where the genes of the called rows lie among the entries of
+            # the target cells: taken for some genes at a time, so that the
+            # table of positions (genes by target cells) stays small
+            # whatever the number of called genes and target cells
+            called_rows = list(rows.itertuples())
+            row_genes = [gene_index.get_loc(str(r.gene)) for r in called_rows]
+            at_a_time = max(1, int(_POSITION_VALUES // max(len(cols), 1)))
+            for first in range(0, len(called_rows), at_a_time):
+                where = self._counts.handle.entry_positions(
+                    np.asarray(row_genes[first:first + at_a_time], dtype=np.int64), np.asarray(cols, dtype=np.int64),
+                    int(getattr(self, "_num_threads", 1) or 1)) if held else None
+                for k, r in enumerate(called_rows[first:first + at_a_time]):
+                    g = row_genes[first + k]
+                    response = r.contact_rate * contact
+                    if with_range:
+                        response = response + r.range_rate * at_range
+                    p = where[k] if held else np.asarray(position[g, cols].todense()).ravel() - 1
+                    ok = p >= 0
+                    removed[p[ok]] = np.maximum(removed[p[ok]] - response[ok], 0.0)
         model = GenerativeModel(self._audit, self._counts, self._genes, self._cells,
                                 removal, self.pairs, self.induced,
                                 self._composition, self._ambient_scale, self.n_programs,

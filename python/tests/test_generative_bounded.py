@@ -144,6 +144,20 @@ class GenerativeBoundedTests(unittest.TestCase):
         called = pd.DataFrame(dict(source=source, target=target, gene=[genes[0], genes[2]],
                                    contact_rate=[0.5, 0.25], called=True))
         kept = model.retain_responses(called)
+        # the positions taken one gene at a time, and all genes at once, give the same removal
+        from unittest import mock
+
+        from celladmix import generative
+
+        more = pd.concat([called, pd.DataFrame(dict(source=source, target=target, gene=[genes[1], genes[3], genes[0]],
+                                                    contact_rate=[0.1, 0.2, 0.3], called=True))], ignore_index=True)
+        self.assertGreater(generative._POSITION_VALUES, 1 << 20)
+        with mock.patch.object(generative, "_POSITION_VALUES", 1):
+            two = np.array(model.retain_responses(called)._removed)
+            five = np.array(model.retain_responses(more)._removed)
+        self.assertTrue(np.array_equal(two, np.asarray(kept._removed)))
+        self.assertTrue(np.array_equal(five, np.asarray(model.retain_responses(more)._removed)))
+        self.assertLess(float(five.sum()), float(two.sum()))
         # the same change made on the matrix
         counts = model._audit._counts.build_matrix()
         position = sp.csc_matrix((np.arange(counts.nnz) + 1, counts.indices, counts.indptr), shape=counts.shape)

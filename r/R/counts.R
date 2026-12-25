@@ -194,6 +194,15 @@
     PACKAGE = "cellAdmixCore")
 }
 
+# The number of genes whose entry positions are taken at a time for
+# `n_cells` cells, so that one table of positions holds at most about four
+# million values (32 MB); the option cellAdmixCore.position_values sets
+# another bound.
+.celladmix_position_genes <- function(n_cells) {
+  values <- as.numeric(getOption("cellAdmixCore.position_values", 2^22))
+  as.integer(max(1, floor(values / max(n_cells, 1))))
+}
+
 # Molecules of each cell, named by cell.
 .celladmix_held_totals <- function(counts) {
   if (!.celladmix_is_core_counts(counts)) return(Matrix::colSums(counts))
