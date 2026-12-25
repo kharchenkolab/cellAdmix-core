@@ -2,6 +2,9 @@
 
 #include "test_framework.hpp"
 
+#include <random>
+#include <string>
+
 using namespace celladmix;
 
 TEST_CASE("NCV counts nearest transcript genes within cell only") {
@@ -199,5 +202,41 @@ TEST_CASE("KL sparse-row projection matches table-based projection on the same s
     for (int j = 0; j < via_sparse.cols(); ++j) {
       REQUIRE_NEAR(via_sparse(i, j), via_table(i, j), 1e-9);
     }
+  }
+}
+
+TEST_CASE("Both NCV projections give the same numbers on one thread and on several") {
+  // The projections loop differently on one thread and on several; for
+  // every molecule they add the same terms in the same order, so the scores
+  // are equal, not only close.
+  std::mt19937 rng(23U);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  TranscriptTable table;
+  for (int cell = 0; cell < 30; ++cell) {
+    const int molecules = 5 + static_cast<int>(unit(rng) * 40);
+    for (int m = 0; m < molecules; ++m) {
+      table.gene_key.push_back("G" + std::to_string(static_cast<int>(unit(rng) * 12)));
+      table.orig_cell_id.push_back("cell" + std::to_string(cell));
+      table.x.push_back(cell * 20.0 + unit(rng) * 10.0);
+      table.y.push_back(unit(rng) * 10.0);
+      table.z.push_back(unit(rng) * 2.0);
+    }
+  }
+  table.finalize();
+  DenseMatrix h(4, static_cast<int>(table.num_genes()), 0.0);
+  for (int f = 0; f < h.rows(); ++f) {
+    for (int g = 0; g < h.cols(); ++g) h(f, g) = unit(rng) < 0.3 ? 0.0 : unit(rng);
+  }
+  NcvOptions options;
+  options.k = 6;
+  options.include_self = true;
+  options.within_cell = true;
+  for (const int threads : {2, 3, 8}) {
+    const auto serial = project_ncv_to_factors(table, h, options, 1);
+    const auto threaded = project_ncv_to_factors(table, h, options, threads);
+    REQUIRE(serial.data() == threaded.data());
+    const auto serial_kl = project_ncv_to_factors_kl(table, h, options, 1);
+    const auto threaded_kl = project_ncv_to_factors_kl(table, h, options, threads);
+    REQUIRE(serial_kl.data() == threaded_kl.data());
   }
 }

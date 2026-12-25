@@ -1039,11 +1039,11 @@ void write_ensemble_member_labels(
       // by side, each with its share of the threads, and each writes its
       // own file (one member's score matrix and file are the work of one
       // thread, so members one after another would leave threads idle).
-      // With two or more threads every member gets at least two, because
-      // the projections take a separate code path on one thread and a run
-      // must be labeled by the path its thread count selects for the fit;
-      // more members than half the threads are labeled in rounds of equal
-      // size.
+      // With two or more threads every member gets at least two; more
+      // members than half the threads are labeled in rounds of equal size.
+      // The labels do not depend on how the threads are shared: the
+      // projections loop differently on one thread and on several, but add
+      // the same terms in the same order for every molecule.
       const int n_pending = static_cast<int>(pending.size());
       const int most = threads >= 2 ? threads / 2 : 1;
       const int rounds = (n_pending + most - 1) / most;
