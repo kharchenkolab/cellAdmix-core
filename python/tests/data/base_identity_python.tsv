@@ -1,5 +1,5 @@
 # Digests of the outputs of test_thread_independence.base_identity_outputs on one thread
-# written by make_base_identity.py with the tree of commit 97c6803
+# written by make_base_identity.py with the build before the threads
 created_by	parquet-cpp-arrow version 19.0.1
 input_store/cell_gene_counts.parquet	9659346eac048882d1c9af37fcdf6400
 input_store/cell_offsets.parquet	fadf2438096a058a34aec099f59d6cbd

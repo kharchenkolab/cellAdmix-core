@@ -1,5 +1,5 @@
 # Digests of the outputs of threads_test_base_outputs (helper-thread-identity.R) on one thread
-# written by make_base_identity.R with the tree of commit 97c6803
+# written by make_base_identity.R with the build before the threads
 created_by	parquet-cpp-arrow version 19.0.1
 annotations/r6/cell_type/cell_labels.parquet	4b8073c3ae4792e4037a13938d7c265f
 input_store/cell_gene_counts.parquet	3ffe4a5b6c18acd7227a84c2e2e29073
