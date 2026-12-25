@@ -1,5 +1,6 @@
 # Digests of the outputs of threads_test_base_outputs (helper-thread-identity.R) on one thread
 # written by make_base_identity.R with the build before the threads
+# (the molecules of the two corrected runs: the same tables, each written as one row group)
 created_by	parquet-cpp-arrow version 19.0.1
 annotations/r6/cell_type/cell_labels.parquet	4b8073c3ae4792e4037a13938d7c265f
 input_store/cell_gene_counts.parquet	3ffe4a5b6c18acd7227a84c2e2e29073
@@ -14,13 +15,13 @@ runs/fit/corrected/own/cells.parquet	5bc3fcd45395cc954166e94e88098fa4
 runs/fit/corrected/own/correction_removal.parquet	e7d0c325f00b786ca374dc5c613b3c01
 runs/fit/corrected/own/correction_summary.parquet	00e3be84fd04429c4fc953438f958129
 runs/fit/corrected/own/factors.parquet	75e5630574687bdf664b0b65c4e48827
-runs/fit/corrected/own/molecules.parquet	9f1fbb8d954d7878145d9e5a989cfea8
+runs/fit/corrected/own/molecules.parquet	49958651c76cdea38ae6318227a39755
 runs/fit/corrected/own/training_rows.parquet	1fb2444bbb5a29a3f668d4095f5d0e97
 runs/fit/corrected/voted/cells.parquet	d2b8fd376a15f776f2184bb3617eba38
 runs/fit/corrected/voted/correction_removal.parquet	35d1c6379b8ea84ffa94746c96608578
 runs/fit/corrected/voted/correction_summary.parquet	e19a252334da656d2ade06ab20da3ff9
 runs/fit/corrected/voted/factors.parquet	75e5630574687bdf664b0b65c4e48827
-runs/fit/corrected/voted/molecules.parquet	48861679f3401ca243a4cffba888fc1c
+runs/fit/corrected/voted/molecules.parquet	0029b820438f773283d2e8304d1a9a92
 runs/fit/corrected/voted/training_rows.parquet	1fb2444bbb5a29a3f668d4095f5d0e97
 runs/fit/ensemble_h.parquet	bfa7a0d736c113e24c0129447564f0c7
 runs/fit/ensemble_labels_m0.parquet	7b5400c449aee24e12560785c7de16ea

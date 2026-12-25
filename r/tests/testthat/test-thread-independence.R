@@ -95,6 +95,25 @@ test_that("the files of a store, a fit and a correction are the same on any numb
   }
 })
 
+test_that("a corrected run shorter than one row group is written as one row group", {
+  skip_if(!threads_test_can_write_parquet(),
+    "neither the arrow package nor CELLADMIX_PYTHON with pandas and pyarrow is available")
+  td <- tempfile("xenium_short_runs_")
+  annotation <- threads_test_bundle(td)
+  out <- tempfile("celladmix_short_runs_")
+  threads_test_base_outputs(td, annotation, out, 2L)
+  fit_rows <- sum(threads_test_row_group_sizes(file.path(out, "runs", "fit", "molecules.parquet")))
+  expect_lt(fit_rows, 65536)
+  for (name in c("own", "voted")) {
+    sizes <- threads_test_row_group_sizes(file.path(out, "runs", "fit", "corrected", name, "molecules.parquet"))
+    # some molecules are removed, and those kept are fewer than the rows of one row group (65,536)
+    expect_length(sizes, 1L)
+    expect_gt(sum(sizes), 1000)
+    expect_lt(sum(sizes), fit_rows)
+  }
+  unlink(c(td, out), recursive = TRUE)
+})
+
 test_that("the outputs equal those of the package before the threaded store build, fit and correction", {
   skip_if(!threads_test_can_write_parquet(),
     "neither the arrow package nor CELLADMIX_PYTHON with pandas and pyarrow is available")

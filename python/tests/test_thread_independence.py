@@ -190,6 +190,20 @@ class ThreadIndependenceTests(unittest.TestCase):
             self.assertEqual(again["diagnostics"], first["diagnostics"])
             self.assertEqual(again["loss"], first["loss"])
 
+    def test_a_corrected_run_shorter_than_one_row_group_is_written_as_one_row_group(self):
+        import pyarrow.parquet as pq
+
+        out = self.root / "short_runs"
+        base_identity_outputs(self.root / "bundle", self.annotation, out, 2)
+        fit_rows = pq.ParquetFile(out / "runs" / "fit" / "molecules.parquet").metadata.num_rows
+        for name in ("own", "voted"):
+            meta = pq.ParquetFile(out / "runs" / "fit" / "corrected" / name / "molecules.parquet").metadata
+            # some molecules are removed, and those kept are fewer than the rows of one row group (65,536)
+            self.assertGreater(meta.num_rows, 1000)
+            self.assertLess(meta.num_rows, fit_rows)
+            self.assertLess(fit_rows, 65536)
+            self.assertEqual(meta.num_row_groups, 1, name)
+
     def test_outputs_equal_those_of_the_package_before_the_threaded_steps(self):
         lines = [line.split("\t") for line in BASE_IDENTITY.read_text().splitlines()
                  if line and not line.startswith("#")]

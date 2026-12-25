@@ -551,6 +551,37 @@ TEST_CASE("Rule correction matches the in-memory correction on a store run") {
   REQUIRE_EQ(removed, static_cast<std::int64_t>(manifest.n_transcripts));
 }
 
+TEST_CASE("A corrected run smaller than one row group is written as one row group") {
+  // the store run with a row group size above its number of molecules
+  const auto& f = store_fixture();
+  const auto root = fresh_dir("celladmix_correction_small");
+  const auto run = root / "run";
+  std::filesystem::copy(f.run, run, std::filesystem::copy_options::recursive);
+  std::string manifest = read_file(run / "run.json");
+  const std::string key = "\"parquet_row_group_size\":";
+  const auto at = manifest.find(key);
+  REQUIRE(at != std::string::npos);
+  const auto value_end = manifest.find_first_of(",}\n", at + key.size());
+  manifest.replace(at + key.size(), value_end - (at + key.size()), " 1048576");
+  {
+    std::ofstream out(run / "run.json", std::ios::binary);
+    out << manifest;
+  }
+  REQUIRE_EQ(read_run_manifest(run.string()).storage_options.parquet_row_group_size, 1048576);
+  std::int64_t removed = 0;
+  REQUIRE(check_case("small run, single rule table", run, rules_for({0, 1, 2, 3}, {"A", "B", "C", "A"}), true, &removed));
+  REQUIRE_GT(removed, 0);
+  REQUIRE(check_case("small run, no rules", run, rules_for({}, {}), true));
+  const auto out = root / "corrected";
+  const auto result = correct_run(run.string(), out.string(), rules_for({0}, {"A"}));
+  int row_groups = 0;
+  const auto table = read_table(out / "molecules.parquet", &row_groups);
+  REQUIRE_EQ(row_groups, 1);
+  REQUIRE_EQ(table->num_rows(), result.n_molecules - result.n_removed);
+  REQUIRE_GT(table->num_rows(), 1000);
+  std::filesystem::remove_all(root);
+}
+
 TEST_CASE("Rule correction matches the in-memory correction for ensemble votes and limits") {
   const auto& f = store_fixture();
   // The ensemble: rules per member (the run's own labels as -1), two votes needed.
@@ -1038,6 +1069,37 @@ TEST_CASE("A realized removal of a run whose cells lie in several row groups tak
   const auto again = realize_run(run.string(), (root / "s5").string(), counts, amounts, 7, false, 5);
   REQUIRE(again.n_removed == shuffled.n_removed);
   REQUIRE(same_outputs(root / "s1", root / "s5"));
+  std::filesystem::remove_all(root);
+}
+
+TEST_CASE("A realized run shorter than one row group is written as one row group") {
+  // the store run with a row group size above its number of molecules
+  const auto& f = store_fixture();
+  const auto root = fresh_dir("celladmix_realize_short");
+  const auto run = root / "run";
+  std::filesystem::copy(f.run, run, std::filesystem::copy_options::recursive);
+  std::string manifest = read_file(run / "run.json");
+  const std::string key = "\"parquet_row_group_size\":";
+  const auto at = manifest.find(key);
+  REQUIRE(at != std::string::npos);
+  const auto value_end = manifest.find_first_of(",}\n", at + key.size());
+  manifest.replace(at + key.size(), value_end - (at + key.size()), " 1048576");
+  {
+    std::ofstream out(run / "run.json", std::ios::binary);
+    out << manifest;
+  }
+  REQUIRE_EQ(read_run_manifest(run.string()).storage_options.parquet_row_group_size, 1048576);
+  const CellGeneCounts counts = collect_run_cell_gene_counts(f.run.string(), 2);
+  const std::vector<double> amounts = draw_test_amounts(counts);
+  const auto reference = realize_run(f.run.string(), (root / "reference").string(), counts, amounts, 7, false, 2);
+  const auto removed_reference = require_drawn(f.run, root / "reference", counts, amounts, reference.n_removed);
+  const auto result = realize_run(run.string(), (root / "short").string(), counts, amounts, 7, false, 2);
+  REQUIRE(require_drawn(run, root / "short", counts, amounts, result.n_removed) == removed_reference);
+  int row_groups = 0;
+  const auto table = read_table(root / "short" / "molecules.parquet", &row_groups);
+  REQUIRE_EQ(row_groups, 1);
+  REQUIRE_EQ(table->num_rows(), result.n_molecules - result.n_removed);
+  REQUIRE_GT(table->num_rows(), 1000);
   std::filesystem::remove_all(root);
 }
 

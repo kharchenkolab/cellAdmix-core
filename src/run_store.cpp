@@ -2418,10 +2418,11 @@ class CorrectedMoleculeWriter {
 
   void close() {
     if (!obs_id_.empty() || total_ == 0) {
-      // An empty run is written as one empty table, as write_parquet_table does.
+      // An empty run is written as one empty table, as write_parquet_table
+      // does; the rows of a run smaller than a row group as one row group.
       const auto table = make_table();
       arrow_check(
-          writer_->WriteTable(*table, total_ == 0 ? 1 : row_group_size_),
+          writer_->WriteTable(*table, obs_id_.empty() ? 1 : row_group_size_),
           "Write parquet table");
       clear();
     }
