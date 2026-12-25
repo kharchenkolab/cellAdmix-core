@@ -322,6 +322,16 @@ CellAdmixScore <- R6::R6Class(
   counts <- exposure$counts
   types <- exposure$types
   cell_types <- as.character(annotation[as.character(cells$cell_id)])
+  # The cells of each type, found once for all rules.
+  type_masks <- list()
+  cells_of <- function(cell_type) {
+    mask <- type_masks[[cell_type]]
+    if (is.null(mask)) {
+      mask <- !is.na(cell_types) & cell_types == cell_type
+      type_masks[[cell_type]] <<- mask
+    }
+    mask
+  }
 
   n <- nrow(rules)
   keep <- rep(TRUE, n)
@@ -348,7 +358,7 @@ CellAdmixScore <- R6::R6Class(
     }
     fractions <- as.numeric(cells[[fraction_col]])
     distant_mask <- counts[, source] == 0
-    in_target <- !is.na(cell_types) & cell_types == target
+    in_target <- cells_of(target)
     distant <- in_target & distant_mask
     exposed <- in_target & !distant_mask
     distant_n[i] <- sum(distant)
@@ -368,7 +378,7 @@ CellAdmixScore <- R6::R6Class(
       keep[i] <- FALSE; reason[i] <- "no_expression"; next
     }
     rates <- vapply(setdiff(types, source), function(cell_type) {
-      members <- !is.na(cell_types) & cell_types == cell_type & distant_mask
+      members <- cells_of(cell_type) & distant_mask
       if (sum(members) > 1) mean(fractions[members] > expr_thresh) else 0
     }, numeric(1))
     upper <- stats::quantile(rates, 0.75) + 1.5 * stats::IQR(rates)

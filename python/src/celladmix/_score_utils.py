@@ -279,14 +279,23 @@ def apply_native_check(
     cells = cell_factors if cell_factors is not None else fit.cell_factors()
     if annotation is None or cells.empty:
         raise ValueError("native_check requires an annotation and cell factors")
+    labels = cell_annotation_labels(cells["cell_id"], annotation)
     if exposure is not None:
         counts, types = exposure
         types = list(types)
     else:
-        counts, types = source_exposure_counts(cells, annotation, neighbor_k=neighbor_k)
-    cell_types = np.array(
-        [str(annotation.get(str(c), None)) for c in cells["cell_id"].astype(str)]
-    )
+        threads = int(getattr(getattr(fit, "dataset", None), "num_threads", 1) or 1)
+        counts, types = source_exposure_counts(cells, annotation, neighbor_k=neighbor_k,
+                                               labels=labels, num_threads=threads)
+    cell_types = np.array(labels)
+    # The cells of each type, found once for all rules.
+    type_masks: dict = {}
+
+    def cells_of(cell_type):
+        mask = type_masks.get(cell_type)
+        if mask is None:
+            mask = type_masks[cell_type] = cell_types == cell_type
+        return mask
 
     def factor_column(f):
         return cells[f"factor_{int(f)}_fraction"].to_numpy(dtype=float)
@@ -310,7 +319,7 @@ def apply_native_check(
             source_col = types.index(str(source))
             fractions = factor_column(rule["factor"])
             distant_mask = counts[:, source_col] == 0
-            in_target = cell_types == target
+            in_target = cells_of(target)
             distant = in_target & distant_mask
             exposed = in_target & ~distant_mask
             record["native_distant_n"] = int(distant.sum())
@@ -333,7 +342,7 @@ def apply_native_check(
                     for cell_type in types:
                         if cell_type == str(source):
                             continue
-                        members = (cell_types == cell_type) & distant_mask
+                        members = cells_of(cell_type) & distant_mask
                         rates.append(
                             float((fractions[members] > expr_thresh).mean())
                             if members.sum() > 1 else 0.0
