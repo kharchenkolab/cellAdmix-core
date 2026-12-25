@@ -102,6 +102,35 @@ class RealizeTests(unittest.TestCase):
         b = on_matrix.realize(self.fit, name="realized_matrix", seed=9, removal_file=False)
         self.assertEqual(digest_a, file_digest(Path(b.run_path) / "molecules.parquet"))
 
+    def test_a_model_of_other_counts_than_the_run_holds_is_refused(self):
+        from celladmix.audit import CellAdmixAudit
+
+        counts, genes, cells = self.fit.counts()
+        counts = sp.csc_matrix(counts)
+        self.assertGreater(int((counts.data > 1).sum()), 100)
+        # every count doubled, and every count halved and rounded up
+        for label, data in (("doubled", counts.data * 2), ("halved", np.ceil(counts.data / 2))):
+            other = sp.csc_matrix((data, counts.indices, counts.indptr), shape=counts.shape)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                audit = CellAdmixAudit((other, genes, cells), self.fit.cell_factors(), self.ds.annotation, **AUDIT)
+                model = audit.fit_generative(neighbor_k=24, induced_z=4.0, num_threads=2, verbose=False, init=self.fit)
+            self.assertGreater(float(model._removed.sum()), 10.0)
+            for threads in (1, 3):
+                with self.assertRaisesRegex(RuntimeError, "not the molecule numbers of the run.*of gene '"):
+                    model.realize(self.fit, name=f"realized_{label}", seed=3, removal_file=False, num_threads=threads)
+            # nothing is written for the refused model
+            self.assertFalse((Path(self.fit.run_path) / "corrected" / f"realized_{label}" / "molecules.parquet").exists())
+            # the same counts in another order of cells are matched by cell id and refused alike
+            order = np.arange(len(cells))[::-1]
+            reordered = (sp.csc_matrix(other[:, order]), genes, [cells[i] for i in order])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                audit = CellAdmixAudit(reordered, self.fit.cell_factors(), self.ds.annotation, **AUDIT)
+                model = audit.fit_generative(neighbor_k=24, induced_z=4.0, num_threads=2, verbose=False, init=self.fit)
+            with self.assertRaisesRegex(RuntimeError, "not the molecule numbers of the run.*of gene '"):
+                model.realize(self.fit, name=f"realized_{label}_reordered", seed=3, removal_file=False)
+
 
 if __name__ == "__main__":
     unittest.main()

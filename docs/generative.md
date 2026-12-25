@@ -649,6 +649,16 @@ draw and its seed in its manifest (`realization_draw`, here
 manifest carries no such record was drawn with a single shuffle of all
 molecules of the run, which depends on the whole run at once.
 
+The amounts of a model refer to the counts the model was fitted on, so
+`realize()` applies to the run whose molecules those counts are: for every
+cell and gene the run must hold as many molecules as the model's counts
+state. This holds for a model fitted from the audit of the fit, and for a
+model fitted from a matrix of the same counts (cells and genes are matched
+by id and name, in any order). A model fitted on other counts, such as a
+matrix that was scaled or filtered differently from the run, is refused:
+the call stops before anything is written and names the first cell and
+gene whose numbers differ.
+
 The run is read by row groups. `realize()` holds the model's counts and
 removal, which stay in the core, one bit per molecule of the run, and a
 bounded buffer of the rows being written (about 80 bytes per molecule for

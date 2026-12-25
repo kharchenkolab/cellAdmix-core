@@ -136,6 +136,28 @@ class SequentialCountDraw {
   std::unordered_map<std::int64_t, Progress> open_;
 };
 
+// A check that the molecules of a table, arriving in any order, number for
+// every count entry (a cell and gene) what the counts give for it: one bit
+// per entry, and a counter only while an entry has some of its molecules.
+class CountEntryCheck {
+ public:
+  explicit CountEntryCheck(std::int64_t n_entries);
+  // One more molecule of an entry whose count is n. False when the entry
+  // already had its n molecules: the table holds more than the count.
+  bool add(std::int64_t entry, std::uint32_t n);
+  // The number of entries that have received exactly their molecules.
+  std::int64_t complete() const { return n_complete_; }
+  // Whether an entry has received its molecules, and how many it has so far
+  // when it has not.
+  bool complete(std::int64_t entry) const;
+  std::uint32_t partial(std::int64_t entry) const;
+
+ private:
+  std::vector<std::uint64_t> done_;
+  std::unordered_map<std::int64_t, std::uint32_t> open_;
+  std::int64_t n_complete_ = 0;
+};
+
 // Remove the rounded amount of every cell and gene, drawn at random from
 // the cell's molecules of that gene (all of them when the amount exceeds
 // their number), the molecules taken in the order of the table.

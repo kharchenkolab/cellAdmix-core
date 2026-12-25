@@ -51,4 +51,29 @@ test_that("a realized removal takes the rounded amount of every cell and gene, t
   on_matrix <- suppressWarnings(suppressMessages(from_matrix$fit_generative(neighbor_k = 24L, induced_z = 4,
     num_threads = 2L, verbose = FALSE, init = fit)))
   expect_identical(md5(on_matrix$realize(fit, name = "realized_matrix", seed = 5L, removal_file = FALSE)), runs$t1)
+
+  # a model of other counts than the run holds is refused: every count
+  # doubled, and every count halved and rounded up; in the order of the run's
+  # cells and in another order (matched by cell id)
+  counts <- fit$counts()
+  expect_gt(sum(counts@x > 1), 100)
+  for (label in c("doubled", "halved")) {
+    other <- counts
+    other@x <- if (label == "doubled") counts@x * 2 else ceiling(counts@x / 2)
+    for (reordered in c(FALSE, TRUE)) {
+      given <- if (reordered) other[, rev(seq_len(ncol(other)))] else other
+      audit_other <- suppressMessages(do.call(cellAdmixCore:::.celladmix_audit_from_data, c(list(
+        counts = given, cells = fit$cell_factors(), annotation = ds$annotation(as_vector = TRUE)), params)))
+      model_other <- suppressWarnings(suppressMessages(audit_other$fit_generative(neighbor_k = 24L, induced_z = 4,
+        num_threads = 2L, verbose = FALSE, init = fit)))
+      expect_gt(sum(model_other$removed()), 10)
+      name <- paste0("realized_", label, if (reordered) "_reordered" else "")
+      for (threads in c(1L, 3L)) {
+        expect_error(model_other$realize(fit, name = name, seed = 3L, removal_file = FALSE, num_threads = threads),
+          "not the molecule numbers of the run.*of gene '")
+      }
+      # nothing is written for the refused model
+      expect_false(file.exists(file.path(fit$run$paths$corrected_dir, name, "molecules.parquet")))
+    }
+  }
 })

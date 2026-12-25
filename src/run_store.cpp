@@ -2939,6 +2939,17 @@ RunCorrectionResult correct_run(
   std::vector<std::uint64_t> draw_cell_hash, draw_gene_hash;
   std::vector<std::int64_t> draw_offset;
   SequentialCountDraw sequential_draw;
+  // The molecules of the run must number, for every cell and gene, what the
+  // counts give: the draw takes k of the n molecules the counts state, and
+  // with another number in the run it would take too few or too many.
+  std::unique_ptr<CountEntryCheck> draw_check;
+  const auto draw_count_mismatch = [&](std::size_t cell, int gene, const std::string& in_run, std::uint32_t counted) {
+    return std::runtime_error(
+        "the counts given for the draw are not the molecule numbers of the run: cell '" + cells.cell_ids[cell] +
+        "' holds " + in_run + " of gene '" + manifest.genes[static_cast<std::size_t>(gene)] + "' in the run and " +
+        std::to_string(counted) + " in the counts. The amounts of a model are realized on the run whose " +
+        "molecules the model counted");
+  };
   if (drawing) {
     if (options.limit || !options.factors.empty()) {
       throw std::runtime_error("a draw of a count-level removal takes no rules and no limit");
@@ -2960,6 +2971,7 @@ RunCorrectionResult correct_run(
         }
       }
     }
+    draw_check = std::make_unique<CountEntryCheck>(draw_offset.back());
     draw_cell_hash.resize(n_cells);
     for (std::size_t c = 0; c < n_cells; ++c) draw_cell_hash[c] = count_draw_name_hash(cells.cell_ids[c]);
     draw_gene_hash.resize(n_genes);
@@ -3101,7 +3113,7 @@ RunCorrectionResult correct_run(
               group.cell.push_back(cell);
               group.label.push_back(label);
               group.votes.push_back(votes);
-              if (limited) group.gene.push_back(gene);
+              if (limited || drawing) group.gene.push_back(gene);
               if (drawing) {
                 // the entry of the cell and gene among the cell's entries (genes ascending), and its draw
                 const auto c = static_cast<std::size_t>(cell);
@@ -3113,8 +3125,8 @@ RunCorrectionResult correct_run(
                 if (at != last && *at == gene) {
                   entry = draw_offset[c] + (at - first);
                   const double amount = (*options.draw_amounts)[static_cast<std::size_t>(entry)];
+                  n_entry = options.draw_counts->count[static_cast<std::size_t>(options.draw_counts->begin[c] + (at - first))];
                   if (amount > 0.0) {
-                    n_entry = options.draw_counts->count[static_cast<std::size_t>(options.draw_counts->begin[c] + (at - first))];
                     k_entry = static_cast<std::uint32_t>(count_draw_number(
                         count_draw_key(options.draw_seed, draw_cell_hash[c], draw_gene_hash[static_cast<std::size_t>(gene)]),
                         amount, n_entry));
@@ -3155,6 +3167,16 @@ RunCorrectionResult correct_run(
             const int votes = group.votes[i];
             if (votes > 0) result.vote_histogram[static_cast<std::size_t>(votes - 1)] += 1;
             bool kept = votes < min_votes;
+            if (drawing) {
+              const auto c = static_cast<std::size_t>(group.cell[i]);
+              if (group.draw_entry[i] < 0) {
+                throw draw_count_mismatch(c, group.gene[i], "a molecule", 0);
+              }
+              if (!draw_check->add(group.draw_entry[i], group.draw_n[i])) {
+                throw draw_count_mismatch(c, group.gene[i], "more than " + std::to_string(group.draw_n[i]) +
+                                          (group.draw_n[i] == 1 ? " molecule" : " molecules"), group.draw_n[i]);
+              }
+            }
             if (drawing && group.draw_k[i] > 0) {
               // the molecules of a cell and gene are taken in the order of the file
               const auto c = static_cast<std::size_t>(group.cell[i]);
@@ -3181,6 +3203,27 @@ RunCorrectionResult correct_run(
   }
   seen_obs.clear();
   seen_obs.shrink_to_fit();
+  if (drawing) {
+    // every count entry with molecules has received them all
+    const CellGeneCounts& held = *options.draw_counts;
+    std::int64_t with_molecules = 0;
+    for (std::size_t c = 0; c < n_cells; ++c) {
+      for (std::int64_t p = held.begin[c]; p < held.end[c]; ++p) with_molecules += held.count[static_cast<std::size_t>(p)] > 0 ? 1 : 0;
+    }
+    if (draw_check->complete() != with_molecules) {
+      for (std::size_t c = 0; c < n_cells; ++c) {
+        for (std::int64_t p = held.begin[c]; p < held.end[c]; ++p) {
+          const std::int64_t entry = draw_offset[c] + (p - held.begin[c]);
+          const std::uint32_t counted = held.count[static_cast<std::size_t>(p)];
+          if (counted == 0 || draw_check->complete(entry)) continue;
+          const std::uint32_t in_run = draw_check->partial(entry);
+          throw draw_count_mismatch(c, held.gene[static_cast<std::size_t>(p)],
+                                    std::to_string(in_run) + (in_run == 1 ? " molecule" : " molecules"), counted);
+        }
+      }
+    }
+    draw_check.reset();
+  }
 
   // The optional limit per cell and gene restores removed molecules.
   if (limited) {
@@ -3512,10 +3555,12 @@ RunCorrectionResult realize_run(
   options.draw_seed = seed;
   options.removal_file = removal_file;
   options.num_threads = std::max(1, num_threads);
-  // The counts of the model are those of the run when they name the same
-  // cells and genes in the same order with each cell's genes ascending;
-  // otherwise the run is counted, and each of its entries takes the amount
-  // of the model's entry of the same cell and gene.
+  // The counts of the model serve as those of the run when they name the
+  // same cells and genes in the same order with each cell's genes ascending
+  // (the draw then checks, molecule by molecule, that the run holds the
+  // number each count states, and stops when it does not). Otherwise the
+  // run is counted, each of its entries takes the amount of the model's
+  // entry of the same cell and gene, and the two counts are compared here.
   if (model_counts.cell_ids == cells.cell_ids && model_counts.genes == manifest.genes && ascending(model_counts)) {
     options.draw_counts = &model_counts;
     options.draw_amounts = &amounts;
@@ -3535,21 +3580,46 @@ RunCorrectionResult realize_run(
   const std::vector<std::int64_t> run_pointer = cell_row_pointer(run_counts);
   std::vector<double> run_amounts(static_cast<std::size_t>(run_pointer.back()), 0.0);
   std::vector<double> amount_of_gene(model_counts.n_genes(), 0.0);
+  // the model's count of this cell by gene, and what the run holds of it
+  std::vector<std::uint64_t> count_of_gene(model_counts.n_genes(), 0);
+  std::vector<std::uint64_t> run_of_gene(model_counts.n_genes(), 0);
+  const auto mismatch = [&](std::size_t c, int g, std::uint64_t in_run, std::uint64_t counted) {
+    return std::runtime_error(
+        "realize: the counts of the model are not the molecule numbers of the run: cell '" + run_counts.cell_ids[c] +
+        "' holds " + std::to_string(in_run) + (in_run == 1 ? " molecule" : " molecules") + " of gene '" +
+        model_counts.genes[static_cast<std::size_t>(g)] + "' in the run and " + std::to_string(counted) +
+        " in the counts. The amounts of a model are realized on the run whose molecules the model counted");
+  };
   for (std::size_t c = 0; c < run_counts.n_cells(); ++c) {
     const auto found = model_cell.find(run_counts.cell_ids[c]);
     if (found == model_cell.end()) continue;
     const std::size_t m = found->second;
-    // the model's amounts of this cell by gene, read for the run's entries, then cleared
+    // the model's amounts and counts of this cell by gene, read for the run's entries, then cleared
     for (std::int64_t p = model_counts.begin[m], at = model_pointer[m]; p < model_counts.end[m]; ++p, ++at) {
-      amount_of_gene[static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)])] +=
-          std::max(amounts[static_cast<std::size_t>(at)], 0.0);
+      const auto g = static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)]);
+      amount_of_gene[g] += std::max(amounts[static_cast<std::size_t>(at)], 0.0);
+      count_of_gene[g] += model_counts.count[static_cast<std::size_t>(p)];
     }
     for (std::int64_t p = run_counts.begin[c], at = run_pointer[c]; p < run_counts.end[c]; ++p, ++at) {
       const int g = gene_of_run[static_cast<std::size_t>(run_counts.gene[static_cast<std::size_t>(p)])];
-      if (g >= 0) run_amounts[static_cast<std::size_t>(at)] = amount_of_gene[static_cast<std::size_t>(g)];
+      if (g < 0) continue;
+      run_amounts[static_cast<std::size_t>(at)] = amount_of_gene[static_cast<std::size_t>(g)];
+      run_of_gene[static_cast<std::size_t>(g)] += run_counts.count[static_cast<std::size_t>(p)];
+      if (run_of_gene[static_cast<std::size_t>(g)] > count_of_gene[static_cast<std::size_t>(g)]) {
+        throw mismatch(c, g, run_of_gene[static_cast<std::size_t>(g)], count_of_gene[static_cast<std::size_t>(g)]);
+      }
     }
     for (std::int64_t p = model_counts.begin[m]; p < model_counts.end[m]; ++p) {
-      amount_of_gene[static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)])] = 0.0;
+      const auto g = static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)]);
+      if (run_of_gene[g] != count_of_gene[g]) {
+        throw mismatch(c, static_cast<int>(g), run_of_gene[g], count_of_gene[g]);
+      }
+    }
+    for (std::int64_t p = model_counts.begin[m]; p < model_counts.end[m]; ++p) {
+      const auto g = static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)]);
+      amount_of_gene[g] = 0.0;
+      count_of_gene[g] = 0;
+      run_of_gene[g] = 0;
     }
   }
   options.draw_counts = &run_counts;

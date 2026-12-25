@@ -261,6 +261,32 @@ bool SequentialCountDraw::take(std::int64_t group, std::uint64_t key, std::uint6
   return taken;
 }
 
+CountEntryCheck::CountEntryCheck(std::int64_t n_entries)
+    : done_(static_cast<std::size_t>((std::max<std::int64_t>(n_entries, 0) + 63) / 64), 0ULL) {}
+
+bool CountEntryCheck::complete(std::int64_t entry) const {
+  return (done_[static_cast<std::size_t>(entry / 64)] >> (entry % 64)) & 1ULL;
+}
+
+std::uint32_t CountEntryCheck::partial(std::int64_t entry) const {
+  const auto it = open_.find(entry);
+  return it == open_.end() ? 0U : it->second;
+}
+
+bool CountEntryCheck::add(std::int64_t entry, std::uint32_t n) {
+  std::uint64_t& word = done_[static_cast<std::size_t>(entry / 64)];
+  const std::uint64_t bit = 1ULL << (entry % 64);
+  if (n == 0 || (word & bit)) return false;
+  if (n > 1) {
+    const auto it = open_.try_emplace(entry, 0U).first;
+    if (++it->second < n) return true;
+    open_.erase(it);
+  }
+  word |= bit;
+  ++n_complete_;
+  return true;
+}
+
 CountRemovalResult draw_removal(const TranscriptTable& transcripts,
                                 const CountRemoval& amounts,
                                 unsigned int seed) {

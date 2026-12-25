@@ -331,8 +331,11 @@ RunCorrectionResult correct_run(
 // run), one amount per entry, a keep bit per molecule and a bounded buffer
 // of output rows. model_counts and removal are those of the model (the
 // removal aligned with the entries of the counts); cells and genes are
-// matched with the run's by identifier and name. The result does not depend
-// on the number of threads; the manifest of the run records the draw.
+// matched with the run's by identifier and name. The amounts are realized
+// on the run whose molecules the model counted: the call stops, before
+// anything is written, when a cell and gene holds another number of
+// molecules in the run than in the counts of the model. The result does not
+// depend on the number of threads; the manifest of the run records the draw.
 RunCorrectionResult realize_run(
     const std::string& run_path_or_dir,
     const std::string& out_dir,

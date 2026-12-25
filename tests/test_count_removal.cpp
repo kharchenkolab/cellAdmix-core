@@ -169,6 +169,31 @@ TEST_CASE("Molecules of several cells and genes that arrive interleaved are draw
   REQUIRE(std::count(alone[2].begin(), alone[2].end(), true) == 0);
 }
 
+TEST_CASE("The check of count entries accepts exactly the stated number of molecules of every entry") {
+  CountEntryCheck check(200);
+  // entries of one, three and two molecules, their molecules interleaved
+  REQUIRE(check.add(5, 3));
+  REQUIRE(check.add(130, 1));
+  REQUIRE(check.complete(130));
+  REQUIRE(check.add(7, 2));
+  REQUIRE(check.add(5, 3));
+  REQUIRE(!check.complete(5));
+  REQUIRE(check.partial(5) == 2u);
+  REQUIRE(check.partial(6) == 0u);
+  REQUIRE(check.add(5, 3));
+  REQUIRE(check.complete(5));
+  REQUIRE(check.complete() == 2);
+  // a molecule beyond the stated number, and a molecule of an entry stated as empty
+  REQUIRE(!check.add(5, 3));
+  REQUIRE(!check.add(130, 1));
+  REQUIRE(!check.add(9, 0));
+  REQUIRE(check.complete() == 2);
+  REQUIRE(!check.complete(7));
+  REQUIRE(check.partial(7) == 1u);
+  REQUIRE(check.add(7, 2));
+  REQUIRE(check.complete() == 3);
+}
+
 TEST_CASE("A drawn removal takes the same molecules of a cell and gene whatever else the table holds") {
   const auto t = make_table();
   const CountRemoval both{{"c1", "c2"}, {"g1", "g1"}, {2.5, 1.5}};

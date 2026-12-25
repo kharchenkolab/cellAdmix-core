@@ -1048,6 +1048,101 @@ TEST_CASE("A realized removal takes the rounded amount of every cell and gene, t
   std::filesystem::remove_all(root);
 }
 
+TEST_CASE("A realized removal stops when the counts of the model are not the molecule numbers of the run") {
+  const auto& f = store_fixture();
+  const auto root = fresh_dir("celladmix_realize_other_counts");
+  const CellGeneCounts counts = collect_run_cell_gene_counts(f.run.string(), 2);
+  const std::vector<double> amounts = draw_test_amounts(counts);
+  // the same entries in another order of cells (matched with the run by cell id and gene name)
+  const auto reversed = [](const CellGeneCounts& from, const std::vector<double>& from_amounts,
+                           std::vector<double>& to_amounts) {
+    CellGeneCounts to;
+    to.genes = from.genes;
+    const auto pointer = cell_row_pointer(from);
+    for (std::size_t k = from.n_cells(); k-- > 0;) {
+      to.cell_ids.push_back(from.cell_ids[k]);
+      to.begin.push_back(static_cast<std::int64_t>(to.gene.size()));
+      for (std::int64_t p = from.begin[k]; p < from.end[k]; ++p) {
+        to.gene.push_back(from.gene[static_cast<std::size_t>(p)]);
+        to.count.push_back(from.count[static_cast<std::size_t>(p)]);
+        to_amounts.push_back(from_amounts[static_cast<std::size_t>(pointer[k] + (p - from.begin[k]))]);
+      }
+      to.end.push_back(static_cast<std::int64_t>(to.gene.size()));
+    }
+    return to;
+  };
+  const auto refused = [&](const CellGeneCounts& model, const std::vector<double>& model_amounts,
+                           const std::string& name, int threads) {
+    std::string message;
+    try {
+      realize_run(f.run.string(), (root / name).string(), model, model_amounts, 7, false, threads);
+    } catch (const std::runtime_error& error) {
+      message = error.what();
+    }
+    // the call names the first cell and gene that differ, and writes no molecules
+    return message.find("not the molecule numbers of the run") != std::string::npos &&
+           message.find("of gene '") != std::string::npos &&
+           !std::filesystem::exists(root / name / "molecules.parquet");
+  };
+  std::size_t above_one = 0;
+  for (const auto n : counts.count) above_one += n > 1 ? 1 : 0;
+  REQUIRE_GT(above_one, 100u);
+  // every count doubled: the run holds fewer molecules than the counts state
+  CellGeneCounts doubled = counts;
+  for (auto& n : doubled.count) n *= 2;
+  REQUIRE(refused(doubled, amounts, "doubled", 1));
+  REQUIRE(refused(doubled, amounts, "doubled_t4", 4));
+  // every count halved and rounded up: the run holds more
+  CellGeneCounts halved = counts;
+  for (auto& n : halved.count) n = (n + 1) / 2;
+  REQUIRE(refused(halved, amounts, "halved", 1));
+  REQUIRE(refused(halved, amounts, "halved_t4", 4));
+  // one molecule more or fewer in a single entry, and an entry the counts do not list
+  CellGeneCounts one_more = counts;
+  one_more.count[one_more.count.size() / 2] += 1;
+  REQUIRE(refused(one_more, amounts, "one_more", 2));
+  CellGeneCounts one_fewer = counts;
+  for (auto& n : one_fewer.count) {
+    if (n > 1) {
+      n -= 1;
+      break;
+    }
+  }
+  REQUIRE(refused(one_fewer, amounts, "one_fewer", 2));
+  CellGeneCounts unlisted = counts;
+  std::vector<double> unlisted_amounts = amounts;
+  {
+    // the last entry of the last cell taken out of the counts
+    const std::size_t last_cell = unlisted.n_cells() - 1;
+    REQUIRE(unlisted.end[last_cell] == static_cast<std::int64_t>(unlisted.gene.size()));
+    REQUIRE_GT(unlisted.end[last_cell] - unlisted.begin[last_cell], 1);
+    unlisted.gene.pop_back();
+    unlisted.count.pop_back();
+    unlisted.end[last_cell] -= 1;
+    unlisted_amounts.pop_back();
+  }
+  REQUIRE(refused(unlisted, unlisted_amounts, "unlisted", 2));
+  // the same through the counts matched by cell id and gene name
+  for (const auto* model : {&doubled, &halved, &one_more, &one_fewer}) {
+    std::vector<double> matched_amounts;
+    const CellGeneCounts matched = reversed(*model, amounts, matched_amounts);
+    REQUIRE(refused(matched, matched_amounts, "matched", 2));
+  }
+  {
+    std::vector<double> matched_amounts;
+    const CellGeneCounts matched = reversed(unlisted, unlisted_amounts, matched_amounts);
+    REQUIRE(refused(matched, matched_amounts, "matched_unlisted", 2));
+  }
+  // the run's own counts, in either order, are accepted
+  std::vector<double> matched_amounts;
+  const CellGeneCounts matched = reversed(counts, amounts, matched_amounts);
+  const auto own = realize_run(f.run.string(), (root / "own").string(), counts, amounts, 7, false, 2);
+  const auto by_name = realize_run(f.run.string(), (root / "by_name").string(), matched, matched_amounts, 7, false, 2);
+  REQUIRE(by_name.n_removed == own.n_removed);
+  REQUIRE(same_outputs(root / "own", root / "by_name"));
+  std::filesystem::remove_all(root);
+}
+
 TEST_CASE("A realized removal of a run whose cells lie in several row groups takes the same number per cell and gene") {
   const auto& f = store_fixture();
   const auto root = fresh_dir("celladmix_realize_shuffled");
