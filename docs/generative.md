@@ -649,9 +649,9 @@ cell's id and the gene's name. A cell and gene therefore loses the same
 molecules whatever the rest of the run holds, and the same seed gives the
 same corrected run on any number of threads. The corrected run records the
 draw and its seed in its manifest (`realization_draw`, here
-`cell_gene_sequential/1`, and `realization_seed`). A realized run whose
-manifest carries no such record was drawn with a single shuffle of all
-molecules of the run, which depends on the whole run at once.
+`cell_gene_sequential/1`, and `realization_seed`). The name identifies the
+procedure described here; a corrected run whose manifest carries another
+name, or none, was not drawn by it.
 
 The amounts of a model refer to the counts the model was fitted on, so
 `realize()` applies to the run whose molecules those counts are: for every

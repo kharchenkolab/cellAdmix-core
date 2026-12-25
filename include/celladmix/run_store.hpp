@@ -122,8 +122,9 @@ struct RunManifest {
   // Corrected runs made by drawing a count-level removal from the molecules
   // (realize_run): the name of the draw (kCountDraw of count_removal.hpp)
   // and its seed, written to run.json as realization_draw and
-  // realization_seed. Empty for every other run; a realized run without
-  // them was drawn with one shuffle of all molecules of the run.
+  // realization_seed. The name identifies the procedure of the draw; it is
+  // empty for every run that realize_run did not write, and a manifest
+  // without it reads as empty.
   std::string realization_draw;
   std::uint64_t realization_seed = 0;
 };
