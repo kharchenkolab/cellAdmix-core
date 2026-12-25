@@ -123,7 +123,7 @@ struct RunManifest {
   // (realize_run): the name of the draw (kCountDraw of count_removal.hpp)
   // and its seed, written to run.json as realization_draw and
   // realization_seed. Empty for every other run; a realized run without
-  // them was drawn by the earlier rule (one shuffle of all molecules).
+  // them was drawn with one shuffle of all molecules of the run.
   std::string realization_draw;
   std::uint64_t realization_seed = 0;
 };
