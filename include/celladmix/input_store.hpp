@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -225,6 +226,36 @@ InputStoreMoleculeBlock load_input_store_molecule_range(
     const std::string& store_dir,
     std::int64_t start,
     std::int64_t end);
+
+// molecules.parquet of an input store kept open for reading ranges of its
+// rows. The file of a whole section holds tens of thousands of row groups,
+// and opening it reads the description of every one of them: a step that
+// reads many ranges keeps one reader per thread, so that each read costs its
+// range only. A reader belongs to one thread at a time.
+class InputStoreMoleculeReader {
+ public:
+  // use_threads: decode the columns of a range on Arrow's thread pool. The
+  // readers of several worker threads pass false.
+  explicit InputStoreMoleculeReader(const std::string& store_dir, bool use_threads = true);
+  // A further reader of the same file, for another thread; it shares the
+  // description of the file that `other` has read.
+  InputStoreMoleculeReader(const InputStoreMoleculeReader& other, bool use_threads);
+  InputStoreMoleculeReader(InputStoreMoleculeReader&&) noexcept;
+  ~InputStoreMoleculeReader();
+
+  // Rows of the file.
+  std::int64_t n_rows() const;
+  // Rows [start, end) with every stored column, as
+  // load_input_store_molecule_range gives them.
+  InputStoreMoleculeBlock read(std::int64_t start, std::int64_t end);
+  // Rows [start, end) with the cell, the gene and the position only; the
+  // other columns of the block stay empty.
+  InputStoreMoleculeBlock read_positions(std::int64_t start, std::int64_t end);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
 
 // Load molecule coordinates and encoded ids without expanding per-row strings.
 InputStoreData load_input_store_numeric_data(const std::string& store_dir);

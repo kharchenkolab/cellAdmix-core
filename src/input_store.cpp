@@ -3739,31 +3739,181 @@ std::vector<InputStoreCellOffset> load_input_store_cell_offsets(const std::strin
   return out;
 }
 
-std::vector<int> row_groups_overlapping_row_range(
-    const std::string& parquet_path,
-    std::int64_t start,
-    std::int64_t end,
-    std::vector<std::int64_t>* row_group_starts = nullptr) {
-  auto parquet_reader = parquet::ParquetFileReader::OpenFile(parquet_path, false);
-  const auto metadata = parquet_reader->metadata();
-  std::vector<int> out;
-  std::int64_t cursor = 0;
-  if (row_group_starts != nullptr) {
-    row_group_starts->assign(static_cast<std::size_t>(metadata->num_row_groups()), 0);
-  }
-  for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
-    if (row_group_starts != nullptr) {
-      (*row_group_starts)[static_cast<std::size_t>(rg)] = cursor;
+struct InputStoreMoleculeReader::Impl {
+  std::string path;
+  std::shared_ptr<parquet::FileMetaData> metadata;
+  // First row of every row group, and the number of rows as the last entry.
+  std::shared_ptr<const std::vector<std::int64_t>> starts;
+  std::unique_ptr<parquet::arrow::FileReader> reader;
+  int obs_col = -1;
+  int cell_col = -1;
+  int gene_col = -1;
+  int x_col = -1;
+  int y_col = -1;
+  int z_col = -1;
+  int qv_col = -1;
+  int overlaps_col = -1;
+  int nucleus_distance_col = -1;
+  int crop_col = -1;
+
+  void open(bool use_threads) {
+    auto input = arrow_unwrap(
+        arrow::io::ReadableFile::Open(path),
+        "Open input-store molecules parquet");
+    parquet::arrow::FileReaderBuilder builder;
+    arrow_check(
+        builder.Open(input, parquet::default_reader_properties(), metadata),
+        "Open input-store molecules parquet reader");
+    reader = arrow_unwrap(builder.Build(), "Build input-store molecules parquet reader");
+    reader->set_use_threads(use_threads);
+    reader->set_batch_size(65536);
+    if (!metadata) {
+      metadata = reader->parquet_reader()->metadata();
+      auto first = std::make_shared<std::vector<std::int64_t>>();
+      first->reserve(static_cast<std::size_t>(metadata->num_row_groups()) + 1);
+      std::int64_t cursor = 0;
+      for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+        first->push_back(cursor);
+        cursor += metadata->RowGroup(rg)->num_rows();
+      }
+      first->push_back(cursor);
+      starts = std::move(first);
     }
-    const auto rows = metadata->RowGroup(rg)->num_rows();
-    const std::int64_t rg_start = cursor;
-    const std::int64_t rg_end = cursor + rows;
-    if (rg_end > start && rg_start < end) {
-      out.push_back(rg);
+    std::shared_ptr<arrow::Schema> schema;
+    arrow_check(reader->GetSchema(&schema), "Read input-store molecules schema");
+    obs_col = schema->GetFieldIndex("obs_id");
+    cell_col = schema->GetFieldIndex("cell_idx");
+    gene_col = schema->GetFieldIndex("gene_idx");
+    x_col = schema->GetFieldIndex("x");
+    y_col = schema->GetFieldIndex("y");
+    z_col = schema->GetFieldIndex("z");
+    if (obs_col < 0 || cell_col < 0 || gene_col < 0 || x_col < 0 || y_col < 0 || z_col < 0) {
+      throw std::runtime_error("input-store molecules parquet is missing required columns");
     }
-    cursor = rg_end;
+    qv_col = schema->GetFieldIndex("qv");
+    overlaps_col = schema->GetFieldIndex("overlaps_nucleus");
+    nucleus_distance_col = schema->GetFieldIndex("nucleus_distance");
+    crop_col = schema->GetFieldIndex("crop_id");
   }
-  return out;
+
+  InputStoreMoleculeBlock read(std::int64_t start, std::int64_t end, bool positions_only) {
+    if (start < 0 || end < start) {
+      throw std::runtime_error("invalid input-store molecule row range");
+    }
+    InputStoreMoleculeBlock out;
+    if (end == start) {
+      return out;
+    }
+    const bool with_qv = !positions_only && qv_col >= 0;
+    const bool with_overlaps = !positions_only && overlaps_col >= 0;
+    const bool with_distance = !positions_only && nucleus_distance_col >= 0;
+    const bool with_crop = !positions_only && crop_col >= 0;
+    std::vector<int> projected;
+    if (!positions_only) projected.push_back(obs_col);
+    projected.insert(projected.end(), {cell_col, gene_col, x_col, y_col, z_col});
+    if (with_qv) projected.push_back(qv_col);
+    if (with_overlaps) projected.push_back(overlaps_col);
+    if (with_distance) projected.push_back(nucleus_distance_col);
+    if (with_crop) projected.push_back(crop_col);
+
+    const std::size_t rows = static_cast<std::size_t>(end - start);
+    if (!positions_only) {
+      out.row_index.reserve(rows);
+      out.obs_id.reserve(rows);
+    }
+    out.cell_idx.reserve(rows);
+    out.gene_idx.reserve(rows);
+    out.x.reserve(rows);
+    out.y.reserve(rows);
+    out.z.reserve(rows);
+    if (with_qv) out.qv.reserve(rows);
+    if (with_overlaps) out.overlaps_nucleus.reserve(rows);
+    if (with_distance) out.nucleus_distance.reserve(rows);
+    if (with_crop) out.crop_id.reserve(rows);
+
+    // The row groups that hold rows of the range: from the last one that
+    // starts at or before `start` to the last one that starts before `end`.
+    const std::vector<std::int64_t>& first = *starts;
+    const int n_groups = static_cast<int>(first.size()) - 1;
+    int rg = static_cast<int>(std::upper_bound(first.begin(), first.end() - 1, start) - first.begin()) - 1;
+    for (rg = std::max(rg, 0); rg < n_groups && first[static_cast<std::size_t>(rg)] < end; ++rg) {
+      if (first[static_cast<std::size_t>(rg) + 1] <= start) continue;   // a row group without rows
+      auto batch_reader = arrow_unwrap(
+          reader->GetRecordBatchReader(std::vector<int>{rg}, projected),
+          "Create input-store molecule batch reader");
+      std::shared_ptr<arrow::RecordBatch> batch;
+      std::int64_t batch_start = first[static_cast<std::size_t>(rg)];
+      while (true) {
+        arrow_check(batch_reader->ReadNext(&batch), "Read input-store molecule batch");
+        if (!batch) break;
+
+        int col = 0;
+        std::optional<NumericArrayView> obs_view;
+        if (!positions_only) obs_view.emplace(batch->column(col++));
+        NumericArrayView cell_view(batch->column(col++));
+        NumericArrayView gene_view(batch->column(col++));
+        NumericArrayView x_view(batch->column(col++));
+        NumericArrayView y_view(batch->column(col++));
+        NumericArrayView z_view(batch->column(col++));
+        std::optional<NumericArrayView> qv_view;
+        if (with_qv) qv_view.emplace(batch->column(col++));
+        std::optional<NumericArrayView> overlaps_view;
+        if (with_overlaps) overlaps_view.emplace(batch->column(col++));
+        std::optional<NumericArrayView> nucleus_distance_view;
+        if (with_distance) nucleus_distance_view.emplace(batch->column(col++));
+        std::optional<StringArrayView> crop_view;
+        if (with_crop) crop_view.emplace(batch->column(col++));
+
+        const std::int64_t from = std::max<std::int64_t>(0, start - batch_start);
+        const std::int64_t to = std::min<std::int64_t>(batch->num_rows(), end - batch_start);
+        for (std::int64_t row = from; row < to; ++row) {
+          if (!positions_only) {
+            out.row_index.push_back(batch_start + row);
+            out.obs_id.push_back(static_cast<std::int64_t>(obs_view->value(row)));
+          }
+          out.cell_idx.push_back(static_cast<int>(cell_view.value(row)));
+          out.gene_idx.push_back(static_cast<int>(gene_view.value(row)));
+          out.x.push_back(x_view.value(row));
+          out.y.push_back(y_view.value(row));
+          out.z.push_back(z_view.value(row));
+          if (qv_view.has_value()) out.qv.push_back(qv_view->value(row));
+          if (overlaps_view.has_value()) out.overlaps_nucleus.push_back(static_cast<int>(overlaps_view->value(row)));
+          if (nucleus_distance_view.has_value()) out.nucleus_distance.push_back(nucleus_distance_view->value(row));
+          if (crop_view.has_value()) out.crop_id.push_back(crop_view->value(row));
+        }
+        batch_start += batch->num_rows();
+      }
+    }
+    return out;
+  }
+};
+
+InputStoreMoleculeReader::InputStoreMoleculeReader(const std::string& store_dir, bool use_threads)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->path = make_input_store_paths(store_dir).molecules_parquet;
+  impl_->open(use_threads);
+}
+
+InputStoreMoleculeReader::InputStoreMoleculeReader(const InputStoreMoleculeReader& other, bool use_threads)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->path = other.impl_->path;
+  impl_->metadata = other.impl_->metadata;
+  impl_->starts = other.impl_->starts;
+  impl_->open(use_threads);
+}
+
+InputStoreMoleculeReader::InputStoreMoleculeReader(InputStoreMoleculeReader&&) noexcept = default;
+
+InputStoreMoleculeReader::~InputStoreMoleculeReader() = default;
+
+std::int64_t InputStoreMoleculeReader::n_rows() const { return impl_->starts->back(); }
+
+InputStoreMoleculeBlock InputStoreMoleculeReader::read(std::int64_t start, std::int64_t end) {
+  return impl_->read(start, end, false);
+}
+
+InputStoreMoleculeBlock InputStoreMoleculeReader::read_positions(std::int64_t start, std::int64_t end) {
+  return impl_->read(start, end, true);
 }
 
 InputStoreMoleculeBlock load_input_store_molecule_range(
@@ -3773,104 +3923,10 @@ InputStoreMoleculeBlock load_input_store_molecule_range(
   if (start < 0 || end < start) {
     throw std::runtime_error("invalid input-store molecule row range");
   }
-  InputStoreMoleculeBlock out;
   if (end == start) {
-    return out;
+    return {};
   }
-
-  const auto paths = make_input_store_paths(store_dir);
-  auto input = arrow_unwrap(
-      arrow::io::ReadableFile::Open(paths.molecules_parquet),
-      "Open input-store molecules parquet");
-  parquet::arrow::FileReaderBuilder builder;
-  arrow_check(builder.Open(input), "Open input-store molecules parquet reader");
-  auto reader = arrow_unwrap(builder.Build(), "Build input-store molecules parquet reader");
-  reader->set_use_threads(true);
-  reader->set_batch_size(65536);
-
-  std::shared_ptr<arrow::Schema> schema;
-  arrow_check(reader->GetSchema(&schema), "Read input-store molecules schema");
-  const int obs_col = schema->GetFieldIndex("obs_id");
-  const int cell_col = schema->GetFieldIndex("cell_idx");
-  const int gene_col = schema->GetFieldIndex("gene_idx");
-  const int x_col = schema->GetFieldIndex("x");
-  const int y_col = schema->GetFieldIndex("y");
-  const int z_col = schema->GetFieldIndex("z");
-  if (obs_col < 0 || cell_col < 0 || gene_col < 0 || x_col < 0 || y_col < 0 || z_col < 0) {
-    throw std::runtime_error("input-store molecules parquet is missing required columns");
-  }
-  const int qv_col = schema->GetFieldIndex("qv");
-  const int overlaps_col = schema->GetFieldIndex("overlaps_nucleus");
-  const int nucleus_distance_col = schema->GetFieldIndex("nucleus_distance");
-  const int crop_col = schema->GetFieldIndex("crop_id");
-  std::vector<int> projected = {obs_col, cell_col, gene_col, x_col, y_col, z_col};
-  if (qv_col >= 0) projected.push_back(qv_col);
-  if (overlaps_col >= 0) projected.push_back(overlaps_col);
-  if (nucleus_distance_col >= 0) projected.push_back(nucleus_distance_col);
-  if (crop_col >= 0) projected.push_back(crop_col);
-
-  std::vector<std::int64_t> row_group_starts;
-  const auto row_groups =
-      row_groups_overlapping_row_range(paths.molecules_parquet, start, end, &row_group_starts);
-  out.row_index.reserve(static_cast<std::size_t>(end - start));
-  out.obs_id.reserve(static_cast<std::size_t>(end - start));
-  out.cell_idx.reserve(static_cast<std::size_t>(end - start));
-  out.gene_idx.reserve(static_cast<std::size_t>(end - start));
-  out.x.reserve(static_cast<std::size_t>(end - start));
-  out.y.reserve(static_cast<std::size_t>(end - start));
-  out.z.reserve(static_cast<std::size_t>(end - start));
-  if (qv_col >= 0) out.qv.reserve(static_cast<std::size_t>(end - start));
-  if (overlaps_col >= 0) out.overlaps_nucleus.reserve(static_cast<std::size_t>(end - start));
-  if (nucleus_distance_col >= 0) out.nucleus_distance.reserve(static_cast<std::size_t>(end - start));
-  if (crop_col >= 0) out.crop_id.reserve(static_cast<std::size_t>(end - start));
-
-  for (const int rg : row_groups) {
-    auto batch_reader = arrow_unwrap(
-        reader->GetRecordBatchReader(std::vector<int>{rg}, projected),
-        "Create input-store molecule batch reader");
-    std::shared_ptr<arrow::RecordBatch> batch;
-    std::int64_t batch_start = row_group_starts[static_cast<std::size_t>(rg)];
-    while (true) {
-      arrow_check(batch_reader->ReadNext(&batch), "Read input-store molecule batch");
-      if (!batch) break;
-
-      int col = 0;
-      NumericArrayView obs_view(batch->column(col++));
-      NumericArrayView cell_view(batch->column(col++));
-      NumericArrayView gene_view(batch->column(col++));
-      NumericArrayView x_view(batch->column(col++));
-      NumericArrayView y_view(batch->column(col++));
-      NumericArrayView z_view(batch->column(col++));
-      std::optional<NumericArrayView> qv_view;
-      if (qv_col >= 0) qv_view.emplace(batch->column(col++));
-      std::optional<NumericArrayView> overlaps_view;
-      if (overlaps_col >= 0) overlaps_view.emplace(batch->column(col++));
-      std::optional<NumericArrayView> nucleus_distance_view;
-      if (nucleus_distance_col >= 0) nucleus_distance_view.emplace(batch->column(col++));
-      std::optional<StringArrayView> crop_view;
-      if (crop_col >= 0) crop_view.emplace(batch->column(col++));
-
-      for (std::int64_t row = 0; row < batch->num_rows(); ++row) {
-        const std::int64_t global = batch_start + row;
-        if (global < start || global >= end) {
-          continue;
-        }
-        out.row_index.push_back(global);
-        out.obs_id.push_back(static_cast<std::int64_t>(obs_view.value(row)));
-        out.cell_idx.push_back(static_cast<int>(cell_view.value(row)));
-        out.gene_idx.push_back(static_cast<int>(gene_view.value(row)));
-        out.x.push_back(x_view.value(row));
-        out.y.push_back(y_view.value(row));
-        out.z.push_back(z_view.value(row));
-        if (qv_view.has_value()) out.qv.push_back(qv_view->value(row));
-        if (overlaps_view.has_value()) out.overlaps_nucleus.push_back(static_cast<int>(overlaps_view->value(row)));
-        if (nucleus_distance_view.has_value()) out.nucleus_distance.push_back(nucleus_distance_view->value(row));
-        if (crop_view.has_value()) out.crop_id.push_back(crop_view->value(row));
-      }
-      batch_start += batch->num_rows();
-    }
-  }
-  return out;
+  return InputStoreMoleculeReader(store_dir).read(start, end);
 }
 
 // The store's cell-gene counts as a matrix with one row per cell. The file
