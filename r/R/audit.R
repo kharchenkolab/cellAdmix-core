@@ -2183,7 +2183,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
     },
 
     realize = function(fit, name = "generative", seed = 0L, retain_induced = TRUE,
-                       removal_file = TRUE) {
+                       removal_file = TRUE, num_threads = NULL) {
       # A molecule-level correction: the model's removal in every cell and
       # gene, rounded stochastically, drawn at random from the cell's
       # molecules of that gene and written as a corrected store under the
@@ -2191,14 +2191,24 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # by the native writer. fit is the NMF fit the audit was built from.
       # Within one gene in one cell nothing tells a transferred molecule
       # from an own one on stacked pairs, and position adds under a point
-      # of precision on lateral ones, so the draw is random. removal_file
-      # writes the corrected run's removal file as a fit's $correct() does.
-      amounts <- .celladmix_removal_amounts(self, retain_induced = retain_induced)
+      # of precision on lateral ones, so the draw is random: per cell and
+      # gene, from a generator keyed by the seed, the cell id and the gene
+      # name, the amount is rounded and the molecules are taken in the
+      # order of the run's molecule file, so that the same seed gives the
+      # same corrected run on any number of threads (num_threads, by
+      # default those of the fit). The run is read by row groups; the
+      # counts and the removal are read where the model holds them, in the
+      # core. removal_file writes the corrected run's removal file as a
+      # fit's $correct() does. The run's manifest names the draw
+      # (run$realization_draw) and its seed.
+      counts <- private$.counts
+      if (!.celladmix_is_core_counts(counts)) counts <- .celladmix_matrix_core_counts(counts)
       name <- .celladmix_clean_name(name, "correction")
       out_dir <- file.path(fit$run$paths$corrected_dir, name)
       run <- .celladmix_make_run_object(
-        .celladmix_realize_run(fit$run$path, out_dir, amounts$cell_ids,
-          amounts$genes, amounts$amounts, seed, removal_file = removal_file),
+        .celladmix_realize_run(fit$run$path, out_dir, .celladmix_core_ptr(counts),
+          .celladmix_removal_ptr(private$.removal), retain_induced = retain_induced, seed = seed,
+          removal_file = removal_file, num_threads = num_threads %||% private$.num_threads),
         class = "celladmix_correction_run")
       CellAdmixCorrection$new(name, fit, NULL, run,
         params = list(realization = TRUE, seed = seed, retain_induced = retain_induced))

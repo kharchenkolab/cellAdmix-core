@@ -632,6 +632,29 @@ of 0.86 and removes no own-marker molecule. The ten-member molecule vote
 of the factor-based cleanup recalls 0.79 at a precision of 0.82 and
 removes 3.3%.
 
+The draw is made separately for every cell and gene. The model's amount
+$`a`$ for the cell and gene is rounded to a whole number $`k`$: its integer
+part, plus one with probability equal to its fraction, and at most the
+$`n`$ molecules the cell has of the gene, so that the expected number
+removed equals the amount. The $`k`$ molecules are then chosen among the
+$`n`$ with equal probability for every choice, by going through the
+molecules in the order of the run's molecule file and taking each with
+probability (number still to take) / (molecules still to come). Both the
+rounding and the choice use random numbers that depend only on `seed`, the
+cell's id and the gene's name. A cell and gene therefore loses the same
+molecules whatever the rest of the run holds, and the same seed gives the
+same corrected run on any number of threads. The corrected run records the
+draw and its seed in its manifest (`realization_draw`, here
+`cell_gene_sequential/1`, and `realization_seed`); a realized run without
+that record was drawn by the rule used before, a single shuffle of all
+molecules of the run.
+
+The run is read by row groups. `realize()` holds the model's counts and
+removal, which stay in the core, one bit per molecule of the run, and a
+bounded buffer of the rows being written (about 80 bytes per molecule for
+up to 16.8 million molecules at a time); no table of all molecules is
+loaded.
+
 ### Finer annotation levels
 
 When the annotation has a finer level than the one the audit ran on,
@@ -790,10 +813,12 @@ core. A sparse matrix is built where a step works on one:
 correction builds that matrix and its form by gene for the time of the
 evaluation, and sums the fractional counts with the matrix expressions of
 each language; the outputs as AnnData or SingleCellExperiment objects
-build the matrices they hold; the comparison of removals between samples
-and `realize()` build the removal as a matrix for the time of the call;
-and the association test builds the count matrix (12 bytes per entry),
-which is then kept with the audit's counts. A model belongs to the session that fitted
+build the matrices they hold; and the comparison of removals between
+samples builds the removal as a matrix for the time of the call.
+`realize()` reads the run by row groups and the counts and the removal in
+the core ("A molecule-level correction"). The association test builds the
+count matrix (12 bytes per entry), which is then kept with the audit's
+counts. A model belongs to the session that fitted
 it: a Python model stored with pickle carries its removals, and an R model
 is prepared for `saveRDS()` with `model$for_saving()`, which copies the
 removals into the R object, from which a model read back restores them.

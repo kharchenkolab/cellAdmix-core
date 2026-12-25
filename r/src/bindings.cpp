@@ -1919,6 +1919,11 @@ List run_manifest_to_r(const celladmix::RunManifest& manifest) {
     // written with it, and otherwise why not.
     out["removal_file_written"] = manifest.removal_file_written;
     out["removal_file_reason"] = manifest.removal_file_reason;
+    // A run drawn from a count-level removal names its draw and seed.
+    if (!manifest.realization_draw.empty()) {
+      out["realization_draw"] = manifest.realization_draw;
+      out["realization_seed"] = static_cast<double>(manifest.realization_seed);
+    }
   }
   return out;
 }
@@ -6422,30 +6427,32 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
 extern "C" SEXP _cellAdmixCore_celladmix_realize_run(
     SEXP path_sexp,
     SEXP out_dir_sexp,
-    SEXP cell_ids_sexp,
-    SEXP genes_sexp,
-    SEXP amounts_sexp,
+    SEXP counts_ptr_sexp,
+    SEXP removal_ptr_sexp,
+    SEXP retain_sexp,
     SEXP seed_sexp,
-    SEXP removal_file_sexp) {
+    SEXP removal_file_sexp,
+    SEXP num_threads_sexp) {
   try {
-    auto run_data = celladmix::load_run_data(as<std::string>(path_sexp));
-    const celladmix::CountRemoval removal{
-        as<std::vector<std::string>>(cell_ids_sexp),
-        as<std::vector<std::string>>(genes_sexp),
-        as<std::vector<double>>(amounts_sexp)};
-    const unsigned int seed = static_cast<unsigned int>(as<double>(seed_sexp));
-    auto drawn = celladmix::draw_removal(run_data.transcripts, removal, seed);
+    // The removal of a model, held in the core with the model's counts,
+    // drawn from the molecules of the run by row groups.
+    XPtr<celladmix::CellGeneCounts> counts(counts_ptr_sexp);
+    XPtr<celladmix::GenerativeRemoval> removal(removal_ptr_sexp);
+    const std::uint64_t seed = static_cast<std::uint64_t>(as<double>(seed_sexp));
     const bool removal_file = Rf_isNull(removal_file_sexp) ? true : as<bool>(removal_file_sexp);
-    const auto manifest = celladmix::write_corrected_run(
-        as<std::string>(out_dir_sexp), as<std::string>(path_sexp), run_data, drawn.keep_mask, removal_file);
+    const auto result = celladmix::realize_run(
+        as<std::string>(path_sexp), as<std::string>(out_dir_sexp), *counts, removal->values(as<bool>(retain_sexp)),
+        seed, removal_file, std::max(1, as<int>(num_threads_sexp)));
+    const auto& manifest = result.manifest;
     auto out = run_manifest_to_r(manifest);
     out["h"] = load_factor_matrix_from_run(manifest);
     out["genes"] = manifest.genes;
-    out["n_removed"] = static_cast<double>(drawn.removed);
+    out["n_removed"] = static_cast<double>(result.n_removed);
     out["realization"] = List::create(
-        Named("amount_molecules") = drawn.amount_molecules,
-        Named("removed") = static_cast<double>(drawn.removed),
-        Named("seed") = static_cast<double>(seed));
+        Named("amount_molecules") = result.draw_amount_molecules,
+        Named("removed") = static_cast<double>(result.n_removed),
+        Named("seed") = static_cast<double>(seed),
+        Named("draw") = manifest.realization_draw);
     out["correction_summary"] =
         parquet_table_to_df(celladmix::correction_summary_parquet_path(manifest.paths.root_dir));
     return out;

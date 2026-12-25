@@ -1,5 +1,8 @@
 #include "celladmix/count_removal.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -81,4 +84,101 @@ TEST_CASE("A limit restores the removed molecules with the fewest votes beyond t
   // a scale of two lets all four of c1 g1 stand
   const auto r2 = limit_removal(t, votes, keep, amounts, 2.0, 3);
   REQUIRE_EQ(removed_in(r2, 0, 5), 4);
+}
+
+TEST_CASE("The sequential draw takes exactly the number asked for, every molecule equally often") {
+  // k of n for several n and k: exactly k taken, whatever the key
+  for (const std::uint64_t n : {1u, 2u, 5u, 40u}) {
+    for (std::uint64_t k = 0; k <= n; ++k) {
+      for (std::uint64_t trial = 0; trial < 50; ++trial) {
+        const std::uint64_t key = count_draw_key(trial, count_draw_name_hash("cell" + std::to_string(n)),
+                                                 count_draw_name_hash("gene" + std::to_string(k)));
+        std::uint64_t taken = 0;
+        for (std::uint64_t r = 0; r < n; ++r) taken += count_draw_takes(key, r, n, k, taken) ? 1 : 0;
+        REQUIRE(taken == k);
+      }
+    }
+  }
+  // 2 of 5 over many keys: every molecule is taken in two fifths of the draws, every pair in a tenth
+  std::vector<int> per_molecule(5, 0);
+  std::map<int, int> per_pair;
+  const int draws = 20000;
+  for (int seed = 0; seed < draws; ++seed) {
+    const std::uint64_t key = count_draw_key(static_cast<std::uint64_t>(seed), count_draw_name_hash("c"), count_draw_name_hash("g"));
+    std::uint64_t taken = 0;
+    int code = 0;
+    for (std::uint64_t r = 0; r < 5; ++r) {
+      if (count_draw_takes(key, r, 5, 2, taken)) {
+        ++taken;
+        per_molecule[static_cast<std::size_t>(r)] += 1;
+        code = code * 10 + static_cast<int>(r) + 1;
+      }
+    }
+    per_pair[code] += 1;
+  }
+  for (const int count : per_molecule) REQUIRE(std::abs(count - 0.4 * draws) < 0.02 * draws);
+  REQUIRE(per_pair.size() == 10);
+  for (const auto& [code, count] : per_pair) REQUIRE(std::abs(count - 0.1 * draws) < 0.015 * draws);
+  // the rounding of an amount: the integer part, plus one in the fraction of the keys; never more than the molecules
+  int ups = 0;
+  for (int seed = 0; seed < 4000; ++seed) {
+    const std::uint64_t key = count_draw_key(static_cast<std::uint64_t>(seed), count_draw_name_hash("c"), count_draw_name_hash("g"));
+    const std::uint64_t k = count_draw_number(key, 3.3, 10);
+    REQUIRE(k == 3 || k == 4);
+    ups += k == 4 ? 1 : 0;
+    REQUIRE(count_draw_number(key, 3.3, 2) == 2);
+    REQUIRE(count_draw_number(key, 0.0, 10) == 0);
+    REQUIRE(count_draw_number(key, -1.0, 10) == 0);
+    REQUIRE(count_draw_number(key, 7.0, 10) == 7);
+  }
+  REQUIRE(std::abs(ups - 0.3 * 4000) < 0.03 * 4000);
+  // the key depends on the seed, the cell and the gene, and on which is which
+  const auto c = count_draw_name_hash("a"), g = count_draw_name_hash("b");
+  REQUIRE(count_draw_key(1, c, g) != count_draw_key(2, c, g));
+  REQUIRE(count_draw_key(1, c, g) != count_draw_key(1, g, c));
+  REQUIRE(count_draw_key(1, c, g) == count_draw_key(1, count_draw_name_hash("a"), count_draw_name_hash("b")));
+}
+
+TEST_CASE("Molecules of several cells and genes that arrive interleaved are drawn as each group alone") {
+  // three groups of 7, 4 and 9 molecules, taking 3, 4 and 0
+  const std::uint64_t n[3] = {7, 4, 9}, k[3] = {3, 4, 0};
+  std::uint64_t key[3];
+  for (int j = 0; j < 3; ++j) key[j] = count_draw_key(11, count_draw_name_hash("cell"), count_draw_name_hash("g" + std::to_string(j)));
+  std::vector<std::vector<bool>> alone(3);
+  for (int j = 0; j < 3; ++j) {
+    std::uint64_t taken = 0;
+    for (std::uint64_t r = 0; r < n[j]; ++r) {
+      const bool take = count_draw_takes(key[j], r, n[j], k[j], taken);
+      taken += take ? 1 : 0;
+      alone[static_cast<std::size_t>(j)].push_back(take);
+    }
+  }
+  // the molecules in an interleaved order of the groups
+  std::vector<int> order;
+  for (int r = 0; r < 9; ++r) {
+    for (int j = 0; j < 3; ++j) {
+      if (static_cast<std::uint64_t>(r) < n[j]) order.push_back(j);
+    }
+  }
+  SequentialCountDraw draw;
+  std::vector<std::vector<bool>> together(3);
+  for (const int j : order) together[static_cast<std::size_t>(j)].push_back(draw.take(j, key[j], n[j], k[j]));
+  REQUIRE(together == alone);
+  REQUIRE(std::count(alone[0].begin(), alone[0].end(), true) == 3);
+  REQUIRE(std::count(alone[1].begin(), alone[1].end(), true) == 4);
+  REQUIRE(std::count(alone[2].begin(), alone[2].end(), true) == 0);
+}
+
+TEST_CASE("A drawn removal takes the same molecules of a cell and gene whatever else the table holds") {
+  const auto t = make_table();
+  const CountRemoval both{{"c1", "c2"}, {"g1", "g1"}, {2.5, 1.5}};
+  const CountRemoval only{{"c1"}, {"g1"}, {2.5}};
+  for (unsigned int seed = 0; seed < 20; ++seed) {
+    const auto a = draw_removal(t, both, seed);
+    const auto b = draw_removal(t, only, seed);
+    for (std::size_t i = 0; i < 5; ++i) REQUIRE(a.keep_mask[i] == b.keep_mask[i]);
+    REQUIRE(removed_in(b, 5, 10) == 0);
+    const int k = removed_in(a, 7, 10);
+    REQUIRE(k == 1 || k == 2);
+  }
 }

@@ -707,17 +707,20 @@
   )
 }
 
-.celladmix_realize_run <- function(path, out_dir, cell_ids, genes, amounts, seed = 0L,
-                                   removal_file = TRUE) {
+# counts_ptr, removal_ptr: the external pointers of the model's counts and
+# removal held in the core
+.celladmix_realize_run <- function(path, out_dir, counts_ptr, removal_ptr, retain_induced = TRUE, seed = 0L,
+                                   removal_file = TRUE, num_threads = 1L) {
   .Call(
     "_cellAdmixCore_celladmix_realize_run",
     path,
     as.character(out_dir[[1]]),
-    as.character(cell_ids),
-    as.character(genes),
-    as.numeric(amounts),
+    counts_ptr,
+    removal_ptr,
+    isTRUE(retain_induced),
     as.numeric(seed),
     isTRUE(removal_file),
+    as.integer(num_threads %||% 1L),
     PACKAGE = "cellAdmixCore"
   )
 }

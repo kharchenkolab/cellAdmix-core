@@ -225,6 +225,11 @@ py::dict manifest_to_dict(const celladmix::RunManifest& manifest) {
     // written with it, and otherwise why not.
     out["removal_file_written"] = manifest.removal_file_written;
     out["removal_file_reason"] = manifest.removal_file_reason;
+    // A run drawn from a count-level removal names its draw and seed.
+    if (!manifest.realization_draw.empty()) {
+      out["realization_draw"] = manifest.realization_draw;
+      out["realization_seed"] = manifest.realization_seed;
+    }
   }
   return out;
 }
@@ -1942,37 +1947,40 @@ PYBIND11_MODULE(_core, m) {
       "realize_run",
       [](const std::string& run_path,
          const std::string& out_dir,
-         const std::vector<std::string>& cell_ids,
-         const std::vector<std::string>& genes,
-         const std::vector<double>& amounts,
-         unsigned int seed,
-         bool removal_file) {
-        auto run_data = celladmix::load_run_data(run_path);
-        const celladmix::CountRemoval removal{cell_ids, genes, amounts};
-        auto drawn = celladmix::draw_removal(run_data.transcripts, removal, seed);
-        celladmix::RunManifest manifest;
+         const std::shared_ptr<celladmix::CellGeneCounts>& counts,
+         const std::shared_ptr<celladmix::GenerativeRemoval>& removal,
+         bool retain_induced,
+         std::uint64_t seed,
+         bool removal_file,
+         int num_threads) {
+        // The removal of a model, held in the core with the model's counts,
+        // drawn from the molecules of the run by row groups.
+        celladmix::RunCorrectionResult result;
         {
           py::gil_scoped_release release;
-          manifest = celladmix::write_corrected_run(out_dir, run_path, run_data, drawn.keep_mask, removal_file);
+          result = celladmix::realize_run(
+              run_path, out_dir, *counts, removal->values(retain_induced), seed, removal_file, num_threads);
         }
-        auto out = manifest_to_dict(manifest);
-        out["n_removed"] = drawn.removed;
+        auto out = manifest_to_dict(result.manifest);
+        out["n_removed"] = result.n_removed;
         py::dict info;
-        info["amount_molecules"] = drawn.amount_molecules;
-        info["removed"] = drawn.removed;
+        info["amount_molecules"] = result.draw_amount_molecules;
+        info["removed"] = result.n_removed;
         info["seed"] = seed;
+        info["draw"] = result.manifest.realization_draw;
         out["realization"] = info;
         out["correction_summary_parquet"] =
-            celladmix::correction_summary_parquet_path(manifest.paths.root_dir);
+            celladmix::correction_summary_parquet_path(result.manifest.paths.root_dir);
         return out;
       },
       py::arg("run_path"),
       py::arg("out_dir"),
-      py::arg("cell_ids"),
-      py::arg("genes"),
-      py::arg("amounts"),
-      py::arg("seed") = 0u,
-      py::arg("removal_file") = true);
+      py::arg("counts"),
+      py::arg("removal"),
+      py::arg("retain_induced") = true,
+      py::arg("seed") = std::uint64_t(0),
+      py::arg("removal_file") = true,
+      py::arg("num_threads") = 1);
 
   m.def(
       "ensemble_prepare",

@@ -399,7 +399,7 @@ def removal_amounts(source, retain_induced=True):
 
 
 def realize_correction(fit, model, *, name="generative", seed=0, retain_induced=True,
-                       removal_file=True):
+                       removal_file=True, num_threads=None):
     """A molecule-level correction from a fitted generative model: in every
     cell and gene the number of molecules the model removes (its fractional
     amount, rounded stochastically with ``seed``) is drawn at random from
@@ -407,10 +407,26 @@ def realize_correction(fit, model, *, name="generative", seed=0, retain_induced=
     under the run as ``corrected/<name>`` by the native writer, in the
     layout of the factor-based cleanup. With ``retain_induced=False`` the
     induced share is removed as well. ``removal_file`` writes the corrected
-    run's removal file as :meth:`CellAdmixFit.correct` does."""
-    cell_ids, genes, amounts = removal_amounts(model, retain_induced=retain_induced)
+    run's removal file as :meth:`CellAdmixFit.correct` does.
+
+    The draw is made per cell and gene, from a generator keyed by the seed,
+    the cell id and the gene name: the key rounds the amount and takes the
+    molecules in the order of the run's molecule file, so the same seed
+    gives the same corrected run on any number of threads (``num_threads``,
+    by default those of the fit). The run is read by row groups; the counts
+    and the removal are read where the model holds them. The manifest of
+    the corrected run names the draw (``realization_draw``) and its seed."""
+    # the model's counts and removal are read where they are held, in the core
+    if model._held_in_core():
+        counts = model._counts.handle
+    else:
+        matrix = model._matrix.tocsc()
+        counts = _core.matrix_cell_gene_counts(matrix.indptr, matrix.indices, matrix.data,
+                                               [str(g) for g in model._genes], [str(c) for c in model._cells])
+    if num_threads is None:
+        num_threads = getattr(model, "_num_threads", 1) or 1
     out_dir = Path(fit.run_path) / "corrected" / name
-    result = _core.realize_run(str(fit.run_path), str(out_dir), cell_ids, genes, amounts, int(seed),
-                               removal_file=bool(removal_file))
+    result = _core.realize_run(str(fit.run_path), str(out_dir), counts, model._removal, bool(retain_induced),
+                               int(seed), removal_file=bool(removal_file), num_threads=int(num_threads))
     result["realization"]["retained_induced"] = bool(retain_induced)
     return CellAdmixCorrection(str(out_dir), result, rules=None)

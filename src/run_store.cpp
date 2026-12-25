@@ -916,6 +916,10 @@ nlohmann::json manifest_to_json(const RunManifest& manifest) {
   if (manifest.run_type == "corrected") {
     json["removal_file_written"] = manifest.removal_file_written;
     json["removal_file_reason"] = manifest.removal_file_reason;
+    if (!manifest.realization_draw.empty()) {
+      json["realization_draw"] = manifest.realization_draw;
+      json["realization_seed"] = manifest.realization_seed;
+    }
   }
   return json;
 }
@@ -1032,6 +1036,8 @@ RunManifest manifest_from_json(const nlohmann::json& json, const std::filesystem
   manifest.has_nucleus_distance = json.value("has_nucleus_distance", false);
   manifest.removal_file_written = json.value("removal_file_written", false);
   manifest.removal_file_reason = json.value("removal_file_reason", std::string{});
+  manifest.realization_draw = json.value("realization_draw", std::string{});
+  manifest.realization_seed = json.value("realization_seed", std::uint64_t{0});
   return manifest;
 }
 
@@ -2925,6 +2931,42 @@ RunCorrectionResult correct_run(
     *cached_count += 1;
   };
 
+  // The draw of a count-level removal: the hashes of the cell identifiers
+  // and gene names that key it, and each cell's first position among the
+  // count entries taken cell after cell.
+  const bool drawing = options.draw_counts != nullptr;
+  std::vector<std::uint64_t> draw_cell_hash, draw_gene_hash;
+  std::vector<std::int64_t> draw_offset;
+  SequentialCountDraw sequential_draw;
+  if (drawing) {
+    if (options.limit || !options.factors.empty()) {
+      throw std::runtime_error("a draw of a count-level removal takes no rules and no limit");
+    }
+    const CellGeneCounts& held = *options.draw_counts;
+    if (held.cell_ids != cells.cell_ids || held.genes != manifest.genes || held.begin.size() != n_cells ||
+        held.end.size() != n_cells) {
+      throw std::runtime_error("the counts given for the draw are not those of the run");
+    }
+    draw_offset = cell_row_pointer(held);
+    if (options.draw_amounts == nullptr ||
+        static_cast<std::int64_t>(options.draw_amounts->size()) != draw_offset.back()) {
+      throw std::runtime_error("the amounts given for the draw do not match the count entries of the run");
+    }
+    for (std::size_t c = 0; c < n_cells; ++c) {
+      for (std::int64_t p = held.begin[c] + 1; p < held.end[c]; ++p) {
+        if (held.gene[static_cast<std::size_t>(p)] <= held.gene[static_cast<std::size_t>(p - 1)]) {
+          throw std::runtime_error("the counts given for the draw do not hold each cell's genes in ascending order");
+        }
+      }
+    }
+    draw_cell_hash.resize(n_cells);
+    for (std::size_t c = 0; c < n_cells; ++c) draw_cell_hash[c] = count_draw_name_hash(cells.cell_ids[c]);
+    draw_gene_hash.resize(n_genes);
+    for (std::size_t g = 0; g < n_genes; ++g) draw_gene_hash[g] = count_draw_name_hash(manifest.genes[g]);
+    result.drawn = true;
+    for (const double a : *options.draw_amounts) result.draw_amount_molecules += a > 0.0 ? a : 0.0;
+  }
+
   // Pass 1: votes and keep bits, read in row groups.
   const bool limited = options.limit;
   CountRemovalCodes limit_codes;
@@ -2963,6 +3005,11 @@ RunCorrectionResult correct_run(
       std::vector<int> gene;
       std::vector<int> label;
       std::vector<int> votes;
+      // with a draw: per row the count entry of its cell and gene (-1 without an amount), the molecules the
+      // entry holds and the number the draw takes of them
+      std::vector<std::int64_t> draw_entry;
+      std::vector<std::uint32_t> draw_n;
+      std::vector<std::uint32_t> draw_k;
       std::vector<int> parent_crop;   // with the tiles, when the layout is collected in this pass
       std::vector<int> tx;
       std::vector<int> ty;
@@ -3054,6 +3101,28 @@ RunCorrectionResult correct_run(
               group.label.push_back(label);
               group.votes.push_back(votes);
               if (limited) group.gene.push_back(gene);
+              if (drawing) {
+                // the entry of the cell and gene among the cell's entries (genes ascending), and its draw
+                const auto c = static_cast<std::size_t>(cell);
+                const std::int32_t* first = options.draw_counts->gene.data() + options.draw_counts->begin[c];
+                const std::int32_t* last = options.draw_counts->gene.data() + options.draw_counts->end[c];
+                const std::int32_t* at = std::lower_bound(first, last, static_cast<std::int32_t>(gene));
+                std::int64_t entry = -1;
+                std::uint32_t n_entry = 0, k_entry = 0;
+                if (at != last && *at == gene) {
+                  entry = draw_offset[c] + (at - first);
+                  const double amount = (*options.draw_amounts)[static_cast<std::size_t>(entry)];
+                  if (amount > 0.0) {
+                    n_entry = options.draw_counts->count[static_cast<std::size_t>(options.draw_counts->begin[c] + (at - first))];
+                    k_entry = static_cast<std::uint32_t>(count_draw_number(
+                        count_draw_key(options.draw_seed, draw_cell_hash[c], draw_gene_hash[static_cast<std::size_t>(gene)]),
+                        amount, n_entry));
+                  }
+                }
+                group.draw_entry.push_back(entry);
+                group.draw_n.push_back(n_entry);
+                group.draw_k.push_back(k_entry);
+              }
               if (!limited) {
                 group.parent_crop.push_back(crop_view.int_value(i));
                 group.tx.push_back(tile_index(x_view.value(i), tile_size));
@@ -3084,7 +3153,16 @@ RunCorrectionResult correct_run(
             }
             const int votes = group.votes[i];
             if (votes > 0) result.vote_histogram[static_cast<std::size_t>(votes - 1)] += 1;
-            const bool kept = votes < min_votes;
+            bool kept = votes < min_votes;
+            if (drawing && group.draw_k[i] > 0) {
+              // the molecules of a cell and gene are taken in the order of the file
+              const auto c = static_cast<std::size_t>(group.cell[i]);
+              const auto g = static_cast<std::size_t>(options.draw_counts->gene[static_cast<std::size_t>(
+                  options.draw_counts->begin[c] + (group.draw_entry[i] - draw_offset[c]))]);
+              kept = !sequential_draw.take(group.draw_entry[i],
+                                           count_draw_key(options.draw_seed, draw_cell_hash[c], draw_gene_hash[g]),
+                                           group.draw_n[i], group.draw_k[i]);
+            }
             if (kept) {
               keep.set(row);
             } else if (limited) {
@@ -3391,6 +3469,8 @@ RunCorrectionResult correct_run(
   out_manifest.n_cells = cells.size();
   out_manifest.removal_file_written = false;
   out_manifest.removal_file_reason.clear();
+  out_manifest.realization_draw = drawing ? std::string(kCountDraw) : std::string();
+  out_manifest.realization_seed = drawing ? options.draw_seed : 0;
   write_manifest_json(out_manifest);
 
   // The removal file needs the run's manifest on disk; it records its
@@ -3403,6 +3483,77 @@ RunCorrectionResult correct_run(
   result.n_members = n_members;
   result.min_votes = min_votes;
   return result;
+}
+
+RunCorrectionResult realize_run(
+    const std::string& run_path_or_dir,
+    const std::string& out_dir,
+    const CellGeneCounts& model_counts,
+    const std::vector<double>& amounts,
+    std::uint64_t seed,
+    bool removal_file,
+    int num_threads) {
+  const std::vector<std::int64_t> model_pointer = cell_row_pointer(model_counts);
+  if (static_cast<std::int64_t>(amounts.size()) != model_pointer.back()) {
+    throw std::runtime_error("realize: the amounts do not match the count entries of the model");
+  }
+  const RunManifest manifest = read_run_manifest(run_path_or_dir);
+  const CellTable cells = load_run_cells(run_path_or_dir);
+  const auto ascending = [](const CellGeneCounts& counts) {
+    for (std::size_t c = 0; c < counts.n_cells(); ++c) {
+      for (std::int64_t p = counts.begin[c] + 1; p < counts.end[c]; ++p) {
+        if (counts.gene[static_cast<std::size_t>(p)] <= counts.gene[static_cast<std::size_t>(p - 1)]) return false;
+      }
+    }
+    return true;
+  };
+  RunCorrectionOptions options;
+  options.draw_seed = seed;
+  options.removal_file = removal_file;
+  options.num_threads = std::max(1, num_threads);
+  // The counts of the model are those of the run when they name the same
+  // cells and genes in the same order with each cell's genes ascending;
+  // otherwise the run is counted, and each of its entries takes the amount
+  // of the model's entry of the same cell and gene.
+  if (model_counts.cell_ids == cells.cell_ids && model_counts.genes == manifest.genes && ascending(model_counts)) {
+    options.draw_counts = &model_counts;
+    options.draw_amounts = &amounts;
+    return correct_run(run_path_or_dir, out_dir, options);
+  }
+  const CellGeneCounts run_counts = collect_run_cell_gene_counts(run_path_or_dir, options.num_threads);
+  std::unordered_map<std::string, std::size_t> model_cell;
+  model_cell.reserve(model_counts.n_cells());
+  for (std::size_t c = 0; c < model_counts.n_cells(); ++c) model_cell.emplace(model_counts.cell_ids[c], c);
+  std::unordered_map<std::string, int> model_gene;
+  for (std::size_t g = 0; g < model_counts.n_genes(); ++g) model_gene.emplace(model_counts.genes[g], static_cast<int>(g));
+  std::vector<int> gene_of_run(run_counts.n_genes(), -1);
+  for (std::size_t g = 0; g < run_counts.n_genes(); ++g) {
+    const auto found = model_gene.find(run_counts.genes[g]);
+    if (found != model_gene.end()) gene_of_run[g] = found->second;
+  }
+  const std::vector<std::int64_t> run_pointer = cell_row_pointer(run_counts);
+  std::vector<double> run_amounts(static_cast<std::size_t>(run_pointer.back()), 0.0);
+  std::vector<double> amount_of_gene(model_counts.n_genes(), 0.0);
+  for (std::size_t c = 0; c < run_counts.n_cells(); ++c) {
+    const auto found = model_cell.find(run_counts.cell_ids[c]);
+    if (found == model_cell.end()) continue;
+    const std::size_t m = found->second;
+    // the model's amounts of this cell by gene, read for the run's entries, then cleared
+    for (std::int64_t p = model_counts.begin[m], at = model_pointer[m]; p < model_counts.end[m]; ++p, ++at) {
+      amount_of_gene[static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)])] +=
+          std::max(amounts[static_cast<std::size_t>(at)], 0.0);
+    }
+    for (std::int64_t p = run_counts.begin[c], at = run_pointer[c]; p < run_counts.end[c]; ++p, ++at) {
+      const int g = gene_of_run[static_cast<std::size_t>(run_counts.gene[static_cast<std::size_t>(p)])];
+      if (g >= 0) run_amounts[static_cast<std::size_t>(at)] = amount_of_gene[static_cast<std::size_t>(g)];
+    }
+    for (std::int64_t p = model_counts.begin[m]; p < model_counts.end[m]; ++p) {
+      amount_of_gene[static_cast<std::size_t>(model_counts.gene[static_cast<std::size_t>(p)])] = 0.0;
+    }
+  }
+  options.draw_counts = &run_counts;
+  options.draw_amounts = &run_amounts;
+  return correct_run(run_path_or_dir, out_dir, options);
 }
 
 // --- Molecules a stored correction removed ---

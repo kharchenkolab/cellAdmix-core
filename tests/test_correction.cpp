@@ -3,6 +3,7 @@
 // limit_removal on string tables, write_corrected_run), kept here verbatim
 // so that every output file of both paths can be compared.
 
+#include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/count_removal.hpp"
 #include "celladmix/input_store.hpp"
 #include "celladmix/pipeline.hpp"
@@ -23,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -864,6 +866,181 @@ TEST_CASE("Correction removal reader returns the removed molecules in input orde
 }
 
 #if defined(__linux__)
+namespace {
+
+// Amounts for the count entries of a run: none for most entries, fractions,
+// whole numbers, and amounts above the molecules of the entry.
+std::vector<double> draw_test_amounts(const CellGeneCounts& counts) {
+  const auto pointer = cell_row_pointer(counts);
+  std::vector<double> amounts(static_cast<std::size_t>(pointer.back()), 0.0);
+  for (std::size_t c = 0; c < counts.n_cells(); ++c) {
+    for (std::int64_t p = counts.begin[c], at = pointer[c]; p < counts.end[c]; ++p, ++at) {
+      const double n = counts.count[static_cast<std::size_t>(p)];
+      const auto pick = (static_cast<std::size_t>(at) * 7 + c) % 6;
+      amounts[static_cast<std::size_t>(at)] =
+          pick == 0 ? 0.37 * n : pick == 1 ? 1.0 : pick == 2 ? 0.5 + 0.25 * n : pick == 3 ? n + 2.5 : 0.0;
+    }
+  }
+  return amounts;
+}
+
+// Molecules of each cell and gene of a run, by cell id and gene name.
+std::map<std::pair<std::string, std::string>, std::int64_t> entry_counts(const std::filesystem::path& run) {
+  const auto counts = collect_run_cell_gene_counts(run.string(), 2);
+  std::map<std::pair<std::string, std::string>, std::int64_t> out;
+  for (std::size_t c = 0; c < counts.n_cells(); ++c) {
+    for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+      out[{counts.cell_ids[c], counts.genes[static_cast<std::size_t>(counts.gene[static_cast<std::size_t>(p)])]}] +=
+          counts.count[static_cast<std::size_t>(p)];
+    }
+  }
+  return out;
+}
+
+// What a realization removed per cell and gene, checked against the
+// amounts: the integer part of the amount or one more, at most the
+// molecules of the entry.
+std::map<std::pair<std::string, std::string>, std::int64_t> require_drawn(
+    const std::filesystem::path& run, const std::filesystem::path& corrected, const CellGeneCounts& counts,
+    const std::vector<double>& amounts, std::int64_t n_removed) {
+  const auto before = entry_counts(run);
+  const auto after = entry_counts(corrected);
+  const auto pointer = cell_row_pointer(counts);
+  std::map<std::pair<std::string, std::string>, std::int64_t> removed;
+  std::int64_t total = 0, fractional_up = 0, fractional = 0;
+  for (std::size_t c = 0; c < counts.n_cells(); ++c) {
+    for (std::int64_t p = counts.begin[c], at = pointer[c]; p < counts.end[c]; ++p, ++at) {
+      const std::pair<std::string, std::string> key{
+          counts.cell_ids[c], counts.genes[static_cast<std::size_t>(counts.gene[static_cast<std::size_t>(p)])]};
+      const std::int64_t n = before.at(key);
+      const auto kept = after.find(key);
+      const std::int64_t gone = n - (kept == after.end() ? 0 : kept->second);
+      const double a = amounts[static_cast<std::size_t>(at)];
+      const std::int64_t low = std::min<std::int64_t>(static_cast<std::int64_t>(std::floor(a)), n);
+      const std::int64_t high = std::min<std::int64_t>(static_cast<std::int64_t>(std::ceil(a)), n);
+      if (gone < low || gone > high) {
+        throw std::runtime_error("a cell and gene lost " + std::to_string(gone) + " molecules for an amount of " + std::to_string(a));
+      }
+      if (high > low) {
+        ++fractional;
+        fractional_up += gone == high ? 1 : 0;
+      }
+      removed[key] = gone;
+      total += gone;
+    }
+  }
+  REQUIRE(total == n_removed);
+  // of the amounts with a fraction some are rounded up and some down
+  REQUIRE_GT(fractional, 50);
+  REQUIRE_GT(fractional_up, fractional / 10);
+  REQUIRE_GT(fractional - fractional_up, fractional / 10);
+  return removed;
+}
+
+}  // namespace
+
+TEST_CASE("A realized removal takes the rounded amount of every cell and gene, the same on any number of threads") {
+  const auto& f = store_fixture();
+  const auto root = fresh_dir("celladmix_realize");
+  const CellGeneCounts counts = collect_run_cell_gene_counts(f.run.string(), 2);
+  const std::vector<double> amounts = draw_test_amounts(counts);
+  const auto one = root / "t1";
+  const auto first = realize_run(f.run.string(), one.string(), counts, amounts, 7, false, 1);
+  REQUIRE(first.drawn);
+  REQUIRE_GT(first.n_removed, 100);
+  REQUIRE(first.n_removed < first.n_molecules);
+  double asked = 0.0;
+  for (const double a : amounts) asked += a;
+  REQUIRE_NEAR(first.draw_amount_molecules, asked, 1e-9);
+  const auto removed = require_drawn(f.run, one, counts, amounts, first.n_removed);
+  // the manifest names the draw and its seed, and a rule correction names none
+  REQUIRE(first.manifest.realization_draw == kCountDraw);
+  REQUIRE(read_run_manifest(one.string()).realization_draw == kCountDraw);
+  REQUIRE(read_run_manifest(one.string()).realization_seed == 7u);
+  REQUIRE(read_file(one / "run.json").find("cell_gene_sequential/1") != std::string::npos);
+  const auto ruled = root / "rules";
+  correct_run(f.run.string(), ruled.string(), rules_for({0}, {"A"}));
+  REQUIRE(read_run_manifest(ruled.string()).realization_draw.empty());
+  REQUIRE(read_file(ruled / "run.json").find("realization_draw") == std::string::npos);
+
+  // three and eight threads: the files of one thread
+  for (const int threads : {3, 8}) {
+    const auto dir = root / ("t" + std::to_string(threads));
+    const auto again = realize_run(f.run.string(), dir.string(), counts, amounts, 7, false, threads);
+    REQUIRE(again.n_removed == first.n_removed);
+    REQUIRE(same_outputs(one, dir));
+  }
+  // another seed: other molecules, each cell and gene still within its amount
+  const auto other = root / "seed8";
+  const auto second = realize_run(f.run.string(), other.string(), counts, amounts, 8, false, 2);
+  const auto removed_other = require_drawn(f.run, other, counts, amounts, second.n_removed);
+  REQUIRE(removed_other != removed);
+  REQUIRE(read_file(other / "molecules.parquet") != read_file(one / "molecules.parquet"));
+
+  // the model's counts in another order of cells, each cell's genes descending: the same corrected run
+  CellGeneCounts reordered;
+  reordered.genes = counts.genes;
+  std::vector<double> reordered_amounts;
+  const auto pointer = cell_row_pointer(counts);
+  for (std::size_t k = counts.n_cells(); k-- > 0;) {
+    reordered.cell_ids.push_back(counts.cell_ids[k]);
+    reordered.begin.push_back(static_cast<std::int64_t>(reordered.gene.size()));
+    for (std::int64_t p = counts.end[k]; p-- > counts.begin[k];) {
+      reordered.gene.push_back(counts.gene[static_cast<std::size_t>(p)]);
+      reordered.count.push_back(counts.count[static_cast<std::size_t>(p)]);
+      reordered_amounts.push_back(amounts[static_cast<std::size_t>(pointer[k] + (p - counts.begin[k]))]);
+    }
+    reordered.end.push_back(static_cast<std::int64_t>(reordered.gene.size()));
+  }
+  // (a cell the run does not hold is left out)
+  reordered.cell_ids.push_back("cell_outside_the_run");
+  reordered.begin.push_back(static_cast<std::int64_t>(reordered.gene.size()));
+  reordered.gene.push_back(0);
+  reordered.count.push_back(3u);
+  reordered_amounts.push_back(2.0);
+  reordered.end.push_back(static_cast<std::int64_t>(reordered.gene.size()));
+  const auto matched = root / "matched";
+  const auto third = realize_run(f.run.string(), matched.string(), reordered, reordered_amounts, 7, false, 3);
+  REQUIRE(third.n_removed == first.n_removed);
+  REQUIRE(same_outputs(one, matched));
+
+  // amounts that do not match the entries are refused
+  bool threw = false;
+  try {
+    auto fewer = amounts;
+    fewer.pop_back();
+    realize_run(f.run.string(), (root / "bad").string(), counts, fewer, 7, false, 1);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  REQUIRE(threw);
+  std::filesystem::remove_all(root);
+}
+
+TEST_CASE("A realized removal of a run whose cells lie in several row groups takes the same number per cell and gene") {
+  const auto& f = store_fixture();
+  const auto root = fresh_dir("celladmix_realize_shuffled");
+  const auto run = root / "run";
+  std::filesystem::copy(f.run, run, std::filesystem::copy_options::recursive);
+  for (int m = 0; m < ensemble_member_count(run.string()); ++m) {
+    std::filesystem::remove(ensemble_labels_parquet_path(run.string(), m));
+  }
+  shuffle_molecule_rows(run, 3U, 97);
+  const CellGeneCounts counts = collect_run_cell_gene_counts(f.run.string(), 2);
+  const std::vector<double> amounts = draw_test_amounts(counts);
+  const auto ordered = realize_run(f.run.string(), (root / "ordered").string(), counts, amounts, 7, false, 2);
+  const auto removed_ordered = require_drawn(f.run, root / "ordered", counts, amounts, ordered.n_removed);
+  // the molecules of a cell are spread over the row groups: the number each cell and gene loses is that of the
+  // run in cell order (it follows from the seed, the cell, the gene and the amount), on one thread as on five
+  const auto shuffled = realize_run(run.string(), (root / "s1").string(), counts, amounts, 7, false, 1);
+  const auto removed_shuffled = require_drawn(run, root / "s1", counts, amounts, shuffled.n_removed);
+  REQUIRE(removed_shuffled == removed_ordered);
+  const auto again = realize_run(run.string(), (root / "s5").string(), counts, amounts, 7, false, 5);
+  REQUIRE(again.n_removed == shuffled.n_removed);
+  REQUIRE(same_outputs(root / "s1", root / "s5"));
+  std::filesystem::remove_all(root);
+}
+
 TEST_CASE("The votes of a correction use fewer threads when their files would pass half the limit of open files") {
   const auto& f = store_fixture();
   // Four members and the run's own labels: each thread of the votes holds

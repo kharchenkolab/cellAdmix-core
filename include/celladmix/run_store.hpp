@@ -15,6 +15,8 @@
 
 namespace celladmix {
 
+struct CellGeneCounts;
+
 struct RunSourceFile {
   std::string role;
   std::string path;
@@ -117,6 +119,13 @@ struct RunManifest {
   // empty reason.
   bool removal_file_written = false;
   std::string removal_file_reason;
+  // Corrected runs made by drawing a count-level removal from the molecules
+  // (realize_run): the name of the draw (kCountDraw of count_removal.hpp)
+  // and its seed, written to run.json as realization_draw and
+  // realization_seed. Empty for every other run; a realized run without
+  // them was drawn by the earlier rule (one shuffle of all molecules).
+  std::string realization_draw;
+  std::uint64_t realization_seed = 0;
 };
 
 // Filtering options for loading subsets back from persisted run artifacts.
@@ -259,6 +268,17 @@ struct RunCorrectionOptions {
   double limit_scale = 1.0;
   unsigned int limit_seed = 0U;
 
+  // Optional draw of a count-level removal (realize_run), in place of
+  // rules: in every cell and gene the amount, rounded at random, is taken
+  // from the cell's molecules of the gene in the order of the molecule file
+  // (see count_removal.hpp). draw_counts holds the counts of this run (its
+  // cells and genes, in the order of the run's cell table and gene list)
+  // and draw_amounts one amount per count entry, cell after cell in the
+  // order of the cells. Both must outlive the call.
+  const CellGeneCounts* draw_counts = nullptr;
+  const std::vector<double>* draw_amounts = nullptr;
+  std::uint64_t draw_seed = 0;
+
   // Molecules held in memory at once (about 80 bytes each) while rows are
   // put into the tile order of molecules.parquet; larger runs are written in
   // several passes, each reading only the parent row groups whose tiles fall
@@ -287,6 +307,10 @@ struct RunCorrectionResult {
   double limit_amount_molecules = 0.0;
   std::int64_t limit_cap_molecules = 0;
   std::int64_t limit_restored = 0;
+  // With a draw: the summed amounts of the entries, and the molecules the
+  // rounded amounts ask for (those removed, n_removed).
+  bool drawn = false;
+  double draw_amount_molecules = 0.0;
 };
 
 // Apply removal rules to a persisted run and write the corrected child run
@@ -297,6 +321,26 @@ RunCorrectionResult correct_run(
     const std::string& run_path_or_dir,
     const std::string& out_dir,
     const RunCorrectionOptions& options);
+
+// A molecule-level correction from the count-level removal of a generative
+// model: in every cell and gene the amount of the removal, rounded at
+// random, is drawn from the cell's molecules of that gene, and the
+// corrected run is written as correct_run writes it. The molecules are read
+// by row groups; what is held is the counts of the run (8 bytes per count
+// entry: those given when they are the run's own, else collected from the
+// run), one amount per entry, a keep bit per molecule and a bounded buffer
+// of output rows. model_counts and removal are those of the model (the
+// removal aligned with the entries of the counts); cells and genes are
+// matched with the run's by identifier and name. The result does not depend
+// on the number of threads; the manifest of the run records the draw.
+RunCorrectionResult realize_run(
+    const std::string& run_path_or_dir,
+    const std::string& out_dir,
+    const CellGeneCounts& model_counts,
+    const std::vector<double>& amounts,
+    std::uint64_t seed,
+    bool removal_file = true,
+    int num_threads = 1);
 
 // --- Molecules a stored correction removed ---
 //

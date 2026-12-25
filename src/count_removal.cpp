@@ -69,19 +69,6 @@ class RankedBits {
   std::vector<std::uint64_t> prefix_;
 };
 
-// Molecule indices grouped by key, in a random order within each group.
-std::unordered_map<std::int64_t, std::vector<std::size_t>> groups_of(
-    const std::vector<std::int64_t>& key_of, const std::vector<char>& member, std::mt19937_64& rng) {
-  std::vector<std::size_t> order(key_of.size());
-  std::iota(order.begin(), order.end(), 0);
-  std::shuffle(order.begin(), order.end(), rng);
-  std::unordered_map<std::int64_t, std::vector<std::size_t>> groups;
-  for (const std::size_t i : order) {
-    if (member[i] && key_of[i] >= 0) groups[key_of[i]].push_back(i);
-  }
-  return groups;
-}
-
 std::int64_t rounded(double amount, std::mt19937_64& rng) {
   std::uniform_real_distribution<double> unit(0.0, 1.0);
   const double base = std::floor(amount);
@@ -213,25 +200,105 @@ CountRemovalResult limit_removal(const TranscriptTable& transcripts,
   return result;
 }
 
+// ---- the draw per cell and gene ---------------------------------------------
+
+namespace {
+
+// A 64-bit mixing function (the finalizer of SplitMix64).
+std::uint64_t mix64(std::uint64_t z) {
+  z += 0x9E3779B97F4A7C15ULL;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31);
+}
+
+// A uniform number in [0, 1) from the key and a counter.
+double draw_unit(std::uint64_t key, std::uint64_t counter) {
+  return static_cast<double>(mix64(key ^ mix64(counter)) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+}  // namespace
+
+std::uint64_t count_draw_name_hash(const std::string& name) {
+  std::uint64_t h = 1469598103934665603ULL;   // FNV-1a
+  for (const unsigned char c : name) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+std::uint64_t count_draw_key(std::uint64_t seed, std::uint64_t cell_hash, std::uint64_t gene_hash) {
+  return mix64(mix64(mix64(seed) ^ cell_hash) ^ gene_hash);
+}
+
+std::uint64_t count_draw_number(std::uint64_t key, double amount, std::uint64_t n) {
+  if (!(amount > 0.0) || n == 0) return 0;
+  const double base = std::floor(amount);
+  if (base >= static_cast<double>(n)) return n;
+  // (counter 0 rounds the amount; the molecules use the counters from 1)
+  const std::uint64_t k = static_cast<std::uint64_t>(base) + (draw_unit(key, 0) < amount - base ? 1 : 0);
+  return std::min(k, n);
+}
+
+bool count_draw_takes(std::uint64_t key, std::uint64_t rank, std::uint64_t n, std::uint64_t k, std::uint64_t taken) {
+  if (taken >= k || rank >= n) return false;
+  const std::uint64_t left = n - rank;        // molecules from this one on
+  const std::uint64_t wanted = k - taken;     // still to take
+  if (wanted >= left) return true;
+  return draw_unit(key, rank + 1) * static_cast<double>(left) < static_cast<double>(wanted);
+}
+
+bool SequentialCountDraw::take(std::int64_t group, std::uint64_t key, std::uint64_t n, std::uint64_t k) {
+  if (k == 0) return false;
+  if (k >= n) return true;
+  auto it = open_.try_emplace(group).first;
+  Progress& progress = it->second;
+  const bool taken = count_draw_takes(key, progress.rank, n, k, progress.taken);
+  progress.rank += 1;
+  progress.taken += taken ? 1 : 0;
+  if (progress.rank >= n) open_.erase(it);
+  return taken;
+}
+
 CountRemovalResult draw_removal(const TranscriptTable& transcripts,
                                 const CountRemoval& amounts,
                                 unsigned int seed) {
   const std::size_t n = transcripts.size();
   std::vector<std::int64_t> key_of;
   const auto amount = molecule_amounts(transcripts, count_removal_codes(amounts), key_of);
-  std::mt19937_64 rng(seed);
-  std::vector<char> member(n, 1);
-  auto groups = groups_of(key_of, member, rng);
+  // the molecules of each cell and gene with an amount, and the key of its draw
+  std::unordered_map<std::int64_t, std::uint64_t> group_size;
+  std::unordered_map<std::int64_t, std::uint64_t> group_key;
+  for (std::size_t i = 0; i < n; ++i) {
+    if (key_of[i] < 0) continue;
+    if (++group_size[key_of[i]] == 1) {
+      group_key[key_of[i]] = count_draw_key(seed, count_draw_name_hash(molecule_cell(transcripts, i)),
+                                            count_draw_name_hash(molecule_gene(transcripts, i)));
+    }
+  }
   CountRemovalResult result;
   result.keep_mask.assign(n, true);
-  for (auto& [key, idx] : groups) {
-    const double a = amount[idx.front()];
-    if (a <= 0.0) continue;
-    const std::int64_t count = std::min<std::int64_t>(rounded(a, rng), static_cast<std::int64_t>(idx.size()));
-    result.amount_molecules += a;
-    result.limit_molecules += count;
-    for (std::int64_t r = 0; r < count; ++r) result.keep_mask[idx[static_cast<std::size_t>(r)]] = false;
-    result.removed += count;
+  // the number each cell and gene loses, then the molecules in the order of the table
+  std::unordered_map<std::int64_t, std::uint64_t> group_number;
+  SequentialCountDraw draw;
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::int64_t key = key_of[i];
+    if (key < 0) continue;
+    auto found = group_number.find(key);
+    if (found == group_number.end()) {
+      const double a = amount[i];
+      const std::uint64_t k = count_draw_number(group_key[key], a, group_size[key]);
+      if (a > 0.0) {
+        result.amount_molecules += a;
+        result.limit_molecules += static_cast<std::int64_t>(k);
+      }
+      found = group_number.emplace(key, k).first;
+    }
+    if (draw.take(key, group_key[key], group_size[key], found->second)) {
+      result.keep_mask[i] = false;
+      result.removed += 1;
+    }
   }
   return result;
 }

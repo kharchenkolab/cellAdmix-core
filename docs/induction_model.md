@@ -612,7 +612,11 @@ induced share as well, which shows directly what retention protects;
 the fit is not repeated for either. A molecule-level correction
 (`realize`) draws the removed molecules at random among the cell's
 molecules of the gene, because within one gene of one cell nothing
-distinguishes a transferred molecule from an own one.
+distinguishes a transferred molecule from an own one: the amount is
+rounded to a whole number at random (the integer part, plus one with
+probability equal to the fraction), and that many of the cell's molecules
+of the gene are chosen with equal probability, from random numbers that
+depend on the seed, the cell and the gene alone.
 
 ## Step 6: the association test
 

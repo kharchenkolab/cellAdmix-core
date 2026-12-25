@@ -1082,7 +1082,8 @@ class GenerativeModel:
             self._exposure_cache = (exposure, types, pos)
         return self._exposure_cache
 
-    def realize(self, fit, name="generative", seed=0, retain_induced=True, removal_file=True):
+    def realize(self, fit, name="generative", seed=0, retain_induced=True, removal_file=True,
+                num_threads=None):
         """A molecule-level correction: the model's removal in every cell
         and gene, rounded stochastically, drawn at random from the cell's
         molecules of that gene and written as a corrected store under the
@@ -1090,13 +1091,21 @@ class GenerativeModel:
         cleanup). ``fit`` is the NMF fit the audit was built from. Within
         one gene in one cell nothing tells a transferred molecule from an
         own one on stacked pairs, and position adds under a point of
-        precision on lateral ones, so the draw is random. ``removal_file``
-        writes the corrected run's removal file as
-        :meth:`CellAdmixFit.correct` does."""
+        precision on lateral ones, so the draw is random: per cell and gene,
+        from a generator keyed by the seed, the cell id and the gene name,
+        the amount is rounded and the molecules are taken in the order of
+        the run's molecule file, so that the same seed gives the same
+        corrected run on any number of threads (``num_threads``, by default
+        those of the fit). The run is read by row groups, and the counts
+        and the removal where the model holds them. ``removal_file`` writes
+        the corrected run's removal file as :meth:`CellAdmixFit.correct`
+        does; the run's manifest names the draw (``realization_draw``) and
+        its seed."""
         from .correction import realize_correction
 
         return realize_correction(fit, self, name=name, seed=seed,
-                                  retain_induced=retain_induced, removal_file=removal_file)
+                                  retain_induced=retain_induced, removal_file=removal_file,
+                                  num_threads=num_threads)
 
     def __repr__(self):
         removed = float(self._removed.sum())

@@ -9,6 +9,17 @@
 // gene. Both round a fractional amount stochastically (the integer part
 // plus one with probability equal to the fraction), so the expected number
 // removed equals the amount.
+//
+// The draw is made per cell and gene from a generator keyed by the seed,
+// the cell identifier and the gene name: the key gives the rounding of the
+// amount and, molecule after molecule in the order of the molecule file,
+// whether the molecule is taken (sequential selection: the molecule at
+// rank r of n is taken with probability (k - taken so far) / (n - r), which
+// takes exactly k of the n, every subset of k with equal probability). A
+// cell and gene therefore loses the same molecules whatever else the file
+// holds, however its rows are split into row groups, and on any number of
+// threads; the draw is named kCountDraw in the manifest of the run it
+// produced.
 
 #pragma once
 
@@ -91,9 +102,43 @@ LimitOutcome limit_removed_molecules(const RemovedMolecules& removed,
                                      double scale,
                                      unsigned int seed);
 
+// The name of the draw, recorded with a run it produced.
+inline constexpr const char* kCountDraw = "cell_gene_sequential/1";
+
+// The key of a cell and gene under a seed, from hashes of the cell
+// identifier and of the gene name (count_draw_name_hash).
+std::uint64_t count_draw_name_hash(const std::string& name);
+std::uint64_t count_draw_key(std::uint64_t seed, std::uint64_t cell_hash, std::uint64_t gene_hash);
+
+// The number of molecules a cell and gene loses: the amount rounded at
+// random under the key (the integer part, plus one with probability equal
+// to the fraction), at most the n molecules it has.
+std::uint64_t count_draw_number(std::uint64_t key, double amount, std::uint64_t n);
+
+// Whether the molecule at rank `rank` (from 0, in the order of the molecule
+// file) among the n molecules of a cell and gene is taken, when k are to be
+// taken and `taken` were taken at the ranks before it.
+bool count_draw_takes(std::uint64_t key, std::uint64_t rank, std::uint64_t n, std::uint64_t k, std::uint64_t taken);
+
+// The draw over molecules that arrive in file order: for each molecule its
+// group (any identifier of its cell and gene, such as the position of the
+// count entry), the group's key, its number of molecules and the number to
+// take. A group is remembered only between its first molecule and its last.
+class SequentialCountDraw {
+ public:
+  bool take(std::int64_t group, std::uint64_t key, std::uint64_t n, std::uint64_t k);
+
+ private:
+  struct Progress {
+    std::uint64_t rank = 0;
+    std::uint64_t taken = 0;
+  };
+  std::unordered_map<std::int64_t, Progress> open_;
+};
+
 // Remove the rounded amount of every cell and gene, drawn at random from
 // the cell's molecules of that gene (all of them when the amount exceeds
-// their number).
+// their number), the molecules taken in the order of the table.
 CountRemovalResult draw_removal(const TranscriptTable& transcripts,
                                 const CountRemoval& amounts,
                                 unsigned int seed);
