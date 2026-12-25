@@ -128,6 +128,56 @@ test_that("retained responses change the removal at the entries of the called ge
   expect_identical(nrow(kept$retained_responses), 2L)
 })
 
+test_that("the corrected counts written by row groups read back as the matrix of the correction", {
+  ds <- make_audit_fit(induced = TRUE, n_side = 26, dataset = TRUE)
+  fit <- ds$get_fit("audit_fx")
+  audit <- do.call(fit$audit_admixture, bounded_audit_params)
+  held <- audit$.__enclos_env__$private$.counts
+  from_matrix <- suppressMessages(do.call(cellAdmixCore:::.celladmix_audit_from_data, c(list(
+    counts = fit$counts(), cells = fit$cell_factors(),
+    annotation = ds$annotation(as_vector = TRUE)), bounded_audit_params)))
+  models <- list(core = bounded_fit_model(audit), matrix = bounded_fit_model(from_matrix, init = fit))
+  totals <- list()
+  for (name in names(models)) {
+    for (retain in c(TRUE, FALSE)) {
+      correction <- models[[name]]$correct(retain_induced = retain)
+      path <- tempfile(fileext = ".parquet")
+      expect_identical(correction$write_counts(path, rows_per_group = 1000), path)
+      expect_null(held$env$matrix)
+      expected <- correction$counts()
+      got <- celladmix_read_corrected_counts(path, original = TRUE)
+      expect_s4_class(got$corrected, "dgCMatrix")
+      expect_identical(got$corrected@x, expected@x)
+      expect_identical(got$corrected@i, expected@i)
+      expect_identical(got$corrected@p, expected@p)
+      expect_identical(dimnames(got$corrected), dimnames(expected))
+      expect_identical(got$counts@x, models[[name]]$counts(keep = FALSE)@x)
+      expect_identical(celladmix_read_corrected_counts(path)@x, expected@x)
+      totals[[paste(name, retain)]] <- sum(expected@x)
+      unlink(path)
+    }
+  }
+  expect_null(held$env$matrix)
+  expect_gt(totals[["core TRUE"]], totals[["core FALSE"]] + 1)
+  expect_identical(totals[["core TRUE"]], totals[["matrix TRUE"]])
+  expect_error(celladmix_read_corrected_counts(file.path(fit$run$path, "cells.parquet")), "corrected counts")
+})
+
+test_that("the evaluation and the output parts of a correction leave no count matrix with the audit", {
+  fit <- make_audit_fit(induced = TRUE, n_side = 26)
+  audit <- do.call(fit$audit_admixture, bounded_audit_params)
+  held <- audit$.__enclos_env__$private$.counts
+  model <- bounded_fit_model(audit)
+  correction <- model$correct()
+  report <- suppressWarnings(audit$evaluate(correction, warn_uncovered = FALSE))
+  expect_gt(nrow(report$pairs()), 0)
+  parts <- cellAdmixCore:::.celladmix_output_parts(correction)
+  expect_null(held$env$matrix)
+  expect_identical(parts$corrected@x, correction$counts()@x)
+  expect_identical(parts$counts@x, model$counts(keep = FALSE)@x)
+  expect_null(held$env$matrix)
+})
+
 test_that("an audit built from a matrix is fitted from the slots of that matrix and gives the removal of the counts in the core", {
   ds <- make_audit_fit(induced = TRUE, n_side = 26, dataset = TRUE)
   fit <- ds$get_fit("audit_fx")

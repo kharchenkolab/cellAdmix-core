@@ -604,6 +604,17 @@ adata = correction.to_anndata(det)
 adata.write_h5ad("corrected.h5ad")
 ```
 
+Both objects hold the corrected and the original counts as matrices in
+memory. For a section too large for that, `correction$write_counts(path)`
+(`correction.write_counts(path)` in Python) writes the corrected counts to
+one Parquet file, row group by row group, without building a matrix: one
+row per nonzero count, cell after cell, with the positions of the cell and
+the gene (`cell_idx`, `gene_idx`, from 0), the count before the correction
+(`count`) and the corrected count (`corrected`); the gene names and cell
+ids are stored with the file. `celladmix_read_corrected_counts(path)` in R
+and `celladmix.read_corrected_counts(path)` in Python read it back as the
+matrix `counts()` gives, and any Parquet reader reads it by row groups.
+
 ### A molecule-level correction
 
 The corrections above act on the counts of each cell and gene.
@@ -742,8 +753,9 @@ the number of entries is not limited to what a sparse matrix of R holds
   initialized from an NMF fit: the run's molecule table is read by row
   groups, four columns of it, on the fit's threads, into the molecules of
   each gene per cell outside and inside the nuclei, 8 bytes per tallied
-  entry (the entries of the two compartments together number about 0.8 of
-  the count entries on a whole-transcriptome panel), and the molecules per
+  entry (the entries of the two compartments together number about 1.1
+  times the count entries on a whole-transcriptome panel), and the
+  molecules per
   type, factor and gene (types x factors x genes values). No structure per
   molecule is held. The tallies are released before the rounds, unless the
   source profiles are rebuilt from kept counts
@@ -767,17 +779,21 @@ The audit built from a sparse matrix (not from a fit or a dataset) is
 fitted from the arrays of that matrix in place, and its removals are held
 in the core in the same way.
 
-The steps that follow a fit differ in what they hold. `cell_summary()`,
-the tables of the model and `retain_responses()` work from the counts and
-the removals in the core. A sparse matrix is built where a step works on
-one: `correction$counts()` builds the matrix of corrected counts at each
-call (12 bytes per entry) and does not keep it; `evaluate()` of a
-count-level correction builds that matrix and its form by gene for the
-time of the evaluation; the association test, the outputs as AnnData or
-SingleCellExperiment objects, the comparison of removals between samples
-and `realize()` work on sparse matrices of the counts or of the removal
-(12 bytes per entry each), built when they are asked for; the count matrix
-is then kept with the audit's counts. A model belongs to the session that fitted
+The steps that follow a fit differ in what they hold. `model$correct()`
+builds nothing: the correction holds the model, and the corrected count
+of an entry is its count less its removal wherever it is read.
+`cell_summary()`, the tables of the model, `retain_responses()` and
+`correction$write_counts()` work from the counts and the removals in the
+core. A sparse matrix is built where a step works on one:
+`correction$counts()` builds the matrix of corrected counts at each call
+(12 bytes per entry) and does not keep it; `evaluate()` of a count-level
+correction builds that matrix and its form by gene for the time of the
+evaluation, and sums the fractional counts with the matrix expressions of
+each language; the outputs as AnnData or SingleCellExperiment objects
+build the matrices they hold; the comparison of removals between samples
+and `realize()` build the removal as a matrix for the time of the call;
+and the association test builds the count matrix (12 bytes per entry),
+which is then kept with the audit's counts. A model belongs to the session that fitted
 it: a Python model stored with pickle carries its removals, and an R model
 is prepared for `saveRDS()` with `model$for_saving()`, which copies the
 removals into the R object, from which a model read back restores them.

@@ -482,6 +482,48 @@ std::vector<double> removal_cell_sums(
     bool extended_precision = false,
     int num_threads = 1);
 
+// --- The count-level correction as a file ---
+//
+// The corrected count of an entry is its count less its removal, never
+// below zero. write_corrected_counts writes these fractional counts to one
+// Parquet file by row groups, without a matrix: one row per nonzero count
+// entry, cell after cell in the order of the cells, with the columns
+// cell_idx and gene_idx (32-bit positions among the cells and genes),
+// count (the count before the correction) and corrected. The names of the
+// genes and the ids of the cells are stored with the file, so that it is
+// read without the run it came from. Returns the number of rows written.
+std::int64_t write_corrected_counts(
+    const CellGeneCounts& counts,
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    const std::string& path,
+    std::int64_t rows_per_group = std::int64_t(1) << 20);
+
+// The same file for counts that exist as the arrays of a sparse matrix.
+std::int64_t write_corrected_counts(
+    const GenerativeCountArrays& counts,
+    const std::vector<std::string>& genes,
+    const std::vector<std::string>& cell_ids,
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    const std::string& path,
+    std::int64_t rows_per_group = std::int64_t(1) << 20);
+
+// A file of corrected counts read back: the genes and cells, and the
+// entries as the arrays of a sparse matrix by cell, with the corrected
+// values and the counts before the correction.
+struct CorrectedCounts {
+  std::vector<std::string> genes;
+  std::vector<std::string> cell_ids;
+  std::vector<std::int64_t> indptr;     // n_cells + 1
+  std::vector<std::int32_t> indices;    // gene of each entry
+  std::vector<double> corrected;
+  std::vector<double> counts;
+};
+
+// Read a file written by write_corrected_counts, row group by row group.
+CorrectedCounts read_corrected_counts(const std::string& path);
+
 // The row ranges over which the fit sums the cells of a target type: about
 // 65,536 nonzero counts each, at most 64, as boundaries (the first row of
 // each range, then n), from the type's row pointer over its entries (64-bit

@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <limits>
@@ -27,7 +28,10 @@ constexpr int kMaxComponents = 32;
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
+#include <arrow/util/key_value_metadata.h>
 #include <parquet/arrow/reader.h>
+#include <parquet/arrow/writer.h>
+#include <parquet/file_reader.h>
 
 #include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/clustering.hpp"
@@ -2874,6 +2878,220 @@ GenerativeResult fit_generative(
   return fit_generative(indptr, counts_indices, counts_values, n_genes, cell_ids, x, y, type_codes, n_types,
                         molecules_parquet, cells_parquet, pairs, factor_to_type, programs_flat, program_type,
                         options);
+}
+
+// ---- the count-level correction as a file ------------------------------------
+
+namespace {
+
+constexpr const char* kCorrectedCountsFormat = "celladmix_corrected_counts/1";
+// names are joined with a character that no gene name or cell id holds
+constexpr char kNameSeparator = '\x1f';
+
+std::string join_names(const std::vector<std::string>& names) {
+  std::string out;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    if (names[i].find(kNameSeparator) != std::string::npos) {
+      throw std::runtime_error("corrected counts: a gene name or cell id holds the unit separator character");
+    }
+    if (i > 0) out.push_back(kNameSeparator);
+    out += names[i];
+  }
+  return out;
+}
+
+std::vector<std::string> split_names(const std::string& joined, std::size_t n) {
+  std::vector<std::string> out;
+  if (n == 0) return out;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t end = joined.find(kNameSeparator, start);
+    out.push_back(joined.substr(start, end == std::string::npos ? std::string::npos : end - start));
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+  if (out.size() != n) throw std::runtime_error("corrected counts: the stored names do not match their number");
+  return out;
+}
+
+std::int64_t write_corrected_view(
+    const CountsView& view,
+    const std::vector<std::string>& genes,
+    const std::vector<std::string>& cell_ids,
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    const std::string& path,
+    std::int64_t rows_per_group) {
+  if (static_cast<std::size_t>(view.n_cells) != cell_ids.size() || removal.n_cells() != cell_ids.size() ||
+      removal.n_entries() != view.n_entries) {
+    throw std::runtime_error("corrected counts: the removal does not match the counts");
+  }
+  for (int c = 0; c < view.n_cells; ++c) {
+    if (removal.row_pointer[static_cast<std::size_t>(c)] != view.offset[c]) {
+      throw std::runtime_error("corrected counts: the removal is not aligned with the entries of the counts");
+    }
+  }
+  const std::vector<double>& removed = removal.values(retain_induced);
+  rows_per_group = std::max<std::int64_t>(1, rows_per_group);
+  const auto schema = arrow::schema({arrow::field("cell_idx", arrow::int32()), arrow::field("gene_idx", arrow::int32()),
+                                     arrow::field("count", arrow::float64()), arrow::field("corrected", arrow::float64())});
+  auto metadata = std::make_shared<arrow::KeyValueMetadata>();
+  metadata->Append("celladmix_format", kCorrectedCountsFormat);
+  metadata->Append("n_genes", std::to_string(genes.size()));
+  metadata->Append("n_cells", std::to_string(cell_ids.size()));
+  metadata->Append("retained_induced", retain_induced ? "true" : "false");
+  metadata->Append("genes", join_names(genes));
+  metadata->Append("cells", join_names(cell_ids));
+  // written under a temporary name and renamed when complete
+  const std::string temporary = path + ".writing";
+  auto sink = arrow_unwrap(arrow::io::FileOutputStream::Open(temporary), "Open corrected counts file");
+  const auto compression = arrow::util::Codec::IsAvailable(arrow::Compression::ZSTD)
+      ? arrow::Compression::ZSTD
+      : arrow::Compression::UNCOMPRESSED;
+  const auto properties = parquet::WriterProperties::Builder()
+      .compression(compression)
+      ->max_row_group_length(rows_per_group)
+      ->build();
+  auto writer = arrow_unwrap(
+      parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, properties),
+      "Open corrected counts writer");
+  arrow_check(writer->AddKeyValueMetadata(metadata), "Attach the names of the corrected counts");
+  std::vector<std::int32_t> cell, gene;
+  std::vector<double> count, corrected;
+  const auto flush = [&]() {
+    if (cell.empty()) return;
+    const auto int_array = [](const std::vector<std::int32_t>& values) {
+      arrow::Int32Builder builder;
+      arrow_check(builder.AppendValues(values), "Build a column of corrected counts");
+      return arrow_unwrap(builder.Finish(), "Finish a column of corrected counts");
+    };
+    const auto double_array = [](const std::vector<double>& values) {
+      arrow::DoubleBuilder builder;
+      arrow_check(builder.AppendValues(values), "Build a column of corrected counts");
+      return arrow_unwrap(builder.Finish(), "Finish a column of corrected counts");
+    };
+    const auto table = arrow::Table::Make(schema, {int_array(cell), int_array(gene), double_array(count), double_array(corrected)});
+    arrow_check(writer->WriteTable(*table, rows_per_group), "Write a row group of corrected counts");
+    cell.clear();
+    gene.clear();
+    count.clear();
+    corrected.clear();
+  };
+  const std::size_t room = static_cast<std::size_t>(std::min<std::int64_t>(rows_per_group, std::max<std::int64_t>(view.n_entries, 1)));
+  cell.reserve(room);
+  gene.reserve(room);
+  count.reserve(room);
+  corrected.reserve(room);
+  std::int64_t written = 0;
+  for (int c = 0; c < view.n_cells; ++c) {
+    std::int64_t at = view.offset[c];
+    for (std::int64_t p = view.begin[c]; p < view.end[c]; ++p, ++at) {
+      const double value = view.value(p);
+      cell.push_back(c);
+      gene.push_back(view.gene[p]);
+      count.push_back(value);
+      corrected.push_back(std::max(value - removed[static_cast<std::size_t>(at)], 0.0));
+      ++written;
+      if (static_cast<std::int64_t>(cell.size()) >= rows_per_group) flush();
+    }
+  }
+  flush();
+  arrow_check(writer->Close(), "Close corrected counts writer");
+  arrow_check(sink->Close(), "Close corrected counts file");
+  std::filesystem::rename(temporary, path);
+  return written;
+}
+
+}  // namespace
+
+std::int64_t write_corrected_counts(
+    const CellGeneCounts& counts,
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    const std::string& path,
+    std::int64_t rows_per_group) {
+  const std::vector<std::int64_t> offset = cell_row_pointer(counts);
+  CountsView view;
+  view.n_cells = static_cast<int>(counts.n_cells());
+  view.n_entries = offset.back();
+  view.begin = counts.begin.data();
+  view.end = counts.end.data();
+  view.offset = offset.data();
+  view.gene = counts.gene.data();
+  view.whole = counts.count.data();
+  return write_corrected_view(view, counts.genes, counts.cell_ids, removal, retain_induced, path, rows_per_group);
+}
+
+std::int64_t write_corrected_counts(
+    const GenerativeCountArrays& counts,
+    const std::vector<std::string>& genes,
+    const std::vector<std::string>& cell_ids,
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    const std::string& path,
+    std::int64_t rows_per_group) {
+  return write_corrected_view(view_of_arrays(counts), genes, cell_ids, removal, retain_induced, path, rows_per_group);
+}
+
+CorrectedCounts read_corrected_counts(const std::string& path) {
+  auto input = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open corrected counts file");
+  parquet::arrow::FileReaderBuilder builder;
+  arrow_check(builder.Open(input), "Open corrected counts reader");
+  auto reader = arrow_unwrap(builder.Build(), "Build corrected counts reader");
+  reader->set_use_threads(false);
+  const auto file_metadata = reader->parquet_reader()->metadata();
+  const auto key_values = file_metadata->key_value_metadata();
+  const auto stored = [&](const std::string& key) {
+    if (!key_values || !key_values->Contains(key)) {
+      throw std::runtime_error("corrected counts: " + path + " is not a file of corrected counts (no " + key + ")");
+    }
+    return arrow_unwrap(key_values->Get(key), "Read the names of the corrected counts");
+  };
+  if (stored("celladmix_format") != kCorrectedCountsFormat) {
+    throw std::runtime_error("corrected counts: " + path + " has another format than " + kCorrectedCountsFormat);
+  }
+  CorrectedCounts out;
+  out.genes = split_names(stored("genes"), static_cast<std::size_t>(std::stoull(stored("n_genes"))));
+  out.cell_ids = split_names(stored("cells"), static_cast<std::size_t>(std::stoull(stored("n_cells"))));
+  std::shared_ptr<arrow::Schema> schema;
+  arrow_check(reader->GetSchema(&schema), "Read the schema of the corrected counts");
+  std::vector<int> columns;
+  for (const char* name : {"cell_idx", "gene_idx", "count", "corrected"}) {
+    const int idx = schema->GetFieldIndex(name);
+    if (idx < 0) throw std::runtime_error(std::string("corrected counts: missing column ") + name);
+    columns.push_back(idx);
+  }
+  const std::size_t n_rows = static_cast<std::size_t>(file_metadata->num_rows());
+  out.indptr.assign(out.cell_ids.size() + 1, 0);
+  out.indices.reserve(n_rows);
+  out.corrected.reserve(n_rows);
+  out.counts.reserve(n_rows);
+  std::int32_t last_cell = 0;
+  for (int group = 0; group < file_metadata->num_row_groups(); ++group) {
+    std::shared_ptr<arrow::Table> table;
+    arrow_check(reader->ReadRowGroup(group, columns, &table), "Read a row group of corrected counts");
+    const auto combined = arrow_unwrap(table->CombineChunks(), "Combine a row group of corrected counts");
+    if (combined->num_rows() == 0) continue;
+    const auto& cell = static_cast<const arrow::Int32Array&>(*combined->column(0)->chunk(0));
+    const auto& gene = static_cast<const arrow::Int32Array&>(*combined->column(1)->chunk(0));
+    const auto& count = static_cast<const arrow::DoubleArray&>(*combined->column(2)->chunk(0));
+    const auto& corrected = static_cast<const arrow::DoubleArray&>(*combined->column(3)->chunk(0));
+    for (std::int64_t i = 0; i < combined->num_rows(); ++i) {
+      const std::int32_t c = cell.Value(i);
+      const std::int32_t g = gene.Value(i);
+      if (c < last_cell || static_cast<std::size_t>(c) >= out.cell_ids.size() || g < 0 ||
+          static_cast<std::size_t>(g) >= out.genes.size()) {
+        throw std::runtime_error("corrected counts: the rows of " + path + " are not in the order of its cells and genes");
+      }
+      last_cell = c;
+      out.indptr[static_cast<std::size_t>(c) + 1] += 1;
+      out.indices.push_back(g);
+      out.counts.push_back(count.Value(i));
+      out.corrected.push_back(corrected.Value(i));
+    }
+  }
+  for (std::size_t c = 0; c < out.cell_ids.size(); ++c) out.indptr[c + 1] += out.indptr[c];
+  return out;
 }
 
 GenerativeResult fit_generative(

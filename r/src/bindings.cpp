@@ -6038,6 +6038,66 @@ extern "C" SEXP _cellAdmixCore_celladmix_removal_cell_sums(SEXP ptr_sexp, SEXP r
   return R_NilValue;
 }
 
+// Write the corrected counts (count less removal, never below zero) to a
+// Parquet file by row groups: from counts held in the core (counts_ptr), or
+// from the slots of a sparse matrix with its dimnames. Returns the number
+// of rows written.
+extern "C" SEXP _cellAdmixCore_celladmix_write_corrected_counts(
+    SEXP removal_sexp, SEXP retain_sexp, SEXP path_sexp, SEXP rows_per_group_sexp, SEXP counts_ptr_sexp,
+    SEXP p_sexp, SEXP i_sexp, SEXP x_sexp, SEXP genes_sexp, SEXP cells_sexp) {
+  try {
+    XPtr<celladmix::GenerativeRemoval> removal(removal_sexp);
+    const bool retain = as<bool>(retain_sexp);
+    const std::string path = as<std::string>(path_sexp);
+    const std::int64_t rows = static_cast<std::int64_t>(as<double>(rows_per_group_sexp));
+    std::int64_t written = 0;
+    if (!Rf_isNull(counts_ptr_sexp)) {
+      XPtr<celladmix::CellGeneCounts> held(counts_ptr_sexp);
+      written = celladmix::write_corrected_counts(*held, *removal, retain, path, rows);
+    } else {
+      if (TYPEOF(p_sexp) != INTSXP || TYPEOF(i_sexp) != INTSXP || TYPEOF(x_sexp) != REALSXP) {
+        throw std::runtime_error("celladmix_write_corrected_counts: the count matrix is given as integer pointers and indices and double values");
+      }
+      const std::vector<std::string> cells = as<std::vector<std::string>>(cells_sexp);
+      if (Rf_xlength(p_sexp) != static_cast<R_xlen_t>(cells.size()) + 1 || Rf_xlength(i_sexp) != Rf_xlength(x_sexp)) {
+        throw std::runtime_error("celladmix_write_corrected_counts: the slots of the count matrix do not match its cells");
+      }
+      const std::vector<std::int64_t> pointer(INTEGER(p_sexp), INTEGER(p_sexp) + Rf_xlength(p_sexp));
+      const celladmix::GenerativeCountArrays arrays{
+          static_cast<std::int64_t>(cells.size()), pointer.data(), INTEGER(i_sexp), REAL(x_sexp)};
+      written = celladmix::write_corrected_counts(
+          arrays, as<std::vector<std::string>>(genes_sexp), cells, *removal, retain, path, rows);
+    }
+    return Rf_ScalarReal(static_cast<double>(written));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_write_corrected_counts: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// A file of corrected counts as the slots of two sparse matrices that share
+// their pattern (the corrected values and the counts before the
+// correction), with the gene names and cell ids.
+extern "C" SEXP _cellAdmixCore_celladmix_read_corrected_counts(SEXP path_sexp) {
+  try {
+    const celladmix::CorrectedCounts file = celladmix::read_corrected_counts(as<std::string>(path_sexp));
+    return List::create(
+        _["p"] = count_row_pointer_to_r(file.indptr),
+        _["i"] = IntegerVector(file.indices.begin(), file.indices.end()),
+        _["x"] = NumericVector(file.corrected.begin(), file.corrected.end()),
+        _["counts"] = NumericVector(file.counts.begin(), file.counts.end()),
+        _["genes"] = wrap(file.genes),
+        _["cells"] = wrap(file.cell_ids));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_read_corrected_counts: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 // The sum of a removal over all entries in their order, accumulated in
 // extended precision and rounded once, as R's sum() does.
 extern "C" SEXP _cellAdmixCore_celladmix_removal_total(SEXP ptr_sexp, SEXP retain_sexp) {

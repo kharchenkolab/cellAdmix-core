@@ -44,6 +44,28 @@ class GenerativeCorrection:
         call (12 bytes per nonzero count) and not kept by the correction."""
         return self._model._corrected_matrix(self.retained_induced), list(self._genes), list(self._cells)
 
+    def write_counts(self, path, rows_per_group=1 << 20):
+        """Write the corrected counts to one Parquet file, row group by
+        row group, without building their matrix: one row per nonzero
+        count, cell after cell, with ``cell_idx`` and ``gene_idx``
+        (positions among the cells and genes), ``count`` (before the
+        correction) and ``corrected``; the gene names and cell ids are
+        stored with the file. :func:`celladmix.read_corrected_counts`
+        reads it back. Returns the path."""
+        from . import _core
+
+        model = self._model
+        if model._held_in_core():
+            _core.write_corrected_counts(model._removal, bool(self.retained_induced), str(path), int(rows_per_group),
+                                         counts=model._counts.handle)
+        else:
+            matrix = model._matrix.tocsc()
+            _core.write_corrected_counts(model._removal, bool(self.retained_induced), str(path), int(rows_per_group),
+                                         counts_indptr=matrix.indptr, counts_indices=matrix.indices,
+                                         counts_values=matrix.data, genes=[str(g) for g in self._genes],
+                                         cell_ids=[str(c) for c in self._cells])
+        return str(path)
+
     def cell_summary(self):
         """Molecule removal per cell, as :meth:`GenerativeModel.cell_summary`
         gives it for the removal this correction applied."""
@@ -413,6 +435,14 @@ class GenerativeModel:
         if self._held_in_core():
             return float(np.asarray(self._audit._totals, dtype=float).sum())
         return float(self._matrix.sum())
+
+    def _count_matrix(self):
+        """The counts as a sparse matrix (genes x cells) for one use: the
+        matrix the audit keeps when it has built one, else a new one that
+        is not kept."""
+        if self._held_in_core():
+            return self._counts.build_matrix()
+        return self._matrix
 
     def _entry_pattern(self):
         """The gene index of every count entry and the row pointer over the
@@ -1454,6 +1484,23 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
                            close_types=close_types, decisions=used, owner_labels=owner_labels)
     model._num_threads = int(num_threads) if num_threads is not None else 1
     return model
+
+
+def read_corrected_counts(path, original=False):
+    """Read a file of corrected counts written by
+    :meth:`GenerativeCorrection.write_counts`: ``(matrix, genes, cells)``
+    with the matrix genes x cells of fractional corrected counts, as
+    ``correction.counts()`` gives it; with ``original=True`` the matrix of
+    the counts before the correction follows as a fourth element."""
+    from . import _core
+
+    raw = _core.read_corrected_counts(str(path))
+    shape = (len(raw["genes"]), len(raw["cells"]))
+    matrix = sp.csc_matrix((raw["corrected"], raw["indices"], raw["indptr"]), shape=shape)
+    if not original:
+        return matrix, list(raw["genes"]), list(raw["cells"])
+    counts = sp.csc_matrix((raw["counts"], raw["indices"].copy(), raw["indptr"].copy()), shape=shape)
+    return matrix, list(raw["genes"]), list(raw["cells"]), counts
 
 
 def correct_generative(audit, *, name="generative", **kwargs):

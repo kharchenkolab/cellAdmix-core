@@ -111,6 +111,16 @@ lacks the type), and the per-gene removed share is over all samples. With
 `by_sample=True` (`by_sample = TRUE` in R) the result is one object per
 sample, named by sample, with the samples' own cell ids.
 
+## Corrected counts as a file
+
+A generative correction can also be written without a matrix in memory:
+`correction.write_counts(path)` / `correction$write_counts(path)` writes
+one Parquet file with a row per nonzero count (`cell_idx`, `gene_idx`,
+`count`, `corrected`) by row groups, read back by
+`celladmix.read_corrected_counts(path)` /
+`celladmix_read_corrected_counts(path)`; see
+[generative.md](generative.md), "Reading the outputs".
+
 ## Adding to an existing object
 
 `add_to_anndata()` and `celladmix_add_to_sce()` match cells by name (or

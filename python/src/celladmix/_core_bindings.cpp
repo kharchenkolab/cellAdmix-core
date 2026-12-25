@@ -1612,6 +1612,71 @@ PYBIND11_MODULE(_core, m) {
           "A handle whose removal with retention is a copy that can be changed; the removal without retention is shared.");
 
   m.def(
+      "write_corrected_counts",
+      [](const std::shared_ptr<celladmix::GenerativeRemoval>& removal,
+         bool retain_induced,
+         const std::string& path,
+         std::int64_t rows_per_group,
+         const py::object& counts_held,
+         const SparsePointerArray& counts_indptr_in,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& counts_indices_in,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& counts_values_in,
+         const std::vector<std::string>& genes,
+         const std::vector<std::string>& cell_ids) {
+        std::shared_ptr<celladmix::CellGeneCounts> held;
+        if (!counts_held.is_none()) held = counts_held.cast<std::shared_ptr<celladmix::CellGeneCounts>>();
+        if (!held && (counts_indptr_in.size() != static_cast<py::ssize_t>(cell_ids.size()) + 1 ||
+                      counts_indices_in.size() != counts_values_in.size())) {
+          throw std::runtime_error("write_corrected_counts: the arrays of the count matrix do not match its cells");
+        }
+        std::int64_t written = 0;
+        {
+          py::gil_scoped_release release;
+          if (held) {
+            written = celladmix::write_corrected_counts(*held, *removal, retain_induced, path, rows_per_group);
+          } else {
+            const celladmix::GenerativeCountArrays arrays{
+                static_cast<std::int64_t>(cell_ids.size()), counts_indptr_in.data(), counts_indices_in.data(),
+                counts_values_in.data()};
+            written = celladmix::write_corrected_counts(arrays, genes, cell_ids, *removal, retain_induced, path, rows_per_group);
+          }
+        }
+        return written;
+      },
+      py::arg("removal"),
+      py::arg("retain_induced"),
+      py::arg("path"),
+      py::arg("rows_per_group") = std::int64_t(1) << 20,
+      py::arg("counts") = py::none(),
+      py::arg("counts_indptr") = py::array_t<std::int64_t>(0),
+      py::arg("counts_indices") = py::array_t<int>(0),
+      py::arg("counts_values") = py::array_t<double>(0),
+      py::arg("genes") = std::vector<std::string>(),
+      py::arg("cell_ids") = std::vector<std::string>(),
+      "Write the corrected counts (count less removal, never below zero) to a Parquet file by row groups, from the "
+      "counts held in the core or from the arrays of a sparse matrix; returns the number of rows.");
+
+  m.def(
+      "read_corrected_counts",
+      [](const std::string& path) {
+        celladmix::CorrectedCounts file;
+        {
+          py::gil_scoped_release release;
+          file = celladmix::read_corrected_counts(path);
+        }
+        py::dict out;
+        out["genes"] = file.genes;
+        out["cells"] = file.cell_ids;
+        out["indptr"] = vector_to_array(file.indptr);
+        out["indices"] = vector_to_array(file.indices);
+        out["corrected"] = vector_to_array(file.corrected);
+        out["counts"] = vector_to_array(file.counts);
+        return out;
+      },
+      py::arg("path"),
+      "Read a file written by write_corrected_counts: genes, cells and the arrays of the matrix by cell.");
+
+  m.def(
       "score_membrane",
       [](const std::string& run_path,
          const std::string& image_path,

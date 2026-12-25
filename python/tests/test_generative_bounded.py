@@ -5,9 +5,10 @@ builds a sparse matrix only when a step asks for one.
 A model fitted from an audit of a fit builds no matrix, neither for the fit
 nor for its cell summary or its correction; its removal is read from the
 core's memory without a copy; the sums the bindings receive equal those of
-the matrix expressions; a model stored with pickle carries its removal; and
-an audit built from a matrix is fitted from the arrays of that matrix in
-place, whatever their integer and floating-point types."""
+the matrix expressions; a model stored with pickle carries its removal; the
+corrected counts written to a file by row groups read back as the matrix;
+and an audit built from a matrix is fitted from the arrays of that matrix
+in place, whatever their integer and floating-point types."""
 
 import pickle
 import sys
@@ -159,6 +160,60 @@ class GenerativeBoundedTests(unittest.TestCase):
         # the model it came from is unchanged, and the two share the removal without retention
         self.assertTrue(np.shares_memory(kept._removed_strict, model._removed_strict))
         self.assertFalse(np.shares_memory(kept._removed, model._removed))
+
+    def test_the_corrected_counts_written_by_row_groups_read_back_as_the_matrix(self):
+        import pyarrow.parquet as pq
+        from celladmix import read_corrected_counts
+        from celladmix.audit import CellAdmixAudit
+
+        audit = self.audit()
+        model = self.model(audit)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from_matrix = CellAdmixAudit(self.fit.counts(), self.fit.cell_factors(), self.ds.annotation, **AUDIT)
+        on_matrix = self.model(from_matrix, init=self.fit)
+        root = Path(self.tmp.name)
+        for name, m in (("core", model), ("matrix", on_matrix)):
+            for retain in (True, False):
+                correction = m.correct(retain_induced=retain)
+                path = correction.write_counts(root / f"corrected_{name}_{retain}.parquet", rows_per_group=250)
+                expected, genes, cells = correction.counts()
+                matrix, file_genes, file_cells, original = read_corrected_counts(path, original=True)
+                self.assertEqual(file_genes, [str(g) for g in genes])
+                self.assertEqual(file_cells, [str(c) for c in cells])
+                self.assertTrue(np.array_equal(matrix.indptr, expected.indptr))
+                self.assertTrue(np.array_equal(matrix.indices, expected.indices))
+                self.assertTrue(np.array_equal(matrix.data, expected.data))
+                self.assertEqual(abs(original - m._count_matrix()).sum(), 0.0)
+                self.assertEqual(len(read_corrected_counts(path)), 3)
+                # one row per nonzero count, in several row groups
+                file = pq.ParquetFile(path)
+                self.assertEqual(file.metadata.num_rows, expected.nnz)
+                self.assertGreater(file.metadata.num_row_groups, 5)
+                self.assertEqual(file.schema_arrow.names, ["cell_idx", "gene_idx", "count", "corrected"])
+        # writing built no matrix of the counts held in the core
+        self.assertIsNone(audit._counts._matrix)
+        # the two removals give two files
+        kept = read_corrected_counts(root / "corrected_core_True.parquet")[0]
+        strict = read_corrected_counts(root / "corrected_core_False.parquet")[0]
+        self.assertGreater(float(kept.sum()), float(strict.sum()) + 1.0)
+        with self.assertRaises(Exception):
+            read_corrected_counts(str(Path(self.fit.run_path) / "molecules.parquet"))
+
+    def test_the_outputs_of_a_correction_do_not_leave_a_count_matrix_with_the_audit(self):
+        from celladmix.outputs import output_parts
+
+        audit = self.audit()
+        model = self.model(audit)
+        correction = model.correct()
+        parts = output_parts(correction)
+        self.assertIsNone(audit._counts._matrix)
+        counts = audit._counts.build_matrix()
+        self.assertEqual(abs(parts["counts"] - counts).sum(), 0.0)
+        self.assertEqual(abs(parts["corrected"] - correction.counts()[0]).sum(), 0.0)
+        report = audit.evaluate(correction, warn_uncovered=False)
+        self.assertIsNone(audit._counts._matrix)
+        self.assertGreater(len(report.pairs()), 0)
 
     def test_a_matrix_audit_is_fitted_from_its_arrays_whatever_their_types(self):
         from celladmix.audit import CellAdmixAudit

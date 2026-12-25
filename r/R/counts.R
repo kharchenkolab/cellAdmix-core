@@ -324,3 +324,25 @@
     removed_without_retention = .celladmix_removal_values(removal, FALSE))
   invisible(removal)
 }
+
+#' Read a File of Corrected Counts
+#'
+#' Read the Parquet file that a generative correction writes with
+#' `correction$write_counts(path)`: the fractional corrected counts of every
+#' nonzero cell-gene entry, written by row groups without a sparse matrix.
+#'
+#' @param path The file.
+#' @param original Also return the counts before the correction.
+#' @return The corrected counts as a sparse matrix (genes x cells), as
+#'   `correction$counts()` gives it; with `original = TRUE` a list with
+#'   `corrected` and `counts`, two matrices of one pattern.
+#' @export
+celladmix_read_corrected_counts <- function(path, original = FALSE) {
+  raw <- .Call("_cellAdmixCore_celladmix_read_corrected_counts", path.expand(as.character(path)[[1]]),
+    PACKAGE = "cellAdmixCore")
+  build <- function(x) methods::new("dgCMatrix", p = raw$p, i = raw$i, x = x,
+    Dim = c(length(raw$genes), length(raw$cells)), Dimnames = list(raw$genes, raw$cells))
+  corrected <- build(raw$x)
+  if (!isTRUE(original)) return(corrected)
+  list(corrected = corrected, counts = build(raw$counts))
+}

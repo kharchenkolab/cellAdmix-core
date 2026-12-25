@@ -44,7 +44,7 @@
   corrected <- methods::as(correction$counts(), "CsparseMatrix")
   genes <- rownames(corrected)
   cells <- colnames(corrected)
-  counts <- .celladmix_align_counts(model$counts(), genes, cells)
+  counts <- .celladmix_align_counts(model$counts(keep = FALSE), genes, cells)
   rem <- .celladmix_removal_columns(counts, corrected)
   summ <- correction$cell_summary()
   summ <- summ[match(cells, as.character(summ$cell_id)), , drop = FALSE]

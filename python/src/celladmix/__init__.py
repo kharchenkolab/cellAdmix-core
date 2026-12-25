@@ -24,6 +24,7 @@ from .collection import (
     CellAdmixConsensusFit,
 )
 from .generative import GenerativeDecisions, influence_summary, plot_influence_overview, pool_decisions, share_programs
+from .generative import read_corrected_counts
 from .io import read_annotation
 from .plotting import plot_annotation_tree, plot_spatial
 from .spatialdata import add_corrected_counts_to_spatialdata, add_fit_to_spatialdata, from_spatialdata
@@ -55,6 +56,7 @@ __all__ = [
     "GenerativeDecisions",
     "pool_decisions",
     "share_programs",
+    "read_corrected_counts",
     "influence_summary",
     "plot_influence_overview",
     "read_annotation",

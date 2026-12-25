@@ -1729,11 +1729,12 @@ CellAdmixGenerativeModel <- R6::R6Class(
       private$.num_threads <- as.integer(num_threads)
     },
 
-    counts = function() {
+    counts = function(keep = TRUE) {
       # The original counts the model was fitted on, as a sparse matrix
       # (genes x cells). For counts held in the core the matrix is built
-      # when first asked for and kept with the audit's counts.
-      .celladmix_held_matrix(private$.counts)
+      # when first asked for and kept with the audit's counts; with
+      # keep = FALSE a matrix built for this call is not kept.
+      if (isTRUE(keep)) .celladmix_held_matrix(private$.counts) else private$.pattern_matrix()
     },
 
     genes = function() {
@@ -2265,6 +2266,25 @@ CellAdmixGenerativeModel <- R6::R6Class(
         cell_summary = private$.cell_summary(retain_induced), model = self)
     },
 
+    write_corrected_counts = function(path, retain_induced = TRUE, rows_per_group = 2^20) {
+      # Write the corrected counts to one Parquet file, row group by row
+      # group, without building their matrix: one row per nonzero count,
+      # cell after cell, with cell_idx and gene_idx (positions among the
+      # cells and genes, from 0), count (before the correction) and
+      # corrected; the gene names and cell ids are stored with the file.
+      # celladmix_read_corrected_counts() reads it back. Returns the path.
+      counts <- private$.counts
+      in_core <- .celladmix_is_core_counts(counts)
+      .Call("_cellAdmixCore_celladmix_write_corrected_counts", .celladmix_removal_ptr(private$.removal),
+        isTRUE(retain_induced), path.expand(as.character(path)[[1]]), as.numeric(rows_per_group),
+        if (in_core) .celladmix_core_ptr(counts) else NULL,
+        if (in_core) integer(0) else counts@p, if (in_core) integer(0) else counts@i,
+        if (in_core) numeric(0) else counts@x,
+        if (in_core) character(0) else rownames(counts), if (in_core) character(0) else colnames(counts),
+        PACKAGE = "cellAdmixCore")
+      invisible(path)
+    },
+
     corrected_counts = function(retain_induced = TRUE) {
       # The corrected counts as a new sparse matrix (genes x cells): in
       # every cell and gene the count less the removal, never below zero.
@@ -2509,6 +2529,15 @@ CellAdmixGenerativeCorrection <- R6::R6Class(
       # The corrected counts as a sparse matrix (genes x cells, fractional
       # values), built at each call and not kept by the correction.
       self$model$corrected_counts(self$retained_induced)
+    },
+
+    write_counts = function(path, rows_per_group = 2^20) {
+      # Write the corrected counts to one Parquet file by row groups,
+      # without building their matrix (see the model's
+      # write_corrected_counts()); celladmix_read_corrected_counts() reads
+      # the file back. Returns the path.
+      self$model$write_corrected_counts(path, retain_induced = self$retained_induced,
+        rows_per_group = rows_per_group)
     },
 
     cell_summary = function() {
