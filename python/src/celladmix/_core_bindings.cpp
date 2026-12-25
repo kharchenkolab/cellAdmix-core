@@ -746,7 +746,7 @@ PYBIND11_MODULE(_core, m) {
         celladmix::RunStorageOptions storage_options;
         const auto store_manifest = celladmix::read_input_store_manifest(store_dir);
         const auto source = source_from_store_manifest(store_dir, store_manifest);
-        const auto counts = celladmix::load_input_store_counts(store_dir);
+        const auto counts = celladmix::load_input_store_counts(store_dir, std::max(1, num_threads));
         if (!nmf_fixed_h.empty()) {
           // Supplied profiles (row-major over nmf_fixed_h_genes) are placed
           // onto the store's gene order; an optional member pool of the
@@ -2201,8 +2201,8 @@ PYBIND11_MODULE(_core, m) {
       [](const std::string& store_dir,
          const std::vector<std::string>& annotation_cell_ids,
          const std::vector<std::string>& annotation_labels) {
-        const auto counts = celladmix::load_input_store_counts(store_dir);
-        return labels_for_cells(counts.cells, annotation_cell_ids, annotation_labels);
+        // (the cell table alone: the labels need no counts)
+        return labels_for_cells(celladmix::load_input_store_cells(store_dir), annotation_cell_ids, annotation_labels);
       },
       py::arg("store_dir"),
       py::arg("annotation_cell_ids"),

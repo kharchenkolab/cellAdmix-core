@@ -197,7 +197,9 @@ InputStoreManifest build_tabular_input_store(
     const TabularLoadOptions& load_options,
     const InputStoreBuildOptions& store_options);
 
-CellCountMatrix load_input_store_counts(const std::string& store_dir);
+// The row groups of the count file are read on num_threads threads; the
+// matrix does not depend on their number.
+CellCountMatrix load_input_store_counts(const std::string& store_dir, int num_threads = 1);
 
 // Per-cell counts of the control features of a Xenium-layout bundle
 // (negative control probes and codewords, unassigned and blank codewords,

@@ -4389,7 +4389,7 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_store_run(
     if (!store_manifest.has_molecule_rows || !store_manifest.has_cell_offsets) {
       throw std::runtime_error("store-backed fit requires an input store with molecule rows and cell offsets");
     }
-    const auto counts = celladmix::load_input_store_counts(store_dir);
+    const auto counts = celladmix::load_input_store_counts(store_dir, std::max(1, pipeline_options.num_threads));
     if (nmf_fixed_h_sexp != R_NilValue) {
       const Rcpp::NumericMatrix h_in(nmf_fixed_h_sexp);
       const auto h_genes = optional_string_vector_sexp(nmf_fixed_h_genes_sexp);

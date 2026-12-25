@@ -1682,6 +1682,15 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
   {
     const std::string store = (f.root / "input_store").string();
     const CellCountMatrix matrix = load_input_store_counts(store);
+    // (the count file read on several threads gives the same matrix)
+    for (const int threads : {2, 7}) {
+      const CellCountMatrix again = load_input_store_counts(store, threads);
+      REQUIRE(again.indptr == matrix.indptr);
+      REQUIRE(again.indices == matrix.indices);
+      REQUIRE(again.values == matrix.values);
+      REQUIRE(again.transcript_counts == matrix.transcript_counts);
+      REQUIRE(again.cells.cell_ids == matrix.cells.cell_ids);
+    }
     const CellGeneCounts counts = collect_store_cell_gene_counts(store);
     REQUIRE(counts.cell_ids == matrix.cells.cell_ids);
     REQUIRE(counts.genes == matrix.genes);
@@ -1740,6 +1749,13 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     {
       const auto with_zero = rewrite_counts("zero", 2, 1, 0);
       const CellCountMatrix zero_matrix = load_input_store_counts(with_zero.string());
+      // The row added last belongs to an earlier cell: the file is no
+      // longer in the order of the cells, and several threads still give
+      // the matrix of one.
+      const CellCountMatrix zero_again = load_input_store_counts(with_zero.string(), 5);
+      REQUIRE(zero_again.indptr == zero_matrix.indptr);
+      REQUIRE(zero_again.indices == zero_matrix.indices);
+      REQUIRE(zero_again.values == zero_matrix.values);
       const CellGeneCounts zero_counts = collect_store_cell_gene_counts(with_zero.string());
       REQUIRE(zero_matrix.values.size() == matrix.values.size() + 1);
       REQUIRE(std::count(zero_matrix.values.begin(), zero_matrix.values.end(), 0.0) == 1);

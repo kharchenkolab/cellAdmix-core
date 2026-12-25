@@ -4287,53 +4287,125 @@ InputStoreMoleculeBlock load_input_store_molecule_range(
 // The store's cell-gene counts as a matrix with one row per cell. The file
 // is read row group by row group, twice: once for the number of entries of
 // each cell, once to place them, so that only the matrix itself is held.
-CellCountMatrix load_input_store_counts(const std::string& store_dir) {
+// The row groups are read on num_threads threads. The first pass also tells
+// whether the rows of the file are in the order of the cells, as a store
+// writes them: each row then goes to the position it has in the file, and
+// the second pass places the row groups independently of each other. A file
+// in another order is placed by one thread, cell by cell in file order.
+CellCountMatrix load_input_store_counts(const std::string& store_dir, int num_threads) {
   const auto paths = make_input_store_paths(store_dir);
   CellCountMatrix out;
   out.genes = load_input_store_gene_names(paths);
   out.cells = load_input_store_cell_table(paths, &out.transcript_counts, &out.crop_ids);
 
-  auto input = arrow_unwrap(arrow::io::ReadableFile::Open(paths.counts_parquet), "Open input-store counts parquet");
-  parquet::arrow::FileReaderBuilder builder;
-  arrow_check(builder.Open(input), "Open input-store counts parquet reader");
-  auto reader = arrow_unwrap(builder.Build(), "Build input-store counts parquet reader");
-  reader->set_use_threads(true);
-  std::shared_ptr<arrow::Schema> schema;
-  arrow_check(reader->GetSchema(&schema), "Read input-store counts schema");
-  const int cell_col = schema->GetFieldIndex("cell_idx");
-  const int gene_col = schema->GetFieldIndex("gene_idx");
-  const int count_col = schema->GetFieldIndex("count");
+  std::shared_ptr<parquet::FileMetaData> metadata;
+  int cell_col = -1;
+  int gene_col = -1;
+  int count_col = -1;
+  {
+    auto input = arrow_unwrap(arrow::io::ReadableFile::Open(paths.counts_parquet), "Open input-store counts parquet");
+    parquet::arrow::FileReaderBuilder builder;
+    arrow_check(builder.Open(input), "Open input-store counts parquet reader");
+    auto reader = arrow_unwrap(builder.Build(), "Build input-store counts parquet reader");
+    std::shared_ptr<arrow::Schema> schema;
+    arrow_check(reader->GetSchema(&schema), "Read input-store counts schema");
+    cell_col = schema->GetFieldIndex("cell_idx");
+    gene_col = schema->GetFieldIndex("gene_idx");
+    count_col = schema->GetFieldIndex("count");
+    metadata = reader->parquet_reader()->metadata();
+  }
   if (cell_col < 0 || gene_col < 0 || count_col < 0) {
     throw std::runtime_error("input-store counts parquet is missing required columns");
   }
-  const int n_row_groups = reader->num_row_groups();
+  const int n_row_groups = metadata->num_row_groups();
+  std::vector<std::int64_t> group_start(static_cast<std::size_t>(n_row_groups) + 1, 0);
+  for (int rg = 0; rg < n_row_groups; ++rg) {
+    group_start[static_cast<std::size_t>(rg) + 1] =
+        group_start[static_cast<std::size_t>(rg)] + metadata->RowGroup(rg)->num_rows();
+  }
   const std::size_t n_cells = out.cells.cell_ids.size();
-  auto check_cell = [&](int cell) {
-    if (cell < 0 || static_cast<std::size_t>(cell) >= n_cells) {
-      throw std::runtime_error("cell_idx out of range in the input store's cell-gene counts");
+  const int threads = std::max(1, std::min(num_threads, std::max(n_row_groups, 1)));
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+  auto reader_of = [&](int worker) -> parquet::arrow::FileReader& {
+    auto& reader = readers[static_cast<std::size_t>(worker)];
+    if (!reader) {
+      auto input = arrow_unwrap(arrow::io::ReadableFile::Open(paths.counts_parquet), "Open input-store counts parquet");
+      parquet::arrow::FileReaderBuilder builder;
+      arrow_check(
+          builder.Open(input, parquet::default_reader_properties(), metadata),
+          "Open input-store counts parquet reader");
+      reader = arrow_unwrap(builder.Build(), "Build input-store counts parquet reader");
+      reader->set_use_threads(threads == 1);
     }
+    return *reader;
   };
 
+  // First pass: the entries of each cell, as runs of rows of one cell.
+  struct CellRuns {
+    std::vector<int> cell;
+    std::vector<std::int64_t> rows;
+    bool ascending = true;   // the cells of the row group do not decrease
+  };
   out.indptr.assign(n_cells + 1, 0);
-  for (int rg = 0; rg < n_row_groups; ++rg) {
-    std::shared_ptr<arrow::Table> table;
-    arrow_check(reader->ReadRowGroup(rg, {cell_col}, &table), "Read input-store counts row group");
-    for (const int cell : read_int32_column(table, "cell_idx")) {
-      check_cell(cell);
-      out.indptr[static_cast<std::size_t>(cell) + 1] += 1;
-    }
-  }
+  bool in_cell_order = true;
+  int last_cell = -1;
+  ordered_parallel<CellRuns>(
+      n_row_groups, threads,
+      [&](int worker, int rg) {
+        std::shared_ptr<arrow::Table> table;
+        arrow_check(reader_of(worker).ReadRowGroup(rg, {cell_col}, &table), "Read input-store counts row group");
+        CellRuns runs;
+        for (const int cell : read_int32_column(table, "cell_idx")) {
+          if (cell < 0 || static_cast<std::size_t>(cell) >= n_cells) {
+            throw std::runtime_error("cell_idx out of range in the input store's cell-gene counts");
+          }
+          if (!runs.cell.empty() && runs.cell.back() == cell) {
+            runs.rows.back() += 1;
+          } else {
+            if (!runs.cell.empty() && cell < runs.cell.back()) runs.ascending = false;
+            runs.cell.push_back(cell);
+            runs.rows.push_back(1);
+          }
+        }
+        return runs;
+      },
+      [&](int, CellRuns& runs) {
+        if (!runs.ascending || (!runs.cell.empty() && runs.cell.front() < last_cell)) in_cell_order = false;
+        if (!runs.cell.empty()) last_cell = runs.cell.back();
+        for (std::size_t r = 0; r < runs.cell.size(); ++r) {
+          out.indptr[static_cast<std::size_t>(runs.cell[r]) + 1] += runs.rows[r];
+        }
+      });
   for (std::size_t i = 1; i < out.indptr.size(); ++i) {
     out.indptr[i] += out.indptr[i - 1];
   }
   const std::size_t n_entries = static_cast<std::size_t>(out.indptr.back());
   out.indices.assign(n_entries, 0);
   out.values.assign(n_entries, 0.0);
+  if (in_cell_order) {
+    // Rows in the order of the cells: the entry of row r is entry r.
+    parallelize_on_demand(threads, n_row_groups, 1, [&](int worker, int first, int length) {
+      for (int rg = first; rg < first + length; ++rg) {
+        std::shared_ptr<arrow::Table> table;
+        arrow_check(
+            reader_of(worker).ReadRowGroup(rg, {gene_col, count_col}, &table),
+            "Read input-store counts row group");
+        const auto count_gene = read_int32_column(table, "gene_idx");
+        const auto count_value = read_int32_column(table, "count");
+        const std::size_t start = static_cast<std::size_t>(group_start[static_cast<std::size_t>(rg)]);
+        for (std::size_t i = 0; i < count_gene.size(); ++i) {
+          out.indices[start + i] = count_gene[i];
+          out.values[start + i] = static_cast<double>(count_value[i]);
+        }
+      }
+    });
+    return out;
+  }
   std::vector<std::int64_t> write_pos = out.indptr;
   for (int rg = 0; rg < n_row_groups; ++rg) {
     std::shared_ptr<arrow::Table> table;
     arrow_check(
-        reader->ReadRowGroup(rg, {cell_col, gene_col, count_col}, &table),
+        reader_of(0).ReadRowGroup(rg, {cell_col, gene_col, count_col}, &table),
         "Read input-store counts row group");
     const auto count_cell = read_int32_column(table, "cell_idx");
     const auto count_gene = read_int32_column(table, "gene_idx");
