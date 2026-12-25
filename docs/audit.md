@@ -382,6 +382,16 @@ accumulated as integers, so each sum is the one a sparse matrix of the same
 counts gives, on any number of threads. The number of entries is not limited
 to what a sparse matrix of R holds (2^31 - 1).
 
+Two conditions raise the memory needed while the counts of a run are read.
+The reading reserves address space for one and a half entries per molecule
+(12 bytes per molecule) and writes only the entries that exist, so a limit
+on the virtual memory of the process, as opposed to the memory in use, has
+to leave that room. And a run whose molecule table holds most cells in
+several separate stretches of rows (a table in no order of cells; the runs
+written by the package hold each cell together, or split only the cells on
+the border of a tile) is brought into the order of the cells with two copies
+of its entries held for the time of the reading.
+
 A sparse matrix is still built where a step needs one: the generative model
 (`audit$fit_generative()`), `plot_annotation_tree()`, and the count
 accessors (`fit$counts()`, `correction$counts()`). A correction that exists
@@ -390,6 +400,14 @@ generative model, is evaluated on that matrix, and so is every correction
 when the audit itself was built from a matrix; in R such a matrix is limited
 to 2^31 - 1 entries, and a request beyond that stops with an error that
 names the limit.
+
+The counts held in the core belong to the session. An audit written to a
+file keeps its tables and can evaluate corrections after it is read back: in
+Python the pickled audit carries its counts as a sparse matrix; in R an
+audit saved with `saveRDS()` carries the path of the run or the input store
+it was made from and reads the counts from there at its first use, so that
+run or store has to be in place (an audit that cannot find it, or finds
+other counts there, stops with an error that says so).
 
 ## Seed dependence of factorization and scoring
 
