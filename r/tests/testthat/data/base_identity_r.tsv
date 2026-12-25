@@ -1,6 +1,9 @@
 # Digests of the outputs of threads_test_base_outputs (helper-thread-identity.R) on one thread
 # written by make_base_identity.R with the build before the threads
-# (the molecules of the two corrected runs: the same tables, each written as one row group)
+# except the two entries runs/fit/corrected/own/molecules.parquet and runs/fit/corrected/voted/molecules.parquet:
+# these were recorded with the build that writes a corrected run shorter than one row group as one row group.
+# Their tables (rows, columns and values) equal those of the build before the threads; only the division of
+# the file into row groups differs, so the bytes of these two files are not those of that build.
 created_by	parquet-cpp-arrow version 19.0.1
 annotations/r6/cell_type/cell_labels.parquet	4b8073c3ae4792e4037a13938d7c265f
 input_store/cell_gene_counts.parquet	3ffe4a5b6c18acd7227a84c2e2e29073
