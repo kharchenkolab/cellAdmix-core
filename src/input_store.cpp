@@ -3995,8 +3995,11 @@ CellGeneCounts collect_store_cell_gene_counts(const std::string& store_dir) {
       if (count_gene[i] < 0 || static_cast<std::size_t>(count_gene[i]) >= n_genes) {
         throw std::runtime_error("gene_idx out of range in the input store's cell-gene counts");
       }
-      if (count_value[i] < 1) {
-        throw std::runtime_error("cell-by-gene counts must be whole numbers of molecules");
+      // A count of zero is kept as an entry of zero, as the accessor
+      // loads it. A count below zero has no place among numbers of
+      // molecules.
+      if (count_value[i] < 0) {
+        throw std::runtime_error("count below zero in the input store's cell-gene counts");
       }
       const std::int64_t pos = write_pos[static_cast<std::size_t>(count_cell[i])]++;
       out.gene[static_cast<std::size_t>(pos)] = count_gene[i];

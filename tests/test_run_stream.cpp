@@ -342,7 +342,7 @@ MembraneTestResult whole_table_membrane(const std::string& run, const CellTable&
 // an order other than that of the cell table (as a run written tile by tile
 // holds them).
 void shuffle_run_molecules(const std::filesystem::path& run_dir, unsigned int seed, int row_group_size,
-                           bool cell_blocks = false, bool split_some_cells = false) {
+                           bool cell_blocks = false, int split_parts = 1) {
   const auto path = (run_dir / "molecules.parquet").string();
   const auto table = read_parquet(path);
   std::vector<std::int64_t> order(static_cast<std::size_t>(table->num_rows()));
@@ -351,12 +351,13 @@ void shuffle_run_molecules(const std::filesystem::path& run_dir, unsigned int se
   std::shuffle(order.begin(), order.end(), rng);
   if (cell_blocks) {
     const auto cells = std::static_pointer_cast<arrow::Int32Array>(table->GetColumnByName("cell_idx")->chunk(0));
-    // With split_some_cells every tenth cell has the second half of its rows
-    // (by row number) in a block of its own, placed after all others.
+    // With split_parts above 1 every tenth cell has its rows (by row
+    // number) in that many blocks: the first in its place, each further one
+    // after all blocks before it.
     auto block_of = [&](std::int64_t row) {
       const std::int64_t cell = cells->Value(row);
       const std::int64_t key = (cell * 7919) % 104729;
-      return split_some_cells && cell % 10 == 3 && row % 2 == 1 ? key + 200000 : key;
+      return split_parts > 1 && cell % 10 == 3 ? key + 200000 * (row % split_parts) : key;
     };
     std::stable_sort(order.begin(), order.end(), [&](std::int64_t a, std::int64_t b) {
       return block_of(a) < block_of(b);
@@ -1548,7 +1549,11 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
   shuffle_run_molecules(blocks, 78U, 97, true);
   // ... and with a tenth of the cells split in two stretches, as tiles split them.
   const auto split = fresh_run_copy("celladmix_counts_split");
-  shuffle_run_molecules(split, 79U, 97, true, true);
+  shuffle_run_molecules(split, 79U, 97, true, 2);
+  // ... and with those cells in three stretches, in row groups small enough
+  // that stretches run over the boundary between two row groups.
+  const auto split3 = fresh_run_copy("celladmix_counts_split3");
+  shuffle_run_molecules(split3, 80U, 23, true, 3);
   {
     // The first three layouts are what they are meant to be.
     auto stretches_and_order = [](const std::string& run) {
@@ -1581,7 +1586,24 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     REQUIRE(in_two >= 5);
     REQUIRE(in_two * 4 < static_cast<int>(stretches_of.size()));
   }
-  for (const auto& dir : {ordered, shuffled, blocks, split}) {
+  {
+    // In the last layout a cell lies in three stretches of which one runs
+    // over the boundary between two row groups (of 23 rows).
+    const auto cells = load_run_data(split3.string()).transcripts.cell_index;
+    std::map<int, int> stretches_of;
+    std::map<int, bool> over_boundary;
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+      if (i == 0 || cells[i] != cells[i - 1]) stretches_of[cells[i]] += 1;
+      else if (i % 23 == 0) over_boundary[cells[i]] = true;
+    }
+    int in_three_over_boundary = 0;
+    for (const auto& [cell, n] : stretches_of) {
+      REQUIRE(n <= 3);
+      if (n == 3 && over_boundary[cell]) ++in_three_over_boundary;
+    }
+    REQUIRE(in_three_over_boundary >= 3);
+  }
+  for (const auto& dir : {ordered, shuffled, blocks, split, split3}) {
     const std::string run = dir.string();
     const auto want = table_counts(run);
     std::size_t n_entries = 0;
@@ -1682,7 +1704,102 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
     CellCountMatrix fractional = matrix;
     fractional.values[0] = 1.5;
     REQUIRE(thrown_message([&] { to_cell_gene_counts(fractional); }).find("whole numbers") != std::string::npos);
+    CellCountMatrix stray = matrix;
+    stray.indices[0] = static_cast<int>(matrix.genes.size());
+    REQUIRE(thrown_message([&] { to_cell_gene_counts(stray); }).find("gene index out of range") != std::string::npos);
+
+    // Unusual rows in the count file of a store. A count of zero is loaded
+    // by the accessor as an entry of zero, and the compact form holds the
+    // same entry; no sum changes. A gene index outside the genes and a
+    // count below zero are loaded by the accessor without a check (sums
+    // over such a matrix read outside it, or count molecules negatively):
+    // the compact form refuses both.
+    const auto rewrite_counts = [&](const std::string& name, int cell, int gene, int count) {
+      const auto copy = std::filesystem::temp_directory_path() / ("celladmix_counts_store_" + name);
+      std::filesystem::remove_all(copy);
+      std::filesystem::copy(store, copy, std::filesystem::copy_options::recursive);
+      const auto path = (copy / "cell_gene_counts.parquet").string();
+      const auto table = read_parquet(path);
+      std::vector<std::shared_ptr<arrow::Array>> arrays;
+      for (const std::string column : {"cell_idx", "gene_idx", "count"}) {
+        const auto& in = static_cast<const arrow::Int32Array&>(*table->GetColumnByName(column)->chunk(0));
+        arrow::Int32Builder b;
+        for (std::int64_t i = 0; i < in.length(); ++i) (void)b.Append(in.Value(i));
+        (void)b.Append(column == "cell_idx" ? cell : column == "gene_idx" ? gene : count);
+        arrays.push_back(b.Finish().ValueOrDie());
+      }
+      const auto changed = arrow::Table::Make(
+          arrow::schema({arrow::field("cell_idx", arrow::int32()), arrow::field("gene_idx", arrow::int32()),
+                         arrow::field("count", arrow::int32())}), arrays);
+      auto sink = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+      REQUIRE(parquet::arrow::WriteTable(*changed, arrow::default_memory_pool(), sink, 64).ok());
+      (void)sink->Close();
+      return copy;
+    };
+    const int n_genes = static_cast<int>(matrix.genes.size());
+    {
+      const auto with_zero = rewrite_counts("zero", 2, 1, 0);
+      const CellCountMatrix zero_matrix = load_input_store_counts(with_zero.string());
+      const CellGeneCounts zero_counts = collect_store_cell_gene_counts(with_zero.string());
+      REQUIRE(zero_matrix.values.size() == matrix.values.size() + 1);
+      REQUIRE(std::count(zero_matrix.values.begin(), zero_matrix.values.end(), 0.0) == 1);
+      REQUIRE(cell_row_pointer(zero_counts) == zero_matrix.indptr);
+      std::vector<std::int32_t> gene;
+      std::vector<double> value;
+      ordered_entries(zero_counts, gene, value);
+      REQUIRE(std::vector<int>(gene.begin(), gene.end()) == zero_matrix.indices);
+      REQUIRE(value == zero_matrix.values);
+      REQUIRE(cell_totals(zero_counts, 2) == totals);
+      std::vector<int> every_cell(counts.n_cells());
+      std::iota(every_cell.begin(), every_cell.end(), 0);
+      REQUIRE(gene_sums_over_cells(zero_counts, every_cell, 2) == gene_sums_over_cells(counts, every_cell, 2));
+      // (the conversion from the accessor's matrix keeps the entry of zero as well)
+      REQUIRE(to_cell_gene_counts(zero_matrix).count == zero_counts.count);
+      std::filesystem::remove_all(with_zero);
+    }
+    for (const int gene : {n_genes, n_genes + 3, -1}) {
+      const auto with_stray = rewrite_counts("stray_gene", 2, gene, 2);
+      REQUIRE(load_input_store_counts(with_stray.string()).indices.size() == matrix.indices.size() + 1);
+      REQUIRE(thrown_message([&] { collect_store_cell_gene_counts(with_stray.string()); })
+                  .find("gene_idx out of range") != std::string::npos);
+      std::filesystem::remove_all(with_stray);
+    }
+    {
+      const auto with_negative = rewrite_counts("negative", 2, 1, -2);
+      REQUIRE(load_input_store_counts(with_negative.string()).values.back() < 1e9);   // loaded
+      REQUIRE(thrown_message([&] { collect_store_cell_gene_counts(with_negative.string()); })
+                  .find("count below zero") != std::string::npos);
+      std::filesystem::remove_all(with_negative);
+    }
   }
+
+  // A run without molecules: no entries, every sum zero.
+  {
+    const auto empty = fresh_run_copy("celladmix_counts_empty");
+    {
+      const auto path = (empty / "molecules.parquet").string();
+      const auto table = read_parquet(path);
+      auto sink = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+      REQUIRE(parquet::arrow::WriteTable(*table->Slice(0, 0), arrow::default_memory_pool(), sink, 64).ok());
+      (void)sink->Close();
+    }
+    for (const int threads : {1, 3}) {
+      const CellGeneCounts none = collect_run_cell_gene_counts(empty.string(), threads);
+      REQUIRE(none.n_cells() == load_run_cells(empty.string()).cell_ids.size());
+      REQUIRE(none.n_cells() > 0);
+      REQUIRE(none.n_entries() == 0);
+      REQUIRE(none.begin == none.end);
+      REQUIRE(cell_row_pointer(none) == std::vector<std::int64_t>(none.n_cells() + 1, 0));
+      REQUIRE(cell_totals(none, threads) == std::vector<double>(none.n_cells(), 0.0));
+      REQUIRE(gene_sums_over_cells(none, {0, 1}, threads) == std::vector<double>(none.n_genes(), 0.0));
+      REQUIRE(gene_set_sums_by_cell(none, {0}, {0, 1}, threads) == std::vector<double>(2, 0.0));
+      const CellCountMatrix matrix = collect_run_counts(empty.string(), {}, threads);
+      REQUIRE(matrix.indices.empty());
+      REQUIRE(matrix.indptr == std::vector<std::int64_t>(none.n_cells() + 1, 0));
+    }
+    std::filesystem::remove_all(empty);
+  }
+  std::filesystem::remove_all(split3);
   std::filesystem::remove_all(ordered);
   std::filesystem::remove_all(shuffled);
   std::filesystem::remove_all(blocks);

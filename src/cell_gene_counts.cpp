@@ -48,9 +48,13 @@ CellGeneCounts to_cell_gene_counts(const CellCountMatrix& counts) {
   out.count.reserve(counts.values.size());
   for (std::size_t i = 0; i < counts.indices.size(); ++i) {
     const double value = counts.values[i];
-    if (!(value >= 1.0) || value > static_cast<double>(std::numeric_limits<std::uint32_t>::max()) ||
+    // (an entry of zero is kept as it is)
+    if (!(value >= 0.0) || value > static_cast<double>(std::numeric_limits<std::uint32_t>::max()) ||
         value != std::floor(value)) {
       throw std::runtime_error("cell-by-gene counts must be whole numbers of molecules");
+    }
+    if (counts.indices[i] < 0 || static_cast<std::size_t>(counts.indices[i]) >= out.genes.size()) {
+      throw std::runtime_error("gene index out of range in the count matrix");
     }
     out.gene.push_back(static_cast<std::int32_t>(counts.indices[i]));
     out.count.push_back(static_cast<std::uint32_t>(value));
