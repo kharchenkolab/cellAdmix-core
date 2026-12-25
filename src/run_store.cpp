@@ -19,6 +19,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -4019,6 +4020,22 @@ std::string run_removal_file_path(const std::string& run_path_or_dir) {
   return (resolve_run_dir(run_path_or_dir) / kRunRemovalFileName).string();
 }
 
+std::string removal_file_error_reason(const std::exception_ptr& error, int num_threads) {
+  std::string what = "unknown error";
+  try {
+    if (error) std::rethrow_exception(error);
+  } catch (const std::bad_alloc&) {
+    return std::string(kRemovalFileErrorPrefix) + "memory ran out (std::bad_alloc) while the states were read on " +
+           std::to_string(std::max(num_threads, 1)) +
+           " threads; the file can be written later with write_correction_removal_file, on fewer threads or "
+           "with more memory";
+  } catch (const std::exception& e) {
+    what = e.what();
+  } catch (...) {
+  }
+  return std::string(kRemovalFileErrorPrefix) + what;
+}
+
 RunRemovalFileOutcome write_run_removal_file(
     const std::string& corrected_run_path_or_dir,
     bool write,
@@ -4057,16 +4074,14 @@ RunRemovalFileOutcome write_run_removal_file(
         outcome.path = file;
       }
     }
-  } catch (const std::exception& error) {
-    remove_file();
-    outcome = RunRemovalFileOutcome{};
-    outcome.reason = error.what();
   } catch (...) {
     remove_file();
     outcome = RunRemovalFileOutcome{};
-    outcome.reason = "unknown error";
+    outcome.reason = removal_file_error_reason(std::current_exception(), std::max(num_threads, 1));
+    std::cerr << "[WARNING] No removal file was written for corrected run " << corrected_run_path_or_dir
+              << " (the corrected run itself is complete): " << outcome.reason << std::endl;
   }
-  if (outcome.reason.empty() && !outcome.written) outcome.reason = "unknown error";
+  if (outcome.reason.empty() && !outcome.written) outcome.reason = std::string(kRemovalFileErrorPrefix) + "unknown error";
 
   // The outcome in run.json; a file the manifest cannot record is removed.
   try {

@@ -790,8 +790,6 @@ CellAdmixCollectionScore <- R6::R6Class(
         }
       }
       min_votes <- max(1L, as.integer(ceiling(vote * length(members))))
-      # The vote in each sample is an independent single-threaded job; the
-      # samples are processed concurrently within the thread budget.
       # The rule rows applied in a sample: all of them, or only those whose
       # program the sample's own restarts carry.
       in_sample <- function(sample) {
@@ -806,7 +804,7 @@ CellAdmixCollectionScore <- R6::R6Class(
       # processed concurrently within the thread budget, each on its share
       # of the threads.
       vote_workers <- .celladmix_parallel_workers(num_threads, 1L, length(samples))
-      threads_per_sample <- max(1L, as.integer(num_threads %||% 1L) %/% max(1L, as.integer(vote_workers)))
+      threads_per_sample <- max(1L, .celladmix_thread_budget(num_threads) %/% max(1L, as.integer(vote_workers)))
       corrected_runs <- .celladmix_run_jobs(samples, function(sample) {
         fit <- fits[[sample]]
         out_dir <- file.path(fit$run$paths$corrected_dir, name)
@@ -2262,16 +2260,20 @@ CellAdmixCollectionCleanupReport <- R6::R6Class(
   if (identical(.Platform$OS.type, "windows")) {
     return(1L)
   }
-  budget <- if (!is.null(num_threads)) {
-    as.integer(num_threads)
+  max(1L, min(as.integer(n_jobs), .celladmix_thread_budget(num_threads) %/% max(1L, as.integer(per_job))))
+}
+
+# The total number of threads of a collection step: num_threads (at least
+# one), or by default the CELLADMIX_NUM_THREADS environment variable, or else
+# every available core.
+.celladmix_thread_budget <- function(num_threads) {
+  budget <- if (!is.null(num_threads) && length(num_threads) && !is.na(num_threads[[1]])) {
+    as.integer(num_threads[[1]])
   } else {
     env <- suppressWarnings(as.integer(Sys.getenv("CELLADMIX_NUM_THREADS", NA_character_)))
     if (!is.na(env) && env > 0L) env else parallel::detectCores()
   }
-  if (is.na(budget) || budget < 1L) {
-    budget <- 1L
-  }
-  max(1L, min(as.integer(n_jobs), budget %/% max(1L, as.integer(per_job))))
+  if (is.na(budget) || budget < 1L) 1L else budget
 }
 
 # Run independent jobs, one per element of `items`, in forked worker

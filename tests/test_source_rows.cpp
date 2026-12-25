@@ -796,9 +796,48 @@ TEST_CASE("Every correction writes its removal file into the corrected run's dir
                                 rules_for({0, 1, 2}, {"A", "B", "C"}));
   REQUIRE_EQ(lost.n_removed, runs.n_removed);
   REQUIRE(!lost.manifest.removal_file_written);
+  REQUIRE(lost.manifest.removal_file_reason.rfind(kRemovalFileErrorPrefix, 0) == 0);
   REQUIRE(lost.manifest.removal_file_reason.find("was not found") != std::string::npos);
   REQUIRE(!fs::exists(lost_fit / "corrected" / "c1" / "correction_removal.parquet"));
   REQUIRE(!fs::exists(lost_fit / "corrected" / "c1" / "correction_removal.parquet.tmp"));
+
+  // A damaged record of the source rows: the correction succeeds, its
+  // reason starts with the prefix of errors, and a warning line says so.
+  const auto damaged_out = dir / "damaged_out";
+  fs::create_directories(damaged_out / "runs");
+  fs::copy(c.store, damaged_out / "input_store", fs::copy_options::recursive);
+  std::ofstream(damaged_out / "input_store" / "source_rows.parquet", std::ios::trunc) << "not a parquet file";
+  const auto damaged_fit = damaged_out / "runs" / "fit";
+  fs::copy(c.fit, damaged_fit, fs::copy_options::recursive);
+  edit_run_json(damaged_fit, [&](nlohmann::json& json) {
+    for (auto& entry : json["source"]["files"]) {
+      if (entry["role"] == "input_store_manifest") {
+        entry["path"] = (damaged_out / "input_store" / "store.json").string();
+      }
+    }
+  });
+  std::ostringstream warning_lines;
+  auto* standard_error = std::cerr.rdbuf(warning_lines.rdbuf());
+  auto damaged_rules = rules_for({0, 1, 2}, {"A", "B", "C"});
+  damaged_rules.num_threads = 3;
+  const auto damaged = correct_run(damaged_fit.string(), (damaged_fit / "corrected" / "c1").string(), damaged_rules);
+  std::cerr.rdbuf(standard_error);
+  REQUIRE_EQ(damaged.n_removed, runs.n_removed);
+  REQUIRE(!damaged.manifest.removal_file_written);
+  REQUIRE(damaged.manifest.removal_file_reason.rfind(kRemovalFileErrorPrefix, 0) == 0);
+  REQUIRE(recorded(damaged_fit / "corrected" / "c1").removal_file_reason == damaged.manifest.removal_file_reason);
+  REQUIRE(warning_lines.str().find("[WARNING] No removal file was written for corrected run") != std::string::npos);
+  REQUIRE(warning_lines.str().find(damaged.manifest.removal_file_reason) != std::string::npos);
+  REQUIRE(!fs::exists(damaged_fit / "corrected" / "c1" / "correction_removal.parquet"));
+  REQUIRE(!fs::exists(damaged_fit / "corrected" / "c1" / "correction_removal.parquet.tmp"));
+
+  // Memory exhaustion is stated with the number of threads.
+  const auto out_of_memory = removal_file_error_reason(std::make_exception_ptr(std::bad_alloc()), 7);
+  REQUIRE(out_of_memory.rfind(kRemovalFileErrorPrefix, 0) == 0);
+  REQUIRE(out_of_memory.find("memory ran out") != std::string::npos);
+  REQUIRE(out_of_memory.find("on 7 threads") != std::string::npos);
+  REQUIRE_EQ(removal_file_error_reason(std::make_exception_ptr(std::runtime_error("disk full")), 2),
+             std::string(kRemovalFileErrorPrefix) + "disk full");
 
   // A corrected run copied alone: its file answers with the same states.
   const auto alone = dir / "alone" / "c1";

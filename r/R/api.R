@@ -3273,9 +3273,12 @@ celladmix_plot_coherence_heatmap <- function(
 #'   (`correction_removal.parquet`) into `out_dir`; `FALSE` removes an
 #'   existing one.
 #' @param num_threads Threads that read the molecules for the votes and the
-#'   writing; the corrected run is the same on any number of them.
+#'   writing; by default (`NULL`) the package's default thread count, and at
+#'   least one. The corrected run is the same on any number of them.
 #'
-#' @return A `celladmix_correction_run` object.
+#' @return A `celladmix_correction_run` object. When an error stopped the
+#'   making of the removal file, a warning gives the reason recorded in
+#'   `removal_file_reason`.
 #' @keywords internal
 #' @noRd
 celladmix_correct <- function(
@@ -3289,10 +3292,15 @@ celladmix_correct <- function(
     min_votes = 1L,
     limit = NULL,
     removal_file = TRUE,
-    num_threads = 1L
+    num_threads = NULL
   ) {
   if (!inherits(run, "celladmix_run")) {
     stop("celladmix_correct() expects a celladmix_run")
+  }
+  num_threads <- if (is.null(num_threads) || !length(num_threads) || is.na(num_threads[[1]])) {
+    .celladmix_default_threads()
+  } else {
+    max(1L, as.integer(num_threads[[1]]))
   }
   stopifnot(is.data.frame(rules))
   cell_types <- .celladmix_normalize_cell_type_override(
@@ -3301,12 +3309,18 @@ celladmix_correct <- function(
     cell_id_col = cell_id_col
   )
   out_dir <- out_dir %||% file.path(run$paths$corrected_dir, paste0("corrected_", format(Sys.time(), "%Y%m%d_%H%M%S")))
-  .celladmix_make_run_object(
+  corrected <- .celladmix_make_run_object(
     .celladmix_correct_run(run$path, rules, out_dir = out_dir, cell_types = cell_types,
       rule_member = rule_member, min_votes = min_votes, limit = limit,
       removal_file = removal_file, num_threads = num_threads),
     class = "celladmix_correction_run"
   )
+  reason <- as.character(corrected$removal_file_reason %||% "")
+  if (length(reason) == 1L && startsWith(reason, .celladmix_removal_file_error_prefix())) {
+    warning("No removal file was written for corrected run ", basename(out_dir),
+      " (the corrected run itself is complete): ", reason, call. = FALSE)
+  }
+  corrected
 }
 
 #' Collect Correction Summary

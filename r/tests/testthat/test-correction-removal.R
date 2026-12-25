@@ -392,3 +392,63 @@ test_that("the R and Python batch scripts make the same correction and removal f
   expect_identical(from_r$state_digest, from_py$state_digest)
   expect_identical(from_r$correction_id, from_py$correction_id)
 })
+
+test_that("a correction takes the default thread count, and an error while making its removal file is recorded and warned", {
+  td <- tempfile("xenium_removal_error_mock_")
+  sim <- celladmix_simulate_nsclc(transcripts_per_cell = 40L, admixture_per_target_cell = 10L, seed = 7L)
+  write_mock_xenium_bundle(td, sim, include_cell_type = TRUE)
+  annotation <- data.frame(
+    cell_id = as.character(sim$cells$cell_id),
+    cell_type = as.character(sim$cells$cell_type),
+    stringsAsFactors = FALSE
+  )
+  root <- tempfile("celladmix_removal_error_out_")
+  ds <- cellAdmix(td, output_dir = root, annotation = annotation, annotation_name = "cell_type",
+    annotation_col = "cell_type", cell_id_col = "cell_id")
+  fit <- suppressMessages(ds$fit(annotation = "cell_type", run_id = "fit", overwrite = TRUE,
+    ncv_k = 8L, rank = 2L, graph_k = 4L, nmf_iterations = 40L,
+    nmf_train_max_rows = 40L, nmf_n_runs = 1L, seed = 7L))
+  rules <- data.frame(factor = 1L, target_cell_type = "fibroblast", stringsAsFactors = FALSE)
+  correct <- function(run, name, ...) {
+    cellAdmixCore:::celladmix_correct(run, rules, out_dir = file.path(run$paths$corrected_dir, name),
+      annotation = annotation, annotation_col = "cell_type", ...)
+  }
+
+  # NULL, zero and negative thread counts: the default, or one thread; the
+  # corrected run is the same.
+  one <- correct(fit$run, "threads_one", num_threads = 1L)
+  want <- unname(tools::md5sum(file.path(one$path, "molecules.parquet")))
+  for (label in c("null", "zero", "negative", "many")) {
+    threads <- switch(label, null = NULL, zero = 0L, negative = -3L, many = 64L)
+    got <- correct(fit$run, paste0("threads_", label), num_threads = threads)
+    expect_identical(got$n_removed, one$n_removed)
+    expect_identical(unname(tools::md5sum(file.path(got$path, "molecules.parquet"))), want, info = label)
+  }
+
+  # A store whose record of the source rows is damaged: the correction is
+  # written, the removal file is not, and the reason and a warning say why.
+  damaged <- file.path(tempfile("celladmix_removal_damaged_"))
+  dir.create(file.path(damaged, "runs"), recursive = TRUE)
+  file.copy(file.path(root, "input_store"), damaged, recursive = TRUE)
+  writeLines("not a parquet file", file.path(damaged, "input_store", "source_rows.parquet"))
+  file.copy(fit$run$path, file.path(damaged, "runs"), recursive = TRUE)
+  fit_copy <- file.path(damaged, "runs", basename(fit$run$path))
+  manifest <- jsonlite::read_json(file.path(fit_copy, "run.json"))
+  for (i in seq_along(manifest$source$files)) {
+    if (identical(manifest$source$files[[i]]$role, "input_store_manifest")) {
+      manifest$source$files[[i]]$path <- file.path(damaged, "input_store", "store.json")
+    }
+  }
+  jsonlite::write_json(manifest, file.path(fit_copy, "run.json"), auto_unbox = TRUE, digits = NA,
+    null = "null", pretty = TRUE)
+  run_copy <- celladmix_read_run(fit_copy)
+  expect_warning(corrected <- correct(run_copy, "c", num_threads = 2L),
+    "No removal file was written for corrected run c")
+  prefix <- cellAdmixCore:::.celladmix_removal_file_error_prefix()
+  expect_identical(prefix, "error while making the removal file: ")
+  expect_true(startsWith(corrected$removal_file_reason, prefix))
+  expect_false(isTRUE(corrected$removal_file_written))
+  expect_gt(corrected$n_removed, 0)
+  expect_false(file.exists(file.path(corrected$path, "correction_removal.parquet")))
+  unlink(c(td, root, damaged), recursive = TRUE)
+})

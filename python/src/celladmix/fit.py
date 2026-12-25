@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -364,21 +365,26 @@ class CellAdmixFit:
             raise ValueError("rules table is empty")
         manifest = self._correct_run(rules, name=name, rule_members=rule_members, min_votes=min_votes,
                                      limit=limit, limit_scale=limit_scale, limit_seed=limit_seed,
-                                     removal_file=removal_file,
-                                     num_threads=int(getattr(self.dataset, "num_threads", 1) or 1))
+                                     removal_file=removal_file)
         return self._make_correction(name, manifest, rules)
 
     def _correct_run(self, rules: pd.DataFrame, *, name: str, rule_members=None,
                      min_votes: int = 1, limit=None, limit_scale: float = 1.0,
                      limit_seed: int = 0, removal_file: bool = True,
-                     num_threads: int = 1) -> dict:
+                     num_threads: Optional[int] = None) -> dict:
         """Write the corrected run and return its manifest; an empty rule
         table writes the run unchanged. ``limit`` caps the removal and
         ``removal_file`` writes the run's removal file as in
-        :meth:`correct`. The molecules are read on ``num_threads`` threads;
-        the corrected run is the same on any number of them."""
+        :meth:`correct`. The molecules are read on ``num_threads`` threads
+        (by default the dataset's thread count; at least one); the corrected
+        run is the same on any number of them. When an error stopped the
+        making of the removal file, a warning gives the recorded reason."""
+        if num_threads is None:
+            from .dataset import _default_threads
+
+            num_threads = getattr(self.dataset, "num_threads", None) or _default_threads()
         cell_ids, labels = annotation_vectors(self.dataset.annotation)
-        return _core.correct_run(
+        manifest = _core.correct_run(
             str(self.run_path),
             str(self.run_path / "corrected" / name),
             factors=rules["factor"].astype(int).tolist(),
@@ -395,6 +401,13 @@ class CellAdmixFit:
             removal_file=bool(removal_file),
             num_threads=max(1, int(num_threads)),
         )
+        reason = str(manifest.get("removal_file_reason") or "")
+        if reason.startswith(_core.removal_file_error_prefix):
+            import warnings
+
+            warnings.warn(f"No removal file was written for corrected run {name} (the corrected run "
+                          f"itself is complete): {reason}", stacklevel=3)
+        return manifest
 
     def _make_correction(self, name: str, manifest: dict, rules: pd.DataFrame):
         """Wrap a written corrected run, warning when a cell type was emptied."""

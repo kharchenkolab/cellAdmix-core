@@ -276,8 +276,13 @@ The corrected run's `run.json` records the outcome in `removal_file_written`
 (`true` or `false`) and `removal_file_reason`: empty when the file was
 written, otherwise the reason (`"not requested"` when the correction was
 asked not to write it, a statement that the store does not record the rows
-of its source file, or the error that stopped the writing). A `run.json`
-without these fields reads as not written, with an empty reason.
+of its source file, or, when an error stopped the writing, the words
+`error while making the removal file:` followed by the error; when memory
+ran out, the statement names the number of threads the states were read
+on). An error is also reported as it happens: a line starting with
+`[WARNING]` on the standard error, and a warning of the R or Python
+correction. A `run.json` without these fields reads as not written, with
+an empty reason.
 
 Given the directory of a corrected run and none of the options
 `parent_run`, `input_store` and `source_file`, `read_correction_source_rows`

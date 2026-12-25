@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <string>
 #include <vector>
@@ -477,11 +478,20 @@ struct RunRemovalFileOutcome {
 // Nothing throws: when write is false, the fit run or the store cannot be
 // found, the store does not record its rows, or a step fails, no file (and
 // no temporary file) is left, an existing file of that name included, and
-// the reason is returned.
+// the reason is returned. When an error stops the making of the file, the
+// reason is removal_file_error_reason() of that error and a line starting
+// with "[WARNING]" on the standard error repeats it.
 RunRemovalFileOutcome write_run_removal_file(
     const std::string& corrected_run_path_or_dir,
     bool write = true,
     int num_threads = 1);
+
+// The reason recorded when an error stopped the making of a removal file:
+// kRemovalFileErrorPrefix followed by the error's message; when memory ran
+// out (std::bad_alloc, in any of the num_threads threads), a statement that
+// names the number of threads.
+inline constexpr const char* kRemovalFileErrorPrefix = "error while making the removal file: ";
+std::string removal_file_error_reason(const std::exception_ptr& error, int num_threads);
 
 // --- Positions of factor molecules within their cells ---
 

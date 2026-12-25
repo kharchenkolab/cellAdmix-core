@@ -5999,6 +5999,12 @@ extern "C" SEXP _cellAdmixCore_celladmix_write_cell_labels(
   return R_NilValue;
 }
 
+// The start of removal_file_reason when an error stopped the making of a
+// corrected run's removal file.
+extern "C" SEXP _cellAdmixCore_celladmix_removal_file_error_prefix() {
+  return wrap(std::string(celladmix::kRemovalFileErrorPrefix));
+}
+
 extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     SEXP path_sexp,
     SEXP rules_sexp,

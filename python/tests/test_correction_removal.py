@@ -273,6 +273,45 @@ class CorrectionRemovalTests(unittest.TestCase):
         self.assertIn("does not record the rows", result["removal_file_reason"])
         self.assertFalse((fit_copy / "corrected" / "c" / "correction_removal.parquet").exists())
 
+    def test_an_error_while_making_the_removal_file_is_recorded_and_warned(self):
+        from celladmix import _core
+        from celladmix.fit import CellAdmixFit
+
+        # A store whose record of the source rows is damaged: the correction
+        # is written, the file is not, and the reason and a warning say why.
+        root = Path(self.tmp.name) / "damaged_out"
+        store = root / "input_store"
+        shutil.copytree(self.ds.store_dir, store)
+        (store / "source_rows.parquet").write_bytes(b"not a parquet file")
+        fit_copy = root / "runs" / "fit"
+        shutil.copytree(self.fit.run_path, fit_copy)
+        run_json = json.loads((fit_copy / "run.json").read_text())
+        for entry in run_json["source"]["files"]:
+            if entry["role"] == "input_store_manifest":
+                entry["path"] = str(store / "store.json")
+        (fit_copy / "run.json").write_text(json.dumps(run_json, indent=2))
+        damaged = CellAdmixFit(self.ds, str(fit_copy), _core.read_run_manifest(str(fit_copy)))
+        rules = pd.DataFrame({"factor": [1], "target_cell_type": ["B"]})
+        with self.assertWarnsRegex(UserWarning, "No removal file was written for corrected run c"):
+            corrected = damaged.correct(rules, name="c")
+        reason = corrected.manifest["removal_file_reason"]
+        self.assertTrue(reason.startswith(_core.removal_file_error_prefix))
+        self.assertTrue(reason.startswith("error while making the removal file: "))
+        self.assertEqual(_core.read_run_manifest(str(corrected.run_path))["removal_file_reason"], reason)
+        self.assertFalse(corrected.manifest["removal_file_written"])
+        self.assertGreater(int(corrected.manifest["n_removed"]), 0)
+        self.assertFalse((fit_copy / "corrected" / "c" / "correction_removal.parquet").exists())
+
+    def test_the_correction_takes_the_default_thread_count_when_none_is_given(self):
+        rules = pd.DataFrame({"factor": [1], "target_cell_type": ["B"]})
+        one = self.fit._correct_run(rules, name="threads_one", num_threads=1)
+        want = (self.fit.run_path / "corrected" / "threads_one" / "molecules.parquet").read_bytes()
+        for label, threads in (("none", None), ("zero", 0), ("negative", -3), ("many", 64)):
+            got = self.fit._correct_run(rules, name=f"threads_{label}", num_threads=threads)
+            self.assertEqual(got["n_removed"], one["n_removed"])
+            self.assertEqual(
+                (self.fit.run_path / "corrected" / f"threads_{label}" / "molecules.parquet").read_bytes(), want)
+
     def test_a_corrected_run_copied_alone_reads_its_file(self):
         from celladmix import read_correction_source_rows
 

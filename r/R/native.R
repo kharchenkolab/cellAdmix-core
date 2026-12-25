@@ -683,6 +683,10 @@
   )
 }
 
+.celladmix_removal_file_error_prefix <- function() {
+  .Call("_cellAdmixCore_celladmix_removal_file_error_prefix", PACKAGE = "cellAdmixCore")
+}
+
 .celladmix_correct_run <- function(path, rules, out_dir, cell_types = NULL,
                                    rule_member = NULL, min_votes = 1L,
                                    limit = NULL, removal_file = TRUE, num_threads = 1L) {

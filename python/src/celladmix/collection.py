@@ -637,7 +637,7 @@ class CellAdmixCollectionScore:
         # processed concurrently within the thread budget, each on its share
         # of the threads.
         workers = _parallel_workers(num_threads, 1, len(samples))
-        threads_per_sample = max(1, int(num_threads or 1) // max(1, int(workers)))
+        threads_per_sample = max(1, _thread_budget(num_threads) // max(1, int(workers)))
 
         def vote_in_sample(s):
             applied = in_sample(s)
@@ -2013,29 +2013,34 @@ def _run_jobs(fn, items, workers: int) -> list:
         _FORKED_JOB = None
 
 
+def _thread_budget(num_threads: Optional[int]) -> int:
+    """The total number of threads of a collection step: ``num_threads``
+    (at least one), or by default the ``CELLADMIX_NUM_THREADS`` environment
+    variable, or else every available core."""
+    import os
+
+    if num_threads is not None:
+        return max(1, int(num_threads))
+    env = os.environ.get("CELLADMIX_NUM_THREADS", "")
+    budget = int(env) if env.strip().isdigit() and int(env) > 0 else 0
+    if budget < 1:
+        try:
+            budget = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            budget = os.cpu_count() or 1
+    return max(1, budget)
+
+
 def _parallel_workers(num_threads: Optional[int], per_job: int, n_jobs: int) -> int:
     """Number of concurrent worker processes for independent jobs that each
-    use ``per_job`` threads, within a total thread budget: ``num_threads``, or
-    by default the ``CELLADMIX_NUM_THREADS`` environment variable, or else
-    every available core. Jobs run sequentially on Windows, which cannot
+    use ``per_job`` threads, within the thread budget of ``num_threads`` (see
+    :func:`_thread_budget`). Jobs run sequentially on Windows, which cannot
     fork."""
-    import os
     import sys
 
     if sys.platform.startswith("win"):
         return 1
-    if num_threads is not None:
-        budget = int(num_threads)
-    else:
-        env = os.environ.get("CELLADMIX_NUM_THREADS", "")
-        budget = int(env) if env.strip().isdigit() and int(env) > 0 else 0
-        if budget < 1:
-            try:
-                budget = len(os.sched_getaffinity(0))
-            except (AttributeError, OSError):
-                budget = os.cpu_count() or 1
-    budget = max(1, budget)
-    return max(1, min(n_jobs, budget // max(1, per_job)))
+    return max(1, min(n_jobs, _thread_budget(num_threads) // max(1, per_job)))
 
 
 def _rules_in_sample(rules: pd.DataFrame, member, carried) -> dict:

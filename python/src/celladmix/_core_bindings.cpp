@@ -1665,6 +1665,10 @@ PYBIND11_MODULE(_core, m) {
       py::arg("verbose") = false,
       py::arg("ensemble_member") = -1);
 
+  // The start of removal_file_reason when an error stopped the making of a
+  // corrected run's removal file.
+  m.attr("removal_file_error_prefix") = std::string(celladmix::kRemovalFileErrorPrefix);
+
   m.def(
       "correct_run",
       [](const std::string& run_path,
