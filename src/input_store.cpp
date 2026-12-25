@@ -2280,6 +2280,19 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
     ParsedGroup group;
     group.rows = group_first_row[static_cast<std::size_t>(rg) + 1] - group_first_row[static_cast<std::size_t>(rg)];
     group.kept.assign(static_cast<std::size_t>(group.rows), false);
+    {
+      // room for every row: most rows are kept, and growing the columns
+      // step by step costs more than the room
+      const auto rows = static_cast<std::size_t>(group.rows);
+      group.cell.reserve(rows);
+      group.gene.reserve(rows);
+      group.x.reserve(rows);
+      group.y.reserve(rows);
+      group.z.reserve(rows);
+      if (qv_col.has_value()) group.qv.reserve(rows);
+      if (overlaps_col.has_value()) group.overlaps_nucleus.reserve(rows);
+      if (nucleus_distance_col.has_value()) group.nucleus_distance.reserve(rows);
+    }
     std::unordered_map<std::string, std::int32_t> cell_lookup;
     std::unordered_map<std::string, std::int32_t> gene_lookup;
     std::unordered_map<std::string, std::int32_t> crop_lookup;
