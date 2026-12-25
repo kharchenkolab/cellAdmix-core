@@ -4328,7 +4328,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_store_run(
     SEXP verbose_sexp,
     SEXP nmf_fixed_h_sexp,
     SEXP nmf_fixed_h_genes_sexp,
-    SEXP nmf_fixed_h_members_sexp) {
+    SEXP nmf_fixed_h_members_sexp,
+    SEXP molecule_block_rows_sexp) {
   try {
     const auto fit_start = std::chrono::steady_clock::now();
     auto stage_start = fit_start;
@@ -4384,6 +4385,12 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_store_run(
     celladmix::RunStorageOptions storage_options;
     storage_options.tile_size = as<double>(tile_size_sexp);
     storage_options.parquet_row_group_size = as<int>(row_group_size_sexp);
+    // Molecules per block of the molecule pass (NULL: the default); a row
+    // group of molecules.parquet ends with each block, and the values of the
+    // run do not depend on it. Tests use small blocks to have several.
+    if (!Rf_isNull(molecule_block_rows_sexp) && Rf_asReal(molecule_block_rows_sexp) > 0) {
+      storage_options.molecule_block_rows = static_cast<std::int64_t>(Rf_asReal(molecule_block_rows_sexp));
+    }
 
     const auto store_manifest = celladmix::read_input_store_manifest(store_dir);
     if (!store_manifest.has_molecule_rows || !store_manifest.has_cell_offsets) {

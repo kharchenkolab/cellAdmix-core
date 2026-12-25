@@ -293,7 +293,8 @@
     verbose = FALSE,
     nmf_fixed_h = NULL,
     nmf_fixed_h_genes = NULL,
-    nmf_fixed_h_members = NULL
+    nmf_fixed_h_members = NULL,
+    molecule_block_rows = NULL
   ) {
   .Call(
     "_cellAdmixCore_celladmix_fit_store_run",
@@ -324,6 +325,7 @@
     if (is.null(nmf_fixed_h)) NULL else as.matrix(nmf_fixed_h),
     if (is.null(nmf_fixed_h_genes)) NULL else as.character(nmf_fixed_h_genes),
     if (is.null(nmf_fixed_h_members)) NULL else lapply(nmf_fixed_h_members, as.matrix),
+    if (is.null(molecule_block_rows)) NULL else as.numeric(molecule_block_rows[[1]]),
     PACKAGE = "cellAdmixCore"
   )
 }

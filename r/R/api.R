@@ -1048,7 +1048,7 @@ celladmix_cluster_cells <- function(
     nmf_min_molecules = 10L, num_threads = 1L,
     tile_size = 100, parquet_row_group_size = 65536L, report_ncv_umap = FALSE,
     seed = 1L, verbose = FALSE, annotation_hash = NULL, nmf_fixed_h = NULL,
-    nmf_fixed_h_members = NULL) {
+    nmf_fixed_h_members = NULL, molecule_block_rows = NULL) {
   if (!inherits(prep, "celladmix_prep")) {
     stop(".celladmix_fit_prep() expects a celladmix_prep object")
   }
@@ -1110,7 +1110,8 @@ celladmix_cluster_cells <- function(
       verbose = verbose,
       nmf_fixed_h = nmf_fixed_h,
       nmf_fixed_h_genes = if (is.null(nmf_fixed_h)) NULL else colnames(nmf_fixed_h),
-      nmf_fixed_h_members = nmf_fixed_h_members
+      nmf_fixed_h_members = nmf_fixed_h_members,
+      molecule_block_rows = molecule_block_rows
     ),
     class = "celladmix_run"
   )
@@ -1180,6 +1181,11 @@ celladmix_cluster_cells <- function(
 #' @param tile_size Tile size stored in run metadata for downstream tiled access.
 #' @param parquet_row_group_size Target Parquet row-group size for persisted run
 #'   outputs.
+#' @param molecule_block_rows Molecules per block of the pass that labels all
+#'   molecules (`NULL`: 524,288). Blocks hold whole cells and are processed
+#'   side by side on the threads; a row group of the run's `molecules.parquet`
+#'   ends with each block, and the values the run holds do not depend on the
+#'   block size. Tests use small blocks to have several.
 #' @param report_ncv_umap Logical; if `TRUE`, build the developer-only NCV UMAP
 #'   report sidecar during the fit. Leave `FALSE` for lean production runs and
 #'   call `celladmix_report_data()` later when notebook/report data is needed.
@@ -1208,7 +1214,7 @@ celladmix_fit <- function(
     nmf_train_max_rows = 10000L, nmf_min_molecules = 10L, num_threads = 1L,
     tile_size = 100, parquet_row_group_size = 65536L, report_ncv_umap = FALSE, seed = 1L,
     verbose = FALSE, annotation_hash = NULL, nmf_fixed_h = NULL,
-    nmf_fixed_h_members = NULL) {
+    nmf_fixed_h_members = NULL, molecule_block_rows = NULL) {
   nmf_init <- match.arg(nmf_init)
   nmf_variant <- match.arg(nmf_variant)
   molecule_scoring <- match.arg(molecule_scoring)
@@ -1223,7 +1229,7 @@ celladmix_fit <- function(
     parquet_row_group_size = parquet_row_group_size, report_ncv_umap = report_ncv_umap,
     annotation_hash = annotation_hash,
     seed = seed, verbose = verbose, nmf_fixed_h = nmf_fixed_h,
-    nmf_fixed_h_members = nmf_fixed_h_members)
+    nmf_fixed_h_members = nmf_fixed_h_members, molecule_block_rows = molecule_block_rows)
 }
 
 #' Read a Persisted cellAdmix Run

@@ -723,7 +723,9 @@ PYBIND11_MODULE(_core, m) {
          bool verbose,
          const std::vector<double>& nmf_fixed_h,
          const std::vector<std::string>& nmf_fixed_h_genes,
-         const std::vector<double>& nmf_fixed_h_members) {
+         const std::vector<double>& nmf_fixed_h_members,
+         int parquet_row_group_size,
+         std::int64_t molecule_block_rows) {
         celladmix::BasicPipelineOptions pipeline_options;
         pipeline_options.ncv_k = ncv_k;
         pipeline_options.rank = rank;
@@ -744,6 +746,11 @@ PYBIND11_MODULE(_core, m) {
         pipeline_options.annotation_hash = annotation_hash;
 
         celladmix::RunStorageOptions storage_options;
+        storage_options.parquet_row_group_size = parquet_row_group_size;
+        // Molecules per block of the molecule pass (0: the default); a row
+        // group of molecules.parquet ends with each block, and the values of
+        // the run do not depend on it. Tests use small blocks to have several.
+        if (molecule_block_rows > 0) storage_options.molecule_block_rows = molecule_block_rows;
         const auto store_manifest = celladmix::read_input_store_manifest(store_dir);
         const auto source = source_from_store_manifest(store_dir, store_manifest);
         const auto counts = celladmix::load_input_store_counts(store_dir, std::max(1, num_threads));
@@ -821,7 +828,9 @@ PYBIND11_MODULE(_core, m) {
       py::arg("verbose") = false,
       py::arg("nmf_fixed_h") = std::vector<double>{},
       py::arg("nmf_fixed_h_genes") = std::vector<std::string>{},
-      py::arg("nmf_fixed_h_members") = std::vector<double>{});
+      py::arg("nmf_fixed_h_members") = std::vector<double>{},
+      py::arg("parquet_row_group_size") = 65536,
+      py::arg("molecule_block_rows") = 0);
 
   m.def(
       "ensemble_h",

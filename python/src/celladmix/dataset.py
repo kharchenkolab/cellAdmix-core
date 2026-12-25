@@ -478,6 +478,13 @@ class CellAdmix:
         ``nmf_fixed_h_members`` (a list of frames of the same shape) becomes
         the run's ensemble member pool. Multi-sample consensus fits use this
         step; see :class:`celladmix.CellAdmixCollection`.
+
+        ``parquet_row_group_size`` (65,536) sets the row groups of the run's
+        Parquet files and ``molecule_block_rows`` (524,288) the molecules per
+        block of the pass that labels all molecules (blocks of whole cells,
+        processed side by side on the threads; a row group of the run's
+        ``molecules.parquet`` ends with each block). Neither changes the
+        values the run holds.
         """
         self.ensure_store(force=False)
         threads = int(num_threads or self.num_threads)
