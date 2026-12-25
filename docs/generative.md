@@ -778,12 +778,11 @@ the number of entries is not limited to what a sparse matrix of R holds
   each gene per cell outside and inside the nuclei, 8 bytes per tallied
   entry (the entries of the two compartments together number about 1.1
   times the count entries on a whole-transcriptome panel), and the
-  molecules per
-  type, factor and gene (types x factors x genes values). No structure per
-  molecule is held. The tallies are released before the rounds, unless the
-  source profiles are rebuilt from kept counts
-  (`profile_update = "kept_counts"`), which keeps them and one more value
-  per entry;
+  molecules per type, factor and gene (types x factors x genes values).
+  No structure per molecule is held. The tallies are released before the
+  removals are allocated, unless the source profiles are rebuilt from kept
+  counts (`profile_update = "kept_counts"`), which keeps them and one more
+  value per entry;
 - for the target type being fitted, one rate per entry of its cells
   (8 bytes per entry of the largest type), the coefficients of its cells
   (a few values per cell and program or source), and the sums over genes
@@ -793,10 +792,20 @@ the number of entries is not limited to what a sparse matrix of R holds
   of the nearest cell of every type), per pair and gene, and the per-cell
   outputs.
 
-The peak of a fit is therefore close to 24 bytes per count entry (the
-counts, which the audit already holds, and the two removals) plus the
-larger of the tallies and the largest type's rates. The memory does not
-depend on the number of molecules.
+The peak of a fit is therefore the memory of the audit (its counts and
+tables, 11 to 14 bytes per entry) plus 16 bytes per entry for the two
+removals, 8 bytes per entry of the largest target type, and tables of a
+few hundred megabytes: about 30 bytes per count entry and 8 per entry of
+the largest type. It does not depend on the number of molecules or on the
+number of threads. On a region of a whole-transcriptome kidney section
+(150 million molecules, 99 million entries, 63,504 cells of 21 types, 95
+fitted pairs) the audit takes 1.3 GB and the fit peaks at 3.4 GB in
+Python and 3.2 GB in R. By the same count a section of 0.68 billion
+entries in 0.7 million cells needs about 21 GB, and a section of 1.5
+billion entries about 50 GB. While the molecule table is tallied the fit
+reserves address space for 16 bytes per entry and writes only the entries
+that exist, so a limit on the virtual memory of the process has to leave
+that room.
 
 The audit built from a sparse matrix (not from a fit or a dataset) is
 fitted from the arrays of that matrix in place, and its removals are held
@@ -804,15 +813,18 @@ in the core in the same way.
 
 The steps that follow a fit differ in what they hold. `model$correct()`
 builds nothing: the correction holds the model, and the corrected count
-of an entry is its count less its removal wherever it is read.
+of an entry is its count less its removal wherever it is read (on the
+region above the correction takes a second and no memory beyond the
+fit's 3 GB).
 `cell_summary()`, the tables of the model, `retain_responses()` and
 `correction$write_counts()` work from the counts and the removals in the
 core. A sparse matrix is built where a step works on one:
 `correction$counts()` builds the matrix of corrected counts at each call
 (12 bytes per entry) and does not keep it; `evaluate()` of a count-level
 correction builds that matrix and its form by gene for the time of the
-evaluation, and sums the fractional counts with the matrix expressions of
-each language; the outputs as AnnData or SingleCellExperiment objects
+evaluation (24 bytes per entry; 5.6 to 5.8 GB at its peak on the region),
+and sums the fractional counts with the matrix expressions of each
+language; the outputs as AnnData or SingleCellExperiment objects
 build the matrices they hold; and the comparison of removals between
 samples builds the removal as a matrix for the time of the call.
 `realize()` reads the run by row groups and the counts and the removal in

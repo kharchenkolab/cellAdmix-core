@@ -63,8 +63,8 @@ class GenerativeCollectionTests(unittest.TestCase):
         self.assertGreater(float(b["tv_before"]), 0.0)
 
     def test_the_fits_and_tables_of_the_collection_leave_no_count_matrix(self):
-        self.model.pairs()
-        self.model.induced()
+        self.assertGreater(len(self.model.pairs), 0)
+        self.model.induced
         self.model.cell_summary()
         self.model.decision_support()
         self.model.removed_shares(min_molecules=10)
