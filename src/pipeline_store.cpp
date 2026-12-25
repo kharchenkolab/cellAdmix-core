@@ -1108,12 +1108,15 @@ class MoleculeParquetWriter {
         "Open molecule parquet writer");
   }
 
-  void write_block(
+  // The rows of one block as a table of the file's columns. Reads nothing
+  // of the writer but its columns, so several threads may build tables at a
+  // time; write_table writes them in the order of the blocks.
+  std::shared_ptr<arrow::Table> make_table(
       const InputStoreMoleculeBlock& block,
       const std::vector<int>& labels,
       const std::vector<double>& margin,
       const std::unordered_map<std::string, int>& crop_lookup,
-      double tile_size) {
+      double tile_size) const {
     if (labels.size() != block.size() || margin.size() != block.size()) {
       throw std::runtime_error("block labels/margins must match molecule block size");
     }
@@ -1152,8 +1155,11 @@ class MoleculeParquetWriter {
     if (has_qv_) arrays.push_back(build_double_array(block.qv));
     if (has_overlaps_nucleus_) arrays.push_back(build_int32_array(block.overlaps_nucleus));
     if (has_nucleus_distance_) arrays.push_back(build_double_array(block.nucleus_distance));
-    const auto table = arrow::Table::Make(schema_, arrays);
-    arrow_check(writer_->WriteTable(*table, row_group_size_), "Write molecule parquet block");
+    return arrow::Table::Make(schema_, arrays);
+  }
+
+  void write_table(const arrow::Table& table) {
+    arrow_check(writer_->WriteTable(table, row_group_size_), "Write molecule parquet block");
   }
 
   void close() {
@@ -1935,6 +1941,7 @@ StorePipelineResult run_basic_pipeline_store(
     std::vector<int> labels;
     std::vector<double> margins;
     DenseMatrix scores;   // kept for the report of the sampled rows only
+    std::shared_ptr<arrow::Table> table;   // the rows of the block as written
     double load_sec = 0.0;
     double projection_sec = 0.0;
     double smoothing_sec = 0.0;
@@ -1998,6 +2005,8 @@ StorePipelineResult run_basic_pipeline_store(
             std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
         out.margins = compute_factor_margin(scores);
         if (report_ncv_umap) out.scores = std::move(scores);
+        out.table = molecule_writer.make_table(
+            block, out.labels, out.margins, crop_lookup, storage_options.tile_size);
         return out;
       },
       [&](int task, MoleculeBlockResult& done) {
@@ -2028,7 +2037,7 @@ StorePipelineResult run_basic_pipeline_store(
           }
         }
         const auto block_stage_start = std::chrono::steady_clock::now();
-        molecule_writer.write_block(block, labels, done.margins, crop_lookup, storage_options.tile_size);
+        molecule_writer.write_table(*done.table);
         const auto now = std::chrono::steady_clock::now();
         block_write_sec += std::chrono::duration<double>(now - block_stage_start).count();
         molecules_done += static_cast<std::int64_t>(block.size());
