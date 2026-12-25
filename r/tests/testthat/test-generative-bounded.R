@@ -166,6 +166,27 @@ test_that("the corrected counts written by row groups read back as the matrix of
   expect_error(celladmix_read_corrected_counts(file.path(fit$run$path, "cells.parquet")), "corrected counts")
 })
 
+test_that("a file of corrected counts is read in a new R session, before any sparse matrix exists there", {
+  fit <- make_audit_fit(induced = TRUE, n_side = 26)
+  audit <- do.call(fit$audit_admixture, bounded_audit_params)
+  correction <- bounded_fit_model(audit)$correct()
+  path <- tempfile(fileext = ".parquet")
+  correction$write_counts(path, rows_per_group = 1000)
+  expected <- correction$counts()
+  # a new R process with the library paths of this one: the package is attached and the reader is its first call
+  code <- paste0("suppressPackageStartupMessages(library(cellAdmixCore)); ",
+    "m <- celladmix_read_corrected_counts(", deparse(path), "); ",
+    "cat(class(m), nrow(m), ncol(m), length(m@x), format(sum(m@x), digits = 17), colnames(m)[[1]], sep = \"\\n\")")
+  out <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"), c("--vanilla", "-e", shQuote(code)),
+    stdout = TRUE, stderr = TRUE,
+    env = paste0("R_LIBS=", shQuote(paste(.libPaths(), collapse = .Platform$path.sep)))))
+  expect_null(attr(out, "status"), info = paste(out, collapse = "\n"))
+  expect_identical(out, c("dgCMatrix", as.character(nrow(expected)), as.character(ncol(expected)),
+    as.character(length(expected@x)), format(sum(expected@x), digits = 17), colnames(expected)[[1]]),
+    info = paste(out, collapse = "\n"))
+  unlink(path)
+})
+
 test_that("the evaluation and the output parts of a correction leave no count matrix with the audit", {
   fit <- make_audit_fit(induced = TRUE, n_side = 26)
   audit <- do.call(fit$audit_admixture, bounded_audit_params)

@@ -367,6 +367,9 @@
 #'   `corrected` and `counts`, two matrices of one pattern.
 #' @export
 celladmix_read_corrected_counts <- function(path, original = FALSE) {
+  if (!requireNamespace("Matrix", quietly = TRUE)) {
+    stop("The Matrix package is required to read corrected counts as a sparse matrix")
+  }
   raw <- .Call("_cellAdmixCore_celladmix_read_corrected_counts", path.expand(as.character(path)[[1]]),
     PACKAGE = "cellAdmixCore")
   build <- function(x) methods::new("dgCMatrix", p = raw$p, i = raw$i, x = x,
