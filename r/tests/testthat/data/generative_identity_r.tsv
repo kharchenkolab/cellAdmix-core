@@ -1,5 +1,6 @@
 # Digests of the outputs of generative_identity_outputs (helper-generative-identity.R) on one thread
 # written by make_generative_identity.R with the build that fitted from a sparse matrix and the whole molecule table
+platform	x86_64 glibc 2.31
 compartments_kept_counts/ambient_profile	842129d8f270757ef5884a0675d28af7
 compartments_kept_counts/ambient_scale	2e5e15d0666763aebd44cffddd0b44a3
 compartments_kept_counts/cell_summary	dd9b5b841bc3ba4eb5cacda8c0c00921

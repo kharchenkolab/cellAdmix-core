@@ -1,5 +1,6 @@
 # Digests of the outputs of test_generative_identity.generative_identity_outputs on one thread
 # written by make_generative_identity.py with the build that fitted from a sparse matrix and the whole molecule table
+platform	x86_64 glibc 2.31
 compartments/ambient_profile	e3c4dd21a9171fd39d208efa09bf7883
 compartments/ambient_scale	0529b926507657d8a528f18352eadc00
 compartments/cell_summary	99181fe0948e5660cade5c82852ba56a

@@ -136,3 +136,4 @@
 {"fixed_strength_no_ladder/induced", 0x14650fb0739d0383ull},
 {"fixed_strength_no_ladder/pairs", 0x821dbdd7d0cfe341ull},
 {"fixed_strength_no_ladder/decisions", 0xfcd89f54c3c8f9d5ull},
+{"platform/x86_64 glibc 2.31", 0x0ull},

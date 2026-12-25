@@ -120,9 +120,39 @@ generative_identity_outputs <- function(audits, threads) {
   })))
 }
 
+# The machine and C library the digests depend on: the fits use the
+# library's exp and log, whose last digits another library may round
+# differently.
+generative_identity_platform <- function() {
+  libc <- tryCatch(suppressWarnings(system2("getconf", "GNU_LIBC_VERSION", stdout = TRUE, stderr = FALSE)),
+    error = function(e) character())
+  paste(R.version$arch, if (length(libc) == 1L && nzchar(libc)) libc else "another C library")
+}
+
+# The stored digests by name, with the platform they were made on as the
+# attribute "platform".
 generative_identity_stored <- function(path = file.path("data", "generative_identity_r.tsv")) {
   lines <- readLines(path)
   lines <- lines[nzchar(lines) & !startsWith(lines, "#")]
   parts <- strsplit(lines, "\t", fixed = TRUE)
-  stats::setNames(vapply(parts, `[[`, "", 2), vapply(parts, `[[`, "", 1))
+  stored <- stats::setNames(vapply(parts, `[[`, "", 2), vapply(parts, `[[`, "", 1))
+  made_on <- if ("platform" %in% names(stored)) stored[["platform"]] else ""
+  structure(stored[names(stored) != "platform"], platform = made_on)
+}
+
+# Compare the outputs on several numbers of threads with each other, and
+# those on one thread with the stored digests where the platform is the one
+# the digests were made on (otherwise the comparison is skipped).
+expect_stored_identity <- function(results, stored) {
+  first <- results[[1]]
+  for (i in seq_along(results)[-1]) {
+    testthat::expect_identical(names(first)[results[[i]][names(first)] != first], character(0),
+      info = paste(names(results)[[i]], "threads against", names(results)[[1]]))
+  }
+  testthat::expect_setequal(names(first), names(stored))
+  made_on <- attr(stored, "platform")
+  testthat::skip_if(!identical(made_on, generative_identity_platform()),
+    sprintf("the stored digests were made on '%s', this is '%s': the last digits of the library's exp and log may differ",
+      made_on, generative_identity_platform()))
+  testthat::expect_identical(names(stored)[first[names(stored)] != stored], character(0))
 }

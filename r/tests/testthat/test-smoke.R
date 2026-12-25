@@ -53,6 +53,7 @@ test_that("core version and simulation helpers work", {
       "celladmix_plot_marker_expression",
       "celladmix_plot_molecule_removal", "celladmix_plot_removed_fraction",
       "celladmix_plot_annotation_tree", "celladmix_pool_decisions", "celladmix_share_programs",
+      "celladmix_read_corrected_counts",
       "celladmix_plot_score_pairs",
       "celladmix_plot_score_agreement", "celladmix_plot_spatial",
       "celladmix_plot_volcano", "celladmix_prepare_cell_example",

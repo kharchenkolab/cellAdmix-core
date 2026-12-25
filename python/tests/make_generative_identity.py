@@ -11,8 +11,8 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from test_generative_identity import (GENERATIVE_IDENTITY, generative_identity_audits,  # noqa: E402
-                                      generative_identity_outputs)
+from test_generative_identity import (GENERATIVE_IDENTITY, digest_platform,  # noqa: E402
+                                      generative_identity_audits, generative_identity_outputs)
 
 
 def main():
@@ -21,7 +21,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         digests = generative_identity_outputs(generative_identity_audits(Path(tmp)), 1)
     lines = ["# Digests of the outputs of test_generative_identity.generative_identity_outputs on one thread",
-             f"# written by make_generative_identity.py with {package}"]
+             f"# written by make_generative_identity.py with {package}",
+             f"platform\t{digest_platform()}"]
     lines += [f"{name}\t{value}" for name, value in sorted(digests.items())]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("\n".join(lines) + "\n")

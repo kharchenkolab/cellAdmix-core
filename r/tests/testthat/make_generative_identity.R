@@ -19,6 +19,7 @@ digests <- digests[order(names(digests))]
 writeLines(c(
   "# Digests of the outputs of generative_identity_outputs (helper-generative-identity.R) on one thread",
   paste("# written by make_generative_identity.R with", package),
+  paste0("platform\t", generative_identity_platform()),
   paste0(names(digests), "\t", digests)
 ), target)
 cat(length(digests), "digests written to", target, "\n")

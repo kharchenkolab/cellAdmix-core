@@ -14,6 +14,8 @@ audit built from a matrix, and a fit whose transfer comes from one
 compartment. The fits run on one, three and eight threads."""
 
 import hashlib
+import os
+import platform
 import sys
 import tempfile
 import unittest
@@ -28,6 +30,17 @@ from test_generative import make_split_bundle  # noqa: E402
 
 GENERATIVE_IDENTITY = Path(__file__).parent / "data" / "generative_identity_python.tsv"
 AUDIT = dict(neighbor_k=6, min_target_cells=50, min_reference_cells=20, min_excess=50)
+
+
+def digest_platform() -> str:
+    """The machine and C library the digests depend on: the fits use the
+    library's exp and log, whose last digits another library may round
+    differently."""
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION")
+    except (ValueError, OSError, AttributeError):
+        libc = "another C library"
+    return f"{platform.machine()} {libc}"
 
 
 def _bytes(values) -> bytes:
@@ -148,13 +161,14 @@ def generative_identity_outputs(audits: dict, threads: int) -> dict:
     return out
 
 
-def read_stored() -> dict:
+def read_stored(path=None):
+    """The stored digests by name, and the platform they were made on."""
     stored = {}
-    for line in GENERATIVE_IDENTITY.read_text().splitlines():
+    for line in (GENERATIVE_IDENTITY if path is None else path).read_text().splitlines():
         if line and not line.startswith("#"):
             name, value = line.split("\t")
             stored[name] = value
-    return stored
+    return stored, stored.pop("platform", "")
 
 
 class GenerativeIdentityTests(unittest.TestCase):
@@ -168,12 +182,18 @@ class GenerativeIdentityTests(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_the_route_reproduces_the_stored_results_on_one_three_and_eight_threads(self):
-        stored = read_stored()
-        for threads in (1, 3, 8):
-            got = generative_identity_outputs(self.audits, threads)
-            self.assertEqual(sorted(got), sorted(stored))
-            different = sorted(name for name in stored if got[name] != stored[name])
-            self.assertEqual(different, [], f"on {threads} threads")
+        stored, made_on = read_stored()
+        results = {threads: generative_identity_outputs(self.audits, threads) for threads in (1, 3, 8)}
+        # whatever the platform: the same results on every number of threads
+        for threads in (3, 8):
+            different = sorted(name for name in results[1] if results[threads][name] != results[1][name])
+            self.assertEqual(different, [], f"{threads} threads against one")
+        self.assertEqual(sorted(results[1]), sorted(stored))
+        if made_on != digest_platform():
+            self.skipTest(f"the stored digests were made on {made_on!r}, this is {digest_platform()!r}: the last "
+                          "digits of the library's exp and log may differ")
+        different = sorted(name for name in stored if results[1][name] != stored[name])
+        self.assertEqual(different, [])
 
     def test_the_scenario_exercises_the_model(self):
         with warnings.catch_warnings():

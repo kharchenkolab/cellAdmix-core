@@ -24,6 +24,10 @@
 #include "celladmix/cell_gene_counts.hpp"
 #endif
 
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
+
 using namespace celladmix;
 using namespace celladmix::test;
 
@@ -37,6 +41,24 @@ std::filesystem::path identity_dir(const std::string& stem) {
   std::filesystem::remove_all(path);
   std::filesystem::create_directories(path);
   return path;
+}
+
+// The machine and C library the digests depend on: the fit uses the
+// library's exp and log, whose last digits another library may round
+// differently.
+std::string digest_platform() {
+#if defined(__x86_64__) || defined(_M_X64)
+  std::string out = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  std::string out = "aarch64";
+#else
+  std::string out = "another machine";
+#endif
+#if defined(__GLIBC__)
+  return out + " glibc " + gnu_get_libc_version();
+#else
+  return out + " another C library";
+#endif
 }
 
 // One configuration of the fit on the fixture.
@@ -193,8 +215,35 @@ const std::map<std::string, std::uint64_t>& stored_digests() {
   return stored;
 }
 
+// Whether the stored digests were made on this platform; when not, the
+// tests compare the fits with each other and leave the stored digests out.
+bool stored_platform() {
+  static const bool same = [] {
+    const bool match = stored_digests().count("platform/" + digest_platform()) > 0;
+    if (!match) {
+      std::cout << "[note] the stored digests of the generative fit were made on another platform than "
+                << digest_platform() << "; the fits are compared with each other only\n";
+    }
+    return match;
+  }();
+  return same;
+}
+
+// The digests of the first fit of each scenario in this process, with which
+// every other fit of the scenario is compared.
+std::map<std::string, std::uint64_t>& first_digests() {
+  static std::map<std::string, std::uint64_t> first;
+  return first;
+}
+
 void require_stored(const std::string& scenario, const GenerativeResult& res, const std::string& how) {
   for (const auto& [group, value] : result_digests(res)) {
+    const std::string name = scenario + "/" + group;
+    const auto seen = first_digests().emplace(name, value).first;
+    if (seen->second != value) {
+      throw std::runtime_error("the fit differs from the first fit of its scenario in " + name + " (" + how + ")");
+    }
+    if (!stored_platform()) continue;
     const auto it = stored_digests().find(scenario + "/" + group);
     if (it == stored_digests().end()) throw std::runtime_error("no stored digest for " + scenario + "/" + group);
     if (it->second != value) {
@@ -219,6 +268,7 @@ TEST_CASE("Write the digests of the generative fit of the fixture run") {
     }
     std::filesystem::remove_all(dir);
   }
+  std::printf("{\"platform/%s\", 0x0ull},\n", digest_platform().c_str());
 }
 
 #else
