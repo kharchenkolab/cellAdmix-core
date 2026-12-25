@@ -84,14 +84,22 @@
     counts$num_threads, PACKAGE = "cellAdmixCore"), counts$cells)
 }
 
-# Molecules of each gene summed over the named cells (all of which the
+# Cells are given to the sums below by name or by position: a character
+# vector of cell ids, or an integer vector of positions among the cells of
+# the counts (1 for the first). Positions cost no lookup; the audit keeps
+# the positions of each type's cells and passes those.
+
+# Molecules of each gene summed over the given cells (all of which the
 # counts hold), named by gene.
 .celladmix_held_gene_sums <- function(counts, cells) {
   if (!.celladmix_is_core_counts(counts)) return(Matrix::rowSums(counts[, cells, drop = FALSE]))
-  found <- .celladmix_core_cells(counts, cells)
-  if (!found$complete) stop("cells asked for are not among the cells of the counts")
+  positions <- if (is.character(cells)) {
+    found <- .celladmix_core_cells(counts, cells)
+    if (!found$complete) stop("cells asked for are not among the cells of the counts")
+    found$positions
+  } else as.integer(cells) - 1L
   stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_gene_sums", counts$ptr,
-    found$positions, counts$num_threads, PACKAGE = "cellAdmixCore"), counts$genes)
+    positions, counts$num_threads, PACKAGE = "cellAdmixCore"), counts$genes)
 }
 
 # The same sums for the named genes only, named by them.
@@ -102,19 +110,29 @@
   .celladmix_held_gene_sums(counts, cells)[genes]
 }
 
-# Molecules of the named genes in each of the named cells, named by cell;
-# genes and cells the counts do not hold are left out.
+# Molecules of the named genes in each of the given cells, named by cell;
+# genes, and cells given by name, that the counts do not hold are left out.
 .celladmix_held_set_sums <- function(counts, genes, cells) {
   if (!.celladmix_is_core_counts(counts)) {
     genes <- intersect(genes, rownames(counts))
-    cells <- intersect(cells, colnames(counts))
+    if (is.character(cells)) cells <- intersect(cells, colnames(counts))
     return(Matrix::colSums(counts[genes, cells, drop = FALSE]))
   }
   genes <- intersect(genes, counts$genes)
-  found <- .celladmix_core_cells(counts, cells)
+  if (is.character(cells)) {
+    found <- .celladmix_core_cells(counts, cells)
+  } else {
+    found <- list(cells = counts$cells[cells], positions = as.integer(cells) - 1L)
+  }
   stats::setNames(.Call("_cellAdmixCore_celladmix_cell_gene_counts_set_sums", counts$ptr,
     match(genes, counts$genes) - 1L, found$positions, counts$num_threads,
     PACKAGE = "cellAdmixCore"), found$cells)
+}
+
+# Whether two sets of counts hold the same cells in the same order, so that
+# positions among the cells of one are positions among the cells of the other.
+.celladmix_same_cells <- function(a, b) {
+  identical(.celladmix_held_cells(a), .celladmix_held_cells(b))
 }
 
 # The counts after a correction for the sums of an audit: held in the core

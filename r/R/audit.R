@@ -9,7 +9,8 @@
 # methodology and its validation.
 
 .celladmix_audit_pseudobulk <- function(counts, cells, scale = 1e6) {
-  cells <- intersect(cells, .celladmix_held_cells(counts))
+  # cells: ids, or positions among the cells of the counts
+  if (is.character(cells)) cells <- intersect(cells, .celladmix_held_cells(counts))
   if (!length(cells)) {
     genes <- .celladmix_held_genes(counts)
     return(stats::setNames(rep(NA_real_, length(genes)), genes))
@@ -112,6 +113,13 @@
   .celladmix_held_set_sums(m, genes, cs)
 }
 
+# The target cells of a pair for sums on the given counts: their positions
+# among the cells of the audit's counts when the counts hold the same cells
+# in the same order (shared = TRUE), their ids otherwise.
+.celladmix_audit_pair_cells <- function(d, shared) {
+  if (isTRUE(shared) && !is.null(d$T_cols)) d$T_cols else d$T_cells
+}
+
 # Reference rate for a pair: the pooled panel rate among target cells with
 # zero source-type cells among their K nearest neighbor cells, for the
 # largest K (from an ascending ladder) that retains enough reference
@@ -181,8 +189,14 @@
 .celladmix_audit_interface_profile <- function(counts, S_cells, dist_T,
                                                radii = c(30, 100, Inf),
                                                min_molecules = 3e4) {
-  S_cells <- intersect(S_cells, .celladmix_held_cells(counts))
-  d <- dist_T[S_cells]
+  # S_cells: ids, with dist_T named by cell id; or positions among the cells
+  # of the counts, with dist_T aligned to them.
+  if (is.character(S_cells)) {
+    S_cells <- intersect(S_cells, .celladmix_held_cells(counts))
+    d <- dist_T[S_cells]
+  } else {
+    d <- dist_T
+  }
   d[is.na(d)] <- Inf
   for (r in radii) {
     sel <- S_cells[d <= r]
@@ -214,8 +228,15 @@
   empty_stats <- data.frame(gene = character(0), excess = numeric(0),
     expected = numeric(0), fold = numeric(0), z = numeric(0),
     stringsAsFactors = FALSE)
-  exp_cells <- intersect(T_cells[expo > 0], .celladmix_held_cells(counts))
-  un_cells <- intersect(T_cells[expo == 0], .celladmix_held_cells(counts))
+  # T_cells: ids (totals named by cell id), or positions among the cells of
+  # the counts (totals in the order of those cells)
+  if (is.character(T_cells)) {
+    exp_cells <- intersect(T_cells[expo > 0], .celladmix_held_cells(counts))
+    un_cells <- intersect(T_cells[expo == 0], .celladmix_held_cells(counts))
+  } else {
+    exp_cells <- T_cells[expo > 0]
+    un_cells <- T_cells[expo == 0]
+  }
   t_exp <- sum(totals[exp_cells]); t_un <- sum(totals[un_cells])
   genes <- intersect(candidates, .celladmix_held_genes(counts))
   if (!length(exp_cells) || !length(un_cells) || t_un <= 0 || !length(genes)) {
@@ -343,14 +364,17 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
   # Per type, once for all its pairs: the cells of the type that have
   # counts, their rows in the exposure tables and their totals.
   with_counts <- intersect(rownames(exposure$counts), .celladmix_held_cells(counts))
+  held_cells <- .celladmix_held_cells(counts)
   type_cells <- lapply(stats::setNames(exposure$types, exposure$types), function(t) {
     cells_t <- intersect(names(cell_types)[!is.na(cell_types) & cell_types == t], with_counts)
-    list(cells = cells_t, rows = match(cells_t, rownames(exposure$counts)), totals = totals[cells_t])
+    list(cells = cells_t, rows = match(cells_t, rownames(exposure$counts)),
+      cols = match(cells_t, held_cells), totals = totals[cells_t])
   })
   for (source in exposure$types) {
     for (target in setdiff(exposure$types, source)) {
       T_cells <- type_cells[[target]]$cells
       T_rows <- type_cells[[target]]$rows
+      T_cols <- type_cells[[target]]$cols      # positions among the cells of the counts
       totals_T <- type_cells[[target]]$totals
       if (length(T_cells) < min_target_cells) {
         skip(source, target, "few target cells", length(T_cells))
@@ -361,13 +385,12 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
         skip(source, target, "few target cells without a source neighbor", length(T_cells), sum(expo == 0))
         next
       }
-      baseline <- .celladmix_audit_pseudobulk(counts, T_cells[expo == 0])
+      baseline <- .celladmix_audit_pseudobulk(counts, T_cols[expo == 0])
       candidates <- .celladmix_audit_marker_pool(profiles, source, baseline,
         n_pool = 10L * n_pool)
-      S_cells <- names(cell_types)[!is.na(cell_types) & cell_types == source]
-      psi_interface <- .celladmix_audit_interface_profile(counts, S_cells,
-        near_dist[, target])
-      screened <- .celladmix_audit_screen_panel(counts, candidates, T_cells,
+      psi_interface <- .celladmix_audit_interface_profile(counts, type_cells[[source]]$cols,
+        near_dist[type_cells[[source]]$rows, target])
+      screened <- .celladmix_audit_screen_panel(counts, candidates, T_cols,
         expo, totals, psi_interface, n_pool = n_pool)
       pool <- screened$pool
       if (length(pool) < 3) {
@@ -376,7 +399,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
       }
       strict <- .celladmix_audit_pool_strict(pool, profiles, source, baseline)
       bins <- .celladmix_audit_bins(expo)
-      pool_counts <- .celladmix_audit_mcount(counts, pool, T_cells)
+      pool_counts <- .celladmix_audit_mcount(counts, pool, T_cols)
       rates <- .celladmix_audit_bin_rates(pool_counts, totals_T, bins)
       det <- .celladmix_audit_excess(rates)
       # Reference level: the ambient background measured on cells with zero
@@ -395,7 +418,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
         stringsAsFactors = FALSE)
       excess_ref <- .celladmix_audit_excess_vs_ref(rates, ref$rate)
       strict_counts <- if (length(strict) >= 2)
-        .celladmix_audit_mcount(counts, strict, T_cells) else NULL
+        .celladmix_audit_mcount(counts, strict, T_cols) else NULL
       rates_strict <- if (length(strict) >= 2) .celladmix_audit_bin_rates(
         strict_counts, totals_T, bins) else NULL
       det_strict <- if (!is.null(rates_strict)) .celladmix_audit_excess(rates_strict) else
@@ -404,7 +427,7 @@ celladmix_audit_admixture <- function(fit, annotation = NULL, neighbor_k = 15L,
         .celladmix_audit_reference_rate(strict_counts, totals_T, zero_by_K)
       } else NULL
       pair_defs[[paste(source, target, sep = " -> ")]] <- list(
-        source = source, target = target, T_cells = T_cells, bins = bins,
+        source = source, target = target, T_cells = T_cells, T_cols = T_cols, bins = bins,
         ref_mask = ref_mask, ref_ladder = ref_ladder,
         pool = pool, strict = strict, induced = screened$induced,
         induced_stats = screened$induced_stats,
@@ -1008,6 +1031,8 @@ CellAdmixAudit <- R6::R6Class(
       }
       pooled <- is.null(source)
       build <- function(counts_mat, state) {
+        shared <- identical(counts_mat, private$.counts) ||
+          .celladmix_same_cells(counts_mat, private$.counts)
         if (pooled) {
           # Pool each pair's excess over its own unexposed reference. Pooling
           # the raw rates instead would mix pairs with very different
@@ -1022,13 +1047,14 @@ CellAdmixAudit <- R6::R6Class(
             if (!d$detected) next
             n_pairs <- n_pairs + 1L
             genes <- if (strict && length(d$strict) >= 2) d$strict else d$pool
-            counts_g <- .celladmix_audit_mcount(counts_mat, genes, d$T_cells)
-            rates <- .celladmix_audit_bin_rates(counts_g,
-              private$.totals[d$T_cells], d$bins)
+            totals_T <- private$.totals[.celladmix_audit_pair_cells(d, TRUE)]
+            counts_g <- .celladmix_audit_mcount(counts_mat, genes,
+              .celladmix_audit_pair_cells(d, shared))
+            rates <- .celladmix_audit_bin_rates(counts_g, totals_T, d$bins)
             # each pair's excess over its own ambient reference, so the
             # zero-neighbor bin shows its structured contamination too
             m_ref <- sum(counts_g[d$ref_mask])
-            M_ref <- max(sum(private$.totals[d$T_cells][d$ref_mask]), 1)
+            M_ref <- max(sum(totals_T[d$ref_mask]), 1)
             r_ref <- m_ref / M_ref
             for (b in bins) {
               row <- rates[rates$bin == b, ]
@@ -1051,8 +1077,8 @@ CellAdmixAudit <- R6::R6Class(
           d <- private$.pair(source, target)
           genes <- if (strict && length(d$strict) >= 2) d$strict else d$pool
           rates <- .celladmix_audit_bin_rates(
-            .celladmix_audit_mcount(counts_mat, genes, d$T_cells),
-            private$.totals[d$T_cells], d$bins)
+            .celladmix_audit_mcount(counts_mat, genes, .celladmix_audit_pair_cells(d, shared)),
+            private$.totals[.celladmix_audit_pair_cells(d, TRUE)], d$bins)
           rates$state <- state
           rates
         }
@@ -1066,9 +1092,10 @@ CellAdmixAudit <- R6::R6Class(
       if (!pooled) {
         d <- private$.pair(source, target)
         genes <- if (strict && length(d$strict) >= 2) d$strict else d$pool
-        counts_g <- .celladmix_audit_mcount(private$.counts, genes, d$T_cells)
+        own_cells <- .celladmix_audit_pair_cells(d, TRUE)
+        counts_g <- .celladmix_audit_mcount(private$.counts, genes, own_cells)
         df$reference_rate <- sum(counts_g[d$ref_mask]) /
-          max(sum(private$.totals[d$T_cells][d$ref_mask]), 1)
+          max(sum(private$.totals[own_cells][d$ref_mask]), 1)
         df$reference_kind <- d$reference_kind
       }
       rownames(df) <- NULL
@@ -1092,11 +1119,13 @@ CellAdmixAudit <- R6::R6Class(
       }
       state_excess <- function(counts_mat) {
         tot <- 0; var_tot <- 0
+        shared <- identical(counts_mat, private$.counts) ||
+          .celladmix_same_cells(counts_mat, private$.counts)
         for (d in private$.pair_defs) {
           if (!d$detected) next
           rates <- .celladmix_audit_bin_rates(
-            .celladmix_audit_mcount(counts_mat, d$pool, d$T_cells),
-            private$.totals[d$T_cells], d$bins)
+            .celladmix_audit_mcount(counts_mat, d$pool, .celladmix_audit_pair_cells(d, shared)),
+            private$.totals[.celladmix_audit_pair_cells(d, TRUE)], d$bins)
           r0 <- rates$rate[rates$bin == "0"]
           exposed <- rates[rates$bin != "0", , drop = FALSE]
           m_ref <- rates$markers[rates$bin == "0"]
@@ -1173,14 +1202,16 @@ CellAdmixAudit <- R6::R6Class(
       extra <- if (is.null(extra_pairs) || !nrow(extra_pairs)) character() else
         paste(extra_pairs$source, extra_pairs$target, sep = "\r")
       rows <- list()
+      shared <- .celladmix_same_cells(counts_after, private$.counts)
       for (d in private$.pair_defs) {
         if (!d$detected && !(paste(d$source, d$target, sep = "\r") %in% extra)) next
-        totals_T <- private$.totals[d$T_cells]
+        totals_T <- private$.totals[.celladmix_audit_pair_cells(d, TRUE)]
         ref_of <- function(counts_g) {
           sum(counts_g[d$ref_mask]) / max(sum(totals_T[d$ref_mask]), 1)
         }
         power_vs_ref <- function(genes, rates_before, ref_before) {
-          counts_g <- .celladmix_audit_mcount(counts_after, genes, d$T_cells)
+          counts_g <- .celladmix_audit_mcount(counts_after, genes,
+            .celladmix_audit_pair_cells(d, shared))
           rates_a <- .celladmix_audit_bin_rates(counts_g, totals_T, d$bins)
           eb <- .celladmix_audit_excess_vs_ref(rates_before, ref_before)
           ea <- .celladmix_audit_excess_vs_ref(rates_a,
@@ -1189,7 +1220,8 @@ CellAdmixAudit <- R6::R6Class(
         }
         sens_strict <- if (!is.null(d$rates_strict)) {
           power_vs_ref(d$strict, d$rates_strict, ref_of(
-            .celladmix_audit_mcount(private$.counts, d$strict, d$T_cells)))
+            .celladmix_audit_mcount(private$.counts, d$strict,
+              .celladmix_audit_pair_cells(d, TRUE))))
         } else NA_real_
         rows[[length(rows) + 1]] <- data.frame(
           source = d$source, target = d$target,
@@ -1258,6 +1290,7 @@ CellAdmixAudit <- R6::R6Class(
     # or with fewer than min_molecules molecules in it, are left out.
     .yardstick_genes = function(counts_after, min_molecules = 200) {
       counts <- private$.counts
+      shared_after <- .celladmix_same_cells(counts_after, counts)
       profiles <- private$.profiles
       types <- colnames(profiles)
       empty <- data.frame(cell_type = character(), gene = character(),
@@ -1269,13 +1302,16 @@ CellAdmixAudit <- R6::R6Class(
         defs <- Filter(function(d) d$target == t, private$.pair_defs)
         if (!length(defs)) next
         T_cells <- defs[[1]]$T_cells
-        tot <- private$.totals[T_cells]
+        # (positions among the cells of the audit's counts, when the pair has them)
+        own_cells <- .celladmix_audit_pair_cells(defs[[1]], TRUE)
+        tot <- private$.totals[own_cells]
         total <- sum(tot)
         gene_names <- .celladmix_held_genes(counts)
-        content <- .celladmix_held_gene_sums(counts, T_cells)
+        content <- .celladmix_held_gene_sums(counts, own_cells)
         kept <- stats::setNames(rep(0, length(gene_names)), gene_names)
         common_g <- intersect(gene_names, .celladmix_held_genes(counts_after))
-        common_c <- intersect(T_cells, .celladmix_held_cells(counts_after))
+        common_c <- if (shared_after && !is.character(own_cells)) own_cells else
+          intersect(T_cells, .celladmix_held_cells(counts_after))
         kept[common_g] <- .celladmix_held_gene_block_sums(counts_after, common_g, common_c)
         others <- setdiff(types, t)
         shedding <- others[max.col(profiles[, others, drop = FALSE],
@@ -1285,7 +1321,7 @@ CellAdmixAudit <- R6::R6Class(
           far_total <- sum(tot[mask])
           genes <- which(shedding == d$source & content >= min_molecules)
           if (far_total <= 0 || !length(genes)) next
-          far <- .celladmix_held_gene_sums(counts, T_cells[mask])
+          far <- .celladmix_held_gene_sums(counts, own_cells[mask])
           expected_own <- far[genes] / far_total * total
           rows[[length(rows) + 1]] <- data.frame(cell_type = t,
             gene = gene_names[genes], shedding_type = d$source,
