@@ -18,6 +18,10 @@
 #include <parquet/arrow/writer.h>
 #include <parquet/file_reader.h>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -858,3 +862,68 @@ TEST_CASE("Correction removal reader returns the removed molecules in input orde
   REQUIRE(throws([&] { read_correction_removal(left_c1.string(), bad_order); }));
   std::filesystem::remove_all(dir);
 }
+
+#if defined(__linux__)
+TEST_CASE("The votes of a correction use fewer threads when their files would pass half the limit of open files") {
+  const auto& f = store_fixture();
+  // Four members and the run's own labels: each thread of the votes holds
+  // molecules.parquet and four label files.
+  RunCorrectionOptions ensemble;
+  for (const int member : {-1, 0, 1, 2, 3}) {
+    for (const auto& [factor, target] : std::vector<std::pair<int, std::string>>{{0, "B"}, {1, "A"}, {2, "C"}}) {
+      ensemble.factors.push_back((factor + member + 4) % 4);
+      ensemble.target_cell_types.push_back(target);
+      ensemble.rule_members.push_back(member);
+    }
+  }
+  ensemble.min_votes = 2;
+  ensemble.num_threads = 8;
+  const auto root = fresh_dir("celladmix_correction_open_files");
+  const auto want = correct_run(f.run.string(), (root / "want").string(), ensemble);
+  int row_groups = 0;
+  read_table(f.run / "molecules.parquet", &row_groups);
+  REQUIRE_GT(row_groups, 8);
+
+  // A soft limit that leaves room for the files open now, the writers of
+  // the corrected run and the readers of fewer than eight threads: eight
+  // threads with five files each would need 40 more.
+  int highest = 2;
+  for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+    try {
+      highest = std::max(highest, std::stoi(entry.path().filename().string()));
+    } catch (const std::exception&) {
+    }
+  }
+  struct rlimit before {};
+  REQUIRE(getrlimit(RLIMIT_NOFILE, &before) == 0);
+  struct rlimit low = before;
+  low.rlim_cur = static_cast<rlim_t>(2 * (highest + 1 + 10) + 2);
+  REQUIRE(low.rlim_cur <= before.rlim_max);
+  const bool lowers = 8 * 5 > static_cast<int>(low.rlim_cur / 2);
+  std::ostringstream captured;
+  auto* old = std::cerr.rdbuf(captured.rdbuf());
+  REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+  std::string message;
+  RunCorrectionResult got;
+  try {
+    got = correct_run(f.run.string(), (root / "got").string(), ensemble);
+  } catch (const std::exception& error) {
+    message = error.what();
+  }
+  REQUIRE(setrlimit(RLIMIT_NOFILE, &before) == 0);
+  std::cerr.rdbuf(old);
+  if (!message.empty()) std::cerr << "  [open files] " << message << "\n";
+  REQUIRE(message.empty());
+  if (lowers) {
+    REQUIRE(captured.str().find("Votes of the correction") != std::string::npos);
+    REQUIRE(captured.str().find("reader threads instead of 8") != std::string::npos);
+  } else {
+    std::cerr << "  [open files] " << highest + 1
+              << " files open before the test: the limit set does not lower the threads\n";
+  }
+  REQUIRE(got.n_removed == want.n_removed);
+  REQUIRE(got.vote_histogram == want.vote_histogram);
+  REQUIRE(same_outputs(root / "want", root / "got"));
+  std::filesystem::remove_all(root);
+}
+#endif

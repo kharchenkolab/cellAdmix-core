@@ -816,11 +816,18 @@ The admixture audit and its evaluation of a correction hold the counts of
 cells by genes in the core, 8 bytes per nonzero entry, and no table of
 molecules; see [audit.md](audit.md#memory-and-run-size).
 
-These passes keep few files open. A thread that decodes row groups holds
-the run's molecule file and, one at a time, a file of member labels, so at
-most two files per thread are open at once (128 on 64 threads) whatever the
-number of ensemble members; member labeling holds the molecule file once
-per thread and one label file per member it writes.
+These passes keep few files open. A thread that decodes row groups for the
+position statistics holds the run's molecule file and, one at a time, a
+file of member labels, so at most two files per thread are open at once
+(128 on 64 threads) whatever the number of ensemble members; member
+labeling holds the molecule file once per thread and one label file per
+member it writes. A thread of the correction's votes holds the molecule
+file and the label file of every member that votes (11 files per thread
+with ten members). Every pass that holds files open on its threads, in the
+store build and the fit as well, keeps them within half of the process's
+limit of open files (its soft limit, `ulimit -n`): where its threads would
+need more, fewer threads read, and a line on the standard error says so.
+The results do not depend on the number of threads.
 
 A table of all molecules of the run in memory is still used by bridge
 scoring with `candidate_mode = "molecule_global"`, by a score restricted
@@ -855,7 +862,13 @@ every file they write is the same on any number of threads.
 - **Input store.** The row groups of a Parquet transcript file are read and
   parsed side by side. Cells and genes receive their indices, and molecules
   their order, as one pass over the file gives them. The molecules are
-  ordered by cell and counted per cell and gene on the threads. The store's
+  ordered by cell and counted per cell and gene on the threads. The parsed
+  row groups wait until they are taken in file order; at most 2^21 rows
+  (about 2.1 million) per thread are parsed or waiting at a time, two row
+  groups per thread for a Xenium file of row groups of 2^20 rows. A file of
+  larger row groups is parsed fewer row groups at a time, and a row group
+  above that bound on its own, so the memory of this step stays about 0.1
+  GB per thread whatever the size of the row groups. The store's
   Parquet files are encoded by one thread, which takes about half a
   microsecond per molecule and bounds the time of the build on many threads.
   A transcript file given as delimited text is read by one thread.
@@ -873,6 +886,11 @@ every file they write is the same on any number of threads.
   blocks of whole cells of about half a million molecules. Several blocks
   are in work at a time, one per thread; one thread writes them in their
   order, which again takes about half a microsecond per molecule.
+
+When an error stops a step that runs on several threads, the error
+reported is that of the first failing row group, range or block in the
+order of the data, whichever thread met it first, so the message does not
+depend on the timing of the threads.
 
 With `verbose` the steps report their progress about once a minute on
 large inputs: the row groups of the transcript file scanned and the rows

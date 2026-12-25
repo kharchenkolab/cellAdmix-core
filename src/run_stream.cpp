@@ -1146,7 +1146,11 @@ std::vector<std::vector<std::vector<PositionAccumulator>>> accumulate_factor_pos
   }
   const ParquetFileInfo molecules(manifest.paths.molecules_parquet);
   const bool has_nucleus = molecules.has("overlaps_nucleus");
-  const int threads = std::max(1, num_threads);
+  // Each thread holds molecules.parquet and, while it decodes a row group,
+  // one label file open (see below); the threads are kept within half the
+  // process's limit of open files, as in the votes of a correction.
+  const int threads = threads_within_open_file_limit(
+      std::max(1, num_threads), 2, "Position statistics (molecules.parquet and one label file per thread)");
   const std::size_t n_labelings = labelings.size();
 
   std::vector<double> cell_mean_distance(n_cells, 0.0);

@@ -2257,7 +2257,8 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
     std::vector<std::string> crops = {std::string()};
   };
   const int n_tasks = static_cast<int>(row_groups.size());
-  const int threads = std::max(1, std::min(num_threads, n_tasks));
+  const int threads = threads_within_open_file_limit(
+      std::max(1, std::min(num_threads, n_tasks)), 1, "Parsing the Xenium transcript file (one reader per thread)");
   std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
   auto open_reader = [&]() {
     auto file = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open Xenium transcript parquet");
@@ -2478,8 +2479,19 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
   std::vector<int> cell_of_group;
   std::vector<int> gene_of_group;
   const double no_distance = std::numeric_limits<double>::quiet_NaN();
-  ordered_parallel<ParsedGroup>(
-      n_tasks, threads, parse_group,
+  // The parsed row groups wait for the collecting thread, which takes them
+  // in file order. Their memory (about 50 bytes per row, more while a group
+  // is parsed) is bounded by the rows handed out and not yet collected: at
+  // most 2^21 rows per thread, the amount of the usual two row groups of
+  // 2^20 rows of a Xenium file per thread. Larger row groups are parsed
+  // fewer at a time, and a row group larger than the bound on its own.
+  constexpr std::int64_t rows_in_flight_per_thread = std::int64_t(1) << 21;
+  const auto rows_of_task = [&](int task) {
+    const int rg = row_groups[static_cast<std::size_t>(task)];
+    return group_first_row[static_cast<std::size_t>(rg) + 1] - group_first_row[static_cast<std::size_t>(rg)];
+  };
+  ordered_parallel_within<ParsedGroup>(
+      n_tasks, threads, rows_in_flight_per_thread * threads, rows_of_task, parse_group,
       [&](int task, ParsedGroup& group) {
         ++groups_done;
         out.scanned_rows += group.rows;
@@ -4324,7 +4336,9 @@ CellCountMatrix load_input_store_counts(const std::string& store_dir, int num_th
         group_start[static_cast<std::size_t>(rg)] + metadata->RowGroup(rg)->num_rows();
   }
   const std::size_t n_cells = out.cells.cell_ids.size();
-  const int threads = std::max(1, std::min(num_threads, std::max(n_row_groups, 1)));
+  const int threads = threads_within_open_file_limit(
+      std::max(1, std::min(num_threads, std::max(n_row_groups, 1))), 1,
+      "Reading the store's cell-gene counts (one reader per thread)");
   std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
   auto reader_of = [&](int worker) -> parquet::arrow::FileReader& {
     auto& reader = readers[static_cast<std::size_t>(worker)];
@@ -4734,8 +4748,9 @@ std::uint64_t molecule_mark(std::int64_t gene_idx, std::int64_t cell_idx) {
 }
 
 // Calls fn(row_group, reader) for every row group of a Parquet file, on up
-// to num_threads threads, each with a reader of its own. The first exception
-// of a thread stops the others and is thrown again here.
+// to num_threads threads, each with a reader of its own. An exception stops
+// the reading, and the error of the first failing row group is thrown again
+// here.
 template <class Fn>
 void for_each_row_group(
     const std::string& path,
@@ -4749,12 +4764,12 @@ void for_each_row_group(
     metadata = reader->metadata();
   }
   const int n_groups = metadata->num_row_groups();
-  const int threads = std::max(1, std::min(num_threads, n_groups));
-  std::atomic<int> next{0};
-  std::exception_ptr error;
-  std::mutex error_mutex;
-  auto work = [&]() {
-    try {
+  const int threads = threads_within_open_file_limit(
+      std::max(1, std::min(num_threads, n_groups)), 1, "Reading " + path);
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+  parallelize_on_demand(threads, n_groups, 1, [&](int worker, int first, int length) {
+    auto& reader = readers[static_cast<std::size_t>(worker)];
+    if (!reader) {
       auto input = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open parquet input");
       parquet::ArrowReaderProperties properties;
       properties.set_use_threads(false);
@@ -4763,26 +4778,10 @@ void for_each_row_group(
       parquet::arrow::FileReaderBuilder builder;
       arrow_check(builder.Open(input, parquet::default_reader_properties(), metadata), "Open parquet reader");
       builder.properties(properties);
-      auto reader = arrow_unwrap(builder.Build(), "Build parquet reader");
-      while (true) {
-        const int group = next.fetch_add(1);
-        if (group >= n_groups) break;
-        fn(group, *reader);
-      }
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(error_mutex);
-      if (!error) error = std::current_exception();
-      next.store(n_groups);
+      reader = arrow_unwrap(builder.Build(), "Build parquet reader");
     }
-  };
-  if (threads == 1) {
-    work();
-  } else {
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
-    for (auto& thread : pool) thread.join();
-  }
-  if (error) std::rethrow_exception(error);
+    for (int group = first; group < first + length; ++group) fn(group, *reader);
+  });
 }
 
 // First row of every row group of a Parquet file, then the number of rows.

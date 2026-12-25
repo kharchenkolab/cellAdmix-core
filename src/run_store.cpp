@@ -2802,6 +2802,18 @@ RunCorrectionResult correct_run(
   // readers of its own; what depends on the order of the molecules is done
   // by this thread, which takes the row groups in their order.
   const int threads = std::max(1, std::min(options.num_threads, std::max(n_row_groups, 1)));
+  // Each thread of the votes holds molecules.parquet and the label file of
+  // every member open, each thread of the writing molecules.parquet; the
+  // number of threads is lowered where these would take more than half the
+  // files the process may open.
+  int n_member_files = 0;
+  for (const auto& file : member_files) n_member_files += file ? 1 : 0;
+  const int vote_threads = threads_within_open_file_limit(
+      threads, 1 + n_member_files,
+      "Votes of the correction (molecules.parquet and " + std::to_string(n_member_files) +
+          " member label files per thread)");
+  const int kept_threads = threads_within_open_file_limit(
+      threads, 1, "Writing of the corrected run (molecules.parquet per thread)");
   const auto molecules_metadata = metadata;
   auto open_molecules = [&]() {
     auto own = open_parquet_file_reader(manifest.paths.molecules_parquet, molecules_metadata);
@@ -2961,9 +2973,9 @@ RunCorrectionResult correct_run(
       std::vector<std::unique_ptr<IntColumnRangeReader>> members;
       std::vector<std::vector<int>> member_labels;
     };
-    std::vector<VoteReaders> vote_readers(static_cast<std::size_t>(threads));
+    std::vector<VoteReaders> vote_readers(static_cast<std::size_t>(vote_threads));
     ordered_parallel<VotedGroup>(
-        n_row_groups, threads,
+        n_row_groups, vote_threads,
         [&](int worker, int rg) {
           auto& own = vote_readers[static_cast<std::size_t>(worker)];
           if (!own.molecules) {
@@ -3194,7 +3206,7 @@ RunCorrectionResult correct_run(
       std::vector<double> x, y, z, margin, qv, distance;
       std::vector<std::string> transcript_id;
     };
-    std::vector<std::unique_ptr<parquet::arrow::FileReader>> kept_readers(static_cast<std::size_t>(threads));
+    std::vector<std::unique_ptr<parquet::arrow::FileReader>> kept_readers(static_cast<std::size_t>(kept_threads));
     // Every crop of the parent was given its index when the rows were laid
     // out, so the threads only look it up.
     const auto crop_of_parent = [&](int parent_crop) { return new_crop_of_parent.at(parent_crop); };
@@ -3212,7 +3224,7 @@ RunCorrectionResult correct_run(
         wanted.push_back(rg);
       }
       ordered_parallel<KeptRows>(
-          static_cast<int>(wanted.size()), threads,
+          static_cast<int>(wanted.size()), kept_threads,
           [&](int worker, int task) {
             auto& own = kept_readers[static_cast<std::size_t>(worker)];
             if (!own) own = open_molecules();
@@ -3400,8 +3412,8 @@ namespace {
 // group at a time.
 // The row groups are read on up to num_threads threads, each with a reader
 // of its own, so visit is called from several threads at once and in no
-// fixed order of rows; the first exception of a thread stops the others and
-// is thrown again here.
+// fixed order of rows; an exception stops the reading, and the error of the
+// first failing row group is thrown again here.
 template <class Visit>
 void for_each_int64_value(const std::string& path, const std::string& column, int num_threads, Visit&& visit) {
   int col = 0;
@@ -3420,43 +3432,27 @@ void for_each_int64_value(const std::string& path, const std::string& column, in
     }
   }
   const int n_groups = static_cast<int>(starts.size());
-  const int threads = std::max(1, std::min(num_threads, n_groups));
-  std::atomic<int> next{0};
-  std::exception_ptr error;
-  std::mutex error_mutex;
-  auto work = [&]() {
-    try {
-      auto reader = open_parquet_file_reader(path, metadata);
+  const int threads = threads_within_open_file_limit(
+      std::max(1, std::min(num_threads, n_groups)), 1, "Reading column " + column + " of " + path);
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+  parallelize_on_demand(threads, n_groups, 1, [&](int worker, int first, int length) {
+    auto& reader = readers[static_cast<std::size_t>(worker)];
+    if (!reader) reader = open_parquet_file_reader(path, metadata);
+    for (int rg = first; rg < first + length; ++rg) {
+      auto batches = arrow_unwrap(
+          reader->GetRecordBatchReader({rg}, {col}), "Get parquet column batch reader");
+      std::shared_ptr<arrow::RecordBatch> batch;
+      std::int64_t row = starts[static_cast<std::size_t>(rg)];
       while (true) {
-        const int rg = next.fetch_add(1);
-        if (rg >= n_groups) break;
-        auto batches = arrow_unwrap(
-            reader->GetRecordBatchReader({rg}, {col}), "Get parquet column batch reader");
-        std::shared_ptr<arrow::RecordBatch> batch;
-        std::int64_t row = starts[static_cast<std::size_t>(rg)];
-        while (true) {
-          arrow_check(batches->ReadNext(&batch), "Read parquet column batch");
-          if (!batch) break;
-          NumericArrayView view(batch->column(0));
-          for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
-            visit(row, static_cast<std::int64_t>(view.value(i)));
-          }
+        arrow_check(batches->ReadNext(&batch), "Read parquet column batch");
+        if (!batch) break;
+        NumericArrayView view(batch->column(0));
+        for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
+          visit(row, static_cast<std::int64_t>(view.value(i)));
         }
       }
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(error_mutex);
-      if (!error) error = std::current_exception();
-      next.store(n_groups);
     }
-  };
-  if (threads == 1) {
-    work();
-  } else {
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
-    for (auto& thread : pool) thread.join();
-  }
-  if (error) std::rethrow_exception(error);
+  });
 }
 
 std::int64_t parquet_row_count(const std::string& path) {
@@ -3735,53 +3731,37 @@ CorrectionSourceRows read_removal_file(const std::string& path, bool states, int
   out.state.assign(static_cast<std::size_t>(out.n_source_rows), std::int8_t(-1));
   const std::shared_ptr<parquet::FileMetaData> shared_metadata = metadata;
   // Row groups are read side by side into their own ranges of the states.
-  const int threads = std::max(1, std::min(num_threads, n_groups));
-  std::atomic<int> next{0};
-  std::exception_ptr error;
-  std::mutex error_mutex;
-  auto work = [&]() {
-    try {
-      auto own = open_parquet_file_reader(path, shared_metadata);
+  const int threads = threads_within_open_file_limit(
+      std::max(1, std::min(num_threads, n_groups)), 1, "Reading removal file " + path);
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+  parallelize_on_demand(threads, n_groups, 1, [&](int worker, int first_group, int length) {
+    auto& own = readers[static_cast<std::size_t>(worker)];
+    if (!own) own = open_parquet_file_reader(path, shared_metadata);
+    for (int rg = first_group; rg < first_group + length; ++rg) {
+      auto batches = arrow_unwrap(own->GetRecordBatchReader({rg}, {column}), "Read removal states");
+      std::shared_ptr<arrow::RecordBatch> batch;
+      std::size_t row = static_cast<std::size_t>(starts[static_cast<std::size_t>(rg)]);
       while (true) {
-        const int rg = next.fetch_add(1);
-        if (rg >= n_groups) break;
-        auto batches = arrow_unwrap(own->GetRecordBatchReader({rg}, {column}), "Read removal states");
-        std::shared_ptr<arrow::RecordBatch> batch;
-        std::size_t row = static_cast<std::size_t>(starts[static_cast<std::size_t>(rg)]);
-        while (true) {
-          arrow_check(batches->ReadNext(&batch), "Read removal state batch");
-          if (!batch) break;
-          const auto column_array = batch->column(0);
-          if (column_array->null_count() > 0) {
-            throw std::runtime_error("removal file " + path + " has missing states");
-          }
-          if (column_array->type_id() == arrow::Type::INT8) {
-            const auto values = std::static_pointer_cast<arrow::Int8Array>(column_array);
-            std::copy(values->raw_values(), values->raw_values() + values->length(), out.state.begin() + row);
-            row += static_cast<std::size_t>(values->length());
-          } else {
-            // A file rewritten by another tool may hold a wider integer type.
-            NumericArrayView view(column_array);
-            for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
-              out.state[row] = static_cast<std::int8_t>(view.value(i));
-            }
+        arrow_check(batches->ReadNext(&batch), "Read removal state batch");
+        if (!batch) break;
+        const auto column_array = batch->column(0);
+        if (column_array->null_count() > 0) {
+          throw std::runtime_error("removal file " + path + " has missing states");
+        }
+        if (column_array->type_id() == arrow::Type::INT8) {
+          const auto values = std::static_pointer_cast<arrow::Int8Array>(column_array);
+          std::copy(values->raw_values(), values->raw_values() + values->length(), out.state.begin() + row);
+          row += static_cast<std::size_t>(values->length());
+        } else {
+          // A file rewritten by another tool may hold a wider integer type.
+          NumericArrayView view(column_array);
+          for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
+            out.state[row] = static_cast<std::int8_t>(view.value(i));
           }
         }
       }
-    } catch (...) {
-      std::lock_guard<std::mutex> lock(error_mutex);
-      if (!error) error = std::current_exception();
-      next.store(n_groups);
     }
-  };
-  if (threads == 1) {
-    work();
-  } else {
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
-    for (auto& thread : pool) thread.join();
-  }
-  if (error) std::rethrow_exception(error);
+  });
 
   const std::string recorded_digest = out.state_digest;
   const std::int64_t recorded[3] = {out.n_kept, out.n_removed, out.n_not_seen};

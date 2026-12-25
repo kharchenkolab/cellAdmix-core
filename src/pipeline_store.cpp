@@ -1393,7 +1393,9 @@ SparseRowMatrix build_store_training_ncv(
     std::vector<double> values;
   };
   const int k = ncv_k + 1;   // the molecule itself and its ncv_k nearest
-  const int threads = std::max(1, std::min<int>(num_threads, static_cast<int>(ranges.size())));
+  const int threads = threads_within_open_file_limit(
+      std::max(1, std::min<int>(num_threads, static_cast<int>(ranges.size()))), 1,
+      "Sampled neighborhood matrix (the store's molecules.parquet per thread)");
   const InputStoreMoleculeReader first_reader(store_dir, false);
   std::vector<std::unique_ptr<InputStoreMoleculeReader>> readers(static_cast<std::size_t>(threads));
 
@@ -1947,7 +1949,9 @@ StorePipelineResult run_basic_pipeline_store(
     double smoothing_sec = 0.0;
   };
   const int n_blocks = static_cast<int>(block_ranges.size());
-  const int block_threads = std::max(1, std::min(options.num_threads, n_blocks));
+  const int block_threads = threads_within_open_file_limit(
+      std::max(1, std::min(options.num_threads, n_blocks)), 1,
+      "Molecule blocks (the store's molecules.parquet per thread)");
   const int threads_in_block = std::max(1, options.num_threads / block_threads);
   const InputStoreMoleculeReader first_block_reader(store_dir, false);
   std::vector<std::unique_ptr<InputStoreMoleculeReader>> block_readers(static_cast<std::size_t>(block_threads));
