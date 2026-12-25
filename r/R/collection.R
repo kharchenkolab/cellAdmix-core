@@ -1832,7 +1832,8 @@ CellAdmixCollectionGenerativeModel <- R6::R6Class(
           sa <- sub[[paste0("share_", a)]]; sb <- sub[[paste0("share_", b)]]
           w <- sqrt(sub[[paste0("molecules_", a)]] * sub[[paste0("molecules_", b)]])
           genes <- union(rownames(totals[[a]]$molecules), rownames(totals[[b]]$molecules))
-          get <- function(m, col) { v <- m[genes, col]; v[is.na(v)] <- 0; v }
+          # (a gene that one of the two samples lacks counts as zero there)
+          get <- function(m, col) { v <- m[match(genes, rownames(m)), col]; v[is.na(v)] <- 0; v }
           pa <- get(totals[[a]]$molecules, t); pb <- get(totals[[b]]$molecules, t)
           ra <- pa - get(totals[[a]]$removed, t); rb <- pb - get(totals[[b]]$removed, t)
           rows[[length(rows) + 1]] <- data.frame(

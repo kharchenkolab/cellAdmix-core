@@ -1,0 +1,65 @@
+"""The generative model on several samples: the comparison of its samples'
+removals.
+
+Two samples whose gene lists differ (one expresses a gene the other
+lacks) are fitted alike, and the tables that compare their removals count
+a gene a sample lacks as absent there."""
+
+import sys
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parent))
+from test_generative import make_split_bundle  # noqa: E402
+from test_generative_identity import AUDIT  # noqa: E402
+
+
+class GenerativeCollectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from celladmix import CellAdmix, CellAdmixCollection
+
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        datasets = {}
+        # the first sample's B cells next to A express r0, a gene the second sample does not hold
+        for name, seed, response in (("s1", 11, True), ("s2", 12, False)):
+            annotation, _ = make_split_bundle(root / f"bundle_{name}", seed=seed, response=response, side=26)
+            datasets[name] = CellAdmix(str(root / f"bundle_{name}"), output_dir=str(root / f"out_{name}"),
+                                       annotation=annotation.set_index("cell_id")["cell_type"], num_threads=2)
+        cls.collection = CellAdmixCollection(datasets)
+        cls.collection.fit(rank=2, ncv_k=6, graph_k=4, nmf_iterations=20, nmf_n_runs=1, nmf_train_max_rows=200,
+                           seed=11, verbose=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            cls.audits = cls.collection.audit_admixture(**AUDIT)
+            cls.model = cls.audits.fit_generative(num_threads=2, verbose=False, neighbor_k=24, induced_z=4.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_the_removals_of_samples_with_different_gene_lists_are_compared(self):
+        genes = {s: set(map(str, m._genes)) for s, m in self.model.models.items()}
+        self.assertIn("r0", genes["s1"])
+        self.assertNotIn("r0", genes["s2"])
+        shares = self.model.removed_shares(min_molecules=10)
+        r0 = shares[shares["gene"] == "r0"]
+        self.assertGreater(len(r0), 0)
+        self.assertTrue(r0["share_s2"].isna().all())
+        self.assertTrue(r0["molecules_s1"].notna().all())
+        div = self.model.divergence(min_molecules=10)
+        self.assertEqual(sorted(div["cell_type"]), ["A", "B"])
+        self.assertTrue(np.isfinite(div[["tv_before", "tv_after", "share_difference"]].to_numpy()).all())
+        self.assertTrue((div["genes"] > 0).all())
+        # the gene only one sample holds moves the distance between the two profiles of B
+        b = div.set_index("cell_type").loc["B"]
+        self.assertGreater(float(b["tv_before"]), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
