@@ -119,7 +119,7 @@ threads_test_digests <- function(root) {
 # The store, a fit with three restarts of the inverse-square-root KL
 # factorization and two corrections (by the run's own labels and by the
 # vote of the three restarts) on `threads` threads, with the package of
-# 97c6803 as with the present one. Returns the digests of the files and the
+# the build before the threads as with the present one. Returns the digests of the files and the
 # final objectives of the restarts.
 threads_test_base_outputs <- function(bundle, annotation, out, threads) {
   types <- sort(unique(annotation$cell_type))

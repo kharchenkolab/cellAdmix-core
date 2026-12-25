@@ -1,7 +1,7 @@
 """Write data/base_identity_python.tsv: the digests of the files of the
 scenario of test_thread_independence.base_identity_outputs on one thread,
 with the package installed in the Python that runs this script (for the
-fixture of the repository: the tree of commit 97c6803).
+fixture of the repository: the build before the threads).
 
 usage: python make_base_identity.py [output file] [description of the package]"""
 

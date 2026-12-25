@@ -1,7 +1,7 @@
 # Write data/base_identity_r.tsv: the digests of the files of the scenario of
 # threads_test_base_outputs (helper-thread-identity.R) on one thread, with the
 # cellAdmixCore package found first on the library path (for the fixture of
-# the repository: the tree of commit 97c6803).
+# the repository: the build before the threads).
 #
 # usage (from this directory): Rscript make_base_identity.R [output file] [description of the package]
 

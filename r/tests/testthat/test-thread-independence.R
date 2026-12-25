@@ -12,8 +12,8 @@
 # The second test compares the outputs of a fit with three restarts of the
 # inverse-square-root KL factorization and two corrections with digests of
 # the files the package wrote on one thread before the threaded store build,
-# fit and correction (data/base_identity_r.tsv, made with the tree of commit
-# 97c6803 by make_base_identity.R). On one thread a single KL restart and the
+# fit and correction (data/base_identity_r.tsv, made with the build before the
+# threads by make_base_identity.R). On one thread a single KL restart and the
 # training loss had their sums in the order the threaded code now keeps on
 # every number of threads; with several threads they differed in the last
 # digits, so the digests are made on one thread.

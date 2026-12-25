@@ -12,8 +12,8 @@ of the restarts and the training loss are compared as numbers.
 The second test compares the outputs of a fit with three restarts of the
 inverse-square-root KL factorization and two corrections with digests of
 the files the package wrote on one thread before the threaded store build,
-fit and correction (``data/base_identity_python.tsv``, made with the tree of
-commit 97c6803 by ``python make_base_identity.py``). On one thread a single
+fit and correction (``data/base_identity_python.tsv``, made with the build
+before the threads by ``python make_base_identity.py``). On one thread a single
 KL restart and the training loss had their sums in the order the threaded
 code now keeps on every number of threads; with several threads they
 differed in the last digits, so the digests are made on one thread."""
@@ -86,7 +86,7 @@ def base_identity_outputs(bundle, annotation, out, threads):
     """The store, a fit with three restarts of the inverse-square-root KL
     factorization and two corrections (by the run's own labels and by the
     vote of the three restarts), on the given number of threads; with the
-    package of 97c6803 as with the present one. Returns the digests of the
+    package of the build before the threads as with the present one. Returns the digests of the
     files and the final objectives of the restarts."""
     from celladmix import CellAdmix, _core
 
@@ -204,7 +204,7 @@ class ThreadIndependenceTests(unittest.TestCase):
                               f"{created_by!r}: their bytes cannot be compared")
             self.assertEqual(sorted(got), sorted(recorded))
             different = [name for name in recorded if got[name] != recorded[name]]
-            self.assertEqual(different, [], f"outputs on {threads} threads that differ from those of 97c6803")
+            self.assertEqual(different, [], f"outputs on {threads} threads that differ from those of the build before the threads")
 
 
 if __name__ == "__main__":
