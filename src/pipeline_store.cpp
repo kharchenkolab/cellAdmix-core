@@ -26,6 +26,8 @@
 #include "celladmix/graph.hpp"
 #include "celladmix/input_store.hpp"
 #include "celladmix/ncv.hpp"
+#include "celladmix/parallel.hpp"
+#include "celladmix/spatial.hpp"
 #include "celladmix/nmf_euclidean.hpp"
 #include "celladmix/nmf_kl.hpp"
 #include "celladmix/nmf_stability.hpp"
@@ -833,8 +835,11 @@ LocalTrainingTable load_training_table(
     out.table.cells.push_back(cells.cell_ids[cell]);
   }
 
-  std::unordered_map<StoreRow, int> global_row_to_local;
-  global_row_to_local.reserve(selection.global_rows.size());
+  // The molecules of a cell are consecutive rows of the store and stay
+  // consecutive in the table: the table row of a sampled molecule follows
+  // from where its cell starts in the table.
+  std::vector<std::int64_t> cell_table_start(cells.size(), -1);
+  InputStoreMoleculeReader reader(store_dir);
   constexpr std::int64_t max_span = 512 * 1024;
   constexpr std::int64_t max_gap = 32 * 1024;
   std::size_t pos = 0;
@@ -853,7 +858,7 @@ LocalTrainingTable load_training_table(
       ++next;
     }
 
-    const auto block = load_input_store_molecule_range(store_dir, range_start, range_end);
+    const auto block = reader.read_positions(range_start, range_end);
     for (std::size_t row = 0; row < block.size(); ++row) {
       const int global_cell = block.cell_idx[row];
       if (global_cell < 0 ||
@@ -864,24 +869,26 @@ LocalTrainingTable load_training_table(
       const int local_cell = global_to_local_cell[static_cast<std::size_t>(global_cell)];
       require_molecule_table_capacity(
           static_cast<std::int64_t>(out.table.x.size()) + 1, kTrainingTableStep);
-      const int local_row = static_cast<int>(out.table.x.size());
+      if (cell_table_start[static_cast<std::size_t>(global_cell)] < 0) {
+        cell_table_start[static_cast<std::size_t>(global_cell)] = static_cast<std::int64_t>(out.table.x.size());
+      }
       out.table.x.push_back(block.x[row]);
       out.table.y.push_back(block.y[row]);
       out.table.z.push_back(block.z[row]);
       out.table.gene_index.push_back(block.gene_idx[row]);
       out.table.cell_index.push_back(local_cell);
-      global_row_to_local.emplace(block.row_index[row], local_row);
     }
     pos = next;
   }
 
   out.query_indices.reserve(selection.global_rows.size());
-  for (const StoreRow global : selection.global_rows) {
-    const auto it = global_row_to_local.find(global);
-    if (it == global_row_to_local.end()) {
+  for (std::size_t i = 0; i < selection.global_rows.size(); ++i) {
+    const std::size_t cell = static_cast<std::size_t>(selection.cell_indices[i]);
+    const std::int64_t within = selection.global_rows[i] - offsets[cell].start;
+    if (cell_table_start[cell] < 0 || within < 0 || selection.global_rows[i] >= offsets[cell].end) {
       throw std::runtime_error("sampled training row was not found in loaded store molecules");
     }
-    out.query_indices.push_back(it->second);
+    out.query_indices.push_back(static_cast<int>(cell_table_start[cell] + within));
   }
   return out;
 }
@@ -917,6 +924,7 @@ LocalTrainingTable load_training_table_from_row_lists(
   std::unordered_set<StoreRow> wanted_lookup(wanted_rows.begin(), wanted_rows.end());
   std::unordered_map<StoreRow, int> global_row_to_local;
   global_row_to_local.reserve(selection.global_rows.size());
+  InputStoreMoleculeReader reader(store_dir);
 
   constexpr std::int64_t max_span = 512 * 1024;
   constexpr std::int64_t max_gap = 32 * 1024;
@@ -933,7 +941,7 @@ LocalTrainingTable load_training_table_from_row_lists(
       ++next;
     }
 
-    const auto block = load_input_store_molecule_range(store_dir, range_start, range_end);
+    const auto block = reader.read(range_start, range_end);
     for (std::size_t row = 0; row < block.size(); ++row) {
       const StoreRow global_row = block.row_index[row];
       if (wanted_lookup.find(global_row) == wanted_lookup.end()) continue;
@@ -1314,6 +1322,160 @@ void write_cells_parquet(
 
 }  // namespace
 
+SparseRowMatrix build_store_training_ncv(
+    const std::string& store_dir,
+    int n_genes,
+    const std::vector<InputStoreCellOffset>& offsets,
+    const TrainingRowSample& sample,
+    int ncv_k,
+    int num_threads,
+    const std::function<void(std::int64_t, std::int64_t)>& progress,
+    std::int64_t max_span,
+    std::int64_t max_gap) {
+  const std::size_t n_rows = sample.rows.size();
+  if (sample.cells.size() != n_rows) {
+    throw std::runtime_error("sampled training rows and their cells differ in number");
+  }
+  // The sampled rows are in ascending order, so the rows of a cell follow
+  // each other: one entry per cell with its first sampled row.
+  struct SampledCell {
+    int cell = 0;
+    std::size_t first = 0;   // position of its first sampled row
+    std::size_t last = 0;    // one past its last
+  };
+  std::vector<SampledCell> sampled;
+  for (std::size_t i = 0; i < n_rows; ++i) {
+    const int cell = sample.cells[i];
+    if (cell < 0 || static_cast<std::size_t>(cell) >= offsets.size() ||
+        sample.rows[i] < offsets[static_cast<std::size_t>(cell)].start ||
+        sample.rows[i] >= offsets[static_cast<std::size_t>(cell)].end) {
+      throw std::runtime_error("sampled training row was not found in loaded store molecules");
+    }
+    if (i > 0 && sample.rows[i] <= sample.rows[i - 1]) {
+      throw std::runtime_error("sampled training rows are not in ascending order");
+    }
+    if (sampled.empty() || sampled.back().cell != cell) sampled.push_back({cell, i, i});
+    sampled.back().last = i + 1;
+  }
+  // Ranges of rows to read: neighboring sampled cells are read together as
+  // long as the rows between them are few and the range stays short.
+  struct Range {
+    std::size_t first = 0;   // first sampled cell
+    std::size_t last = 0;    // one past the last
+  };
+  std::vector<Range> ranges;
+  for (std::size_t pos = 0; pos < sampled.size();) {
+    const std::int64_t range_start = offsets[static_cast<std::size_t>(sampled[pos].cell)].start;
+    std::int64_t range_end = offsets[static_cast<std::size_t>(sampled[pos].cell)].end;
+    std::size_t next = pos + 1;
+    while (next < sampled.size()) {
+      const auto& offset = offsets[static_cast<std::size_t>(sampled[next].cell)];
+      if (offset.start - range_end > max_gap) break;
+      if (offset.end - range_start > max_span) break;
+      range_end = std::max(range_end, offset.end);
+      ++next;
+    }
+    ranges.push_back({pos, next});
+    pos = next;
+  }
+
+  // One sparse row per sampled molecule: its genes in ascending order.
+  struct RangeRows {
+    std::vector<int> row_start;   // per sampled row of the range, and the end of the last
+    std::vector<int> indices;
+    std::vector<double> values;
+  };
+  const int k = ncv_k + 1;   // the molecule itself and its ncv_k nearest
+  const int threads = std::max(1, std::min<int>(num_threads, static_cast<int>(ranges.size())));
+  const InputStoreMoleculeReader first_reader(store_dir, false);
+  std::vector<std::unique_ptr<InputStoreMoleculeReader>> readers(static_cast<std::size_t>(threads));
+
+  std::vector<int> indptr;
+  std::vector<int> indices;
+  std::vector<double> values;
+  indptr.reserve(n_rows + 1);
+  indptr.push_back(0);
+  std::int64_t rows_done = 0;
+  auto last_progress = std::chrono::steady_clock::now();
+  ordered_parallel<RangeRows>(
+      static_cast<int>(ranges.size()), threads,
+      [&](int worker, int task) {
+        auto& reader = readers[static_cast<std::size_t>(worker)];
+        if (!reader) reader = std::make_unique<InputStoreMoleculeReader>(first_reader, false);
+        const Range& range = ranges[static_cast<std::size_t>(task)];
+        const std::int64_t range_start = offsets[static_cast<std::size_t>(sampled[range.first].cell)].start;
+        const std::int64_t range_end = offsets[static_cast<std::size_t>(sampled[range.last - 1].cell)].end;
+        const auto block = reader->read_positions(range_start, range_end);
+        if (static_cast<std::int64_t>(block.size()) != range_end - range_start) {
+          throw std::runtime_error("the molecule file of the input store is shorter than its cell offsets");
+        }
+        RangeRows out;
+        out.row_start.push_back(0);
+        std::vector<int> touched;
+        std::vector<double> counts(static_cast<std::size_t>(n_genes), 0.0);
+        TranscriptTable cell_table;
+        for (std::size_t s = range.first; s < range.last; ++s) {
+          const SampledCell& entry = sampled[s];
+          const auto& offset = offsets[static_cast<std::size_t>(entry.cell)];
+          const std::size_t lo = static_cast<std::size_t>(offset.start - range_start);
+          const std::size_t hi = static_cast<std::size_t>(offset.end - range_start);
+          for (std::size_t row = lo; row < hi; ++row) {
+            if (block.cell_idx[row] != entry.cell) {
+              throw std::runtime_error("the molecule file of the input store does not follow its cell offsets");
+            }
+            if (block.gene_idx[row] < 0 || block.gene_idx[row] >= n_genes) {
+              throw std::runtime_error("gene_idx out of range in the molecules of the input store");
+            }
+          }
+          // The molecules of the cell in the order of the store: the order
+          // in which a table of all sampled cells holds them, so the search
+          // tree of the cell and its answers are the same.
+          cell_table.x.assign(block.x.begin() + static_cast<std::ptrdiff_t>(lo), block.x.begin() + static_cast<std::ptrdiff_t>(hi));
+          cell_table.y.assign(block.y.begin() + static_cast<std::ptrdiff_t>(lo), block.y.begin() + static_cast<std::ptrdiff_t>(hi));
+          cell_table.z.assign(block.z.begin() + static_cast<std::ptrdiff_t>(lo), block.z.begin() + static_cast<std::ptrdiff_t>(hi));
+          const SpatialKnnIndex index(cell_table);
+          for (std::size_t i = entry.first; i < entry.last; ++i) {
+            const int query = static_cast<int>(sample.rows[i] - offset.start);
+            touched.clear();
+            for (const auto& hit : index.query(query, k, true)) {
+              const int gene = block.gene_idx[lo + static_cast<std::size_t>(hit.index)];
+              if (counts[static_cast<std::size_t>(gene)] == 0.0) touched.push_back(gene);
+              counts[static_cast<std::size_t>(gene)] += 1.0;
+            }
+            std::sort(touched.begin(), touched.end());
+            for (const int gene : touched) {
+              out.indices.push_back(gene);
+              out.values.push_back(counts[static_cast<std::size_t>(gene)]);
+              counts[static_cast<std::size_t>(gene)] = 0.0;
+            }
+            out.row_start.push_back(static_cast<int>(out.indices.size()));
+          }
+        }
+        return out;
+      },
+      [&](int, RangeRows& rows) {
+        const std::size_t base = indices.size();
+        if (base + rows.indices.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+          throw std::runtime_error("the sampled training matrix has more than 2^31 - 1 entries; lower nmf_train_max_rows");
+        }
+        indices.insert(indices.end(), rows.indices.begin(), rows.indices.end());
+        values.insert(values.end(), rows.values.begin(), rows.values.end());
+        for (std::size_t r = 1; r < rows.row_start.size(); ++r) {
+          indptr.push_back(static_cast<int>(base) + rows.row_start[r]);
+        }
+        rows_done += static_cast<std::int64_t>(rows.row_start.size()) - 1;
+        if (progress) {
+          const auto now = std::chrono::steady_clock::now();
+          if (std::chrono::duration<double>(now - last_progress).count() >= 60.0) {
+            progress(rows_done, static_cast<std::int64_t>(n_rows));
+            last_progress = now;
+          }
+        }
+      });
+  return SparseRowMatrix(
+      static_cast<int>(n_rows), n_genes, std::move(indptr), std::move(indices), std::move(values));
+}
+
 TrainingRowSample sample_store_training_rows(
     const std::vector<InputStoreCellOffset>& offsets,
     const std::vector<std::string>& cell_strata,
@@ -1455,19 +1617,47 @@ StorePipelineResult run_basic_pipeline_store(
   }
 
   stage_start = std::chrono::steady_clock::now();
-  auto training_table = analysis_crop.has_value()
-      ? load_training_table_from_row_lists(
-            store_dir,
-            counts.genes,
-            counts.cells,
-            scope.local_cell_by_global,
-            scope.crop_rows_by_cell,
-            selection)
-      : load_training_table(store_dir, counts.genes, counts.cells, offsets, selection);
-  std::vector<int> training_local_query_indices = training_table.query_indices;
-  NcvOptions train_ncv_options = ncv_options;
-  train_ncv_options.query_indices = training_local_query_indices;
-  const auto raw_training_ncv = build_sparse_ncv_matrix(training_table.table, train_ncv_options);
+  // The sampled rows of a whole store are searched cell by cell as the
+  // cells are read (build_store_training_ncv). The table of the molecules of
+  // the cells that hold them is loaded only where it is used further: for
+  // the rows of a crop, which are a part of each cell's rows, and for the
+  // report of the sampled rows.
+  LocalTrainingTable training_table;
+  std::vector<int> training_local_query_indices;
+  SparseRowMatrix raw_training_ncv;
+  if (analysis_crop.has_value()) {
+    training_table = load_training_table_from_row_lists(
+        store_dir,
+        counts.genes,
+        counts.cells,
+        scope.local_cell_by_global,
+        scope.crop_rows_by_cell,
+        selection);
+    training_local_query_indices = training_table.query_indices;
+    NcvOptions train_ncv_options = ncv_options;
+    train_ncv_options.query_indices = training_local_query_indices;
+    train_ncv_options.num_threads = options.num_threads;
+    raw_training_ncv = build_sparse_ncv_matrix(training_table.table, train_ncv_options);
+  } else {
+    raw_training_ncv = build_store_training_ncv(
+        store_dir,
+        static_cast<int>(counts.genes.size()),
+        offsets,
+        TrainingRowSample{selection.global_rows, selection.cell_indices},
+        options.ncv_k,
+        options.num_threads,
+        [&](std::int64_t done, std::int64_t total) {
+          if (!verbose) return;
+          emit_info(
+              pipeline_start,
+              "Sampled NCV matrix: " + std::to_string(done) + " of " + std::to_string(total) + " training rows",
+              -1.0);
+        });
+    if (report_ncv_umap) {
+      training_table = load_training_table(store_dir, counts.genes, counts.cells, offsets, selection);
+      training_local_query_indices = training_table.query_indices;
+    }
+  }
   const auto compact_training = compact_training_ncv(raw_training_ncv);
   if (compact_training.matrix.rows() == 0 || compact_training.matrix.cols() == 0) {
     throw std::runtime_error("No usable sampled NCV rows/columns remained after training-matrix filtering");
@@ -1476,7 +1666,9 @@ StorePipelineResult run_basic_pipeline_store(
       compact_training.kept_rows.size() != selection.global_rows.size()) {
     selection.global_rows = subset_vector(selection.global_rows, compact_training.kept_rows);
     selection.cell_indices = subset_vector(selection.cell_indices, compact_training.kept_rows);
-    training_local_query_indices = subset_vector(training_local_query_indices, compact_training.kept_rows);
+    if (!training_local_query_indices.empty()) {
+      training_local_query_indices = subset_vector(training_local_query_indices, compact_training.kept_rows);
+    }
   }
   result.timing.training_ncv_sec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count();

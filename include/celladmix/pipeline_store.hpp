@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <cstdint>
 #include <string>
@@ -45,6 +46,28 @@ TrainingRowSample sample_store_training_rows(
     int max_rows,
     unsigned int seed,
     int min_molecules);
+
+// The neighborhood composition of sampled training rows of an input store:
+// one row per sampled molecule, with the number of molecules of each gene
+// among its ncv_k nearest molecules of the same cell and itself. The cells
+// that hold sampled rows are read from the store in ranges of rows on
+// num_threads threads, each with a reader of its own, and the rows of a cell
+// are searched as soon as the cell is read: no table of the molecules of all
+// those cells is held. The matrix does not depend on the number of threads.
+// progress, when given, receives the number of sampled rows done and their
+// total about once a minute. Neighboring sampled cells are read in one range
+// as long as the range stays within max_span rows and no more than max_gap
+// rows of other cells lie between them.
+SparseRowMatrix build_store_training_ncv(
+    const std::string& store_dir,
+    int n_genes,
+    const std::vector<InputStoreCellOffset>& offsets,
+    const TrainingRowSample& sample,
+    int ncv_k,
+    int num_threads,
+    const std::function<void(std::int64_t, std::int64_t)>& progress = {},
+    std::int64_t max_span = 512 * 1024,
+    std::int64_t max_gap = 32 * 1024);
 
 // Loss of a persisted run's sampled training rows under given gene profiles
 // (row-major, rank x the run's genes), in the run's own NMF objective. Row

@@ -15,6 +15,10 @@ struct NcvOptions {
   bool include_self = true;
   bool within_cell = true;
   std::vector<int> query_indices;
+  // Threads for the rows of build_ncv_matrix and build_sparse_ncv_matrix
+  // within cells (the cells are searched independently; the matrix does not
+  // depend on the number of threads).
+  int num_threads = 1;
 };
 
 struct NcvFeatureTransform {

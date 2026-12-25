@@ -352,7 +352,10 @@ void fill_kl_projected_sparse_row(
   }
 }
 
-// Visit NCV rows in query order and expose each row through a sparse scratch buffer.
+// Visit the NCV rows and expose each row through a sparse scratch buffer.
+// Within cells the cells are searched on options.num_threads threads: the
+// callback is called from those threads, once per row, and must write
+// nothing but what belongs to its row.
 template <class Callback>
 void for_each_ncv_row(
     const TranscriptTable& table,
@@ -383,24 +386,37 @@ void for_each_ncv_row(
     query_positions_by_cell[static_cast<std::size_t>(cell)].push_back(static_cast<int>(qi));
   }
 
+  std::vector<int> cells_with_queries;
   for (std::size_t cell = 0; cell < by_cell.size(); ++cell) {
-    const auto& members = by_cell[cell];
-    const auto& query_positions = query_positions_by_cell[cell];
-    if (members.empty() || query_positions.empty()) {
-      continue;
+    if (!by_cell[cell].empty() && !query_positions_by_cell[cell].empty()) {
+      cells_with_queries.push_back(static_cast<int>(cell));
     }
-
-    const SpatialKnnIndex cell_index(table, members);
-    for (const int qi : query_positions) {
-      scratch.begin_row();
+  }
+  auto search_cell = [&](int cell, NcvScratch& cell_scratch) {
+    const SpatialKnnIndex cell_index(table, by_cell[static_cast<std::size_t>(cell)]);
+    for (const int qi : query_positions_by_cell[static_cast<std::size_t>(cell)]) {
+      cell_scratch.begin_row();
       const int query = queries[static_cast<std::size_t>(qi)];
       const auto hits = cell_index.query(query, options.k, options.include_self);
       for (const auto& hit : hits) {
-        scratch.add(table.gene_index[static_cast<std::size_t>(hit.index)], 1.0);
+        cell_scratch.add(table.gene_index[static_cast<std::size_t>(hit.index)], 1.0);
       }
-      callback(qi, scratch);
+      callback(qi, cell_scratch);
     }
+  };
+  const int threads = effective_threads(options.num_threads, static_cast<int>(cells_with_queries.size()));
+  if (threads <= 1) {
+    for (const int cell : cells_with_queries) search_cell(cell, scratch);
+    return;
   }
+  parallelize_on_demand(
+      threads, static_cast<int>(cells_with_queries.size()), 16,
+      [&](int, int start, int length) {
+        NcvScratch own(static_cast<int>(table.num_genes()));
+        for (int i = start; i < start + length; ++i) {
+          search_cell(cells_with_queries[static_cast<std::size_t>(i)], own);
+        }
+      });
 }
 
 }  // namespace
@@ -431,7 +447,6 @@ SparseRowMatrix build_sparse_ncv_matrix(const TranscriptTable& table, const NcvO
   const auto queries = normalize_queries(table, options);
   std::vector<std::vector<int>> row_indices(static_cast<std::size_t>(queries.size()));
   std::vector<std::vector<double>> row_values(static_cast<std::size_t>(queries.size()));
-  std::size_t total_nnz = 0;
   for_each_ncv_row(table, options, [&](int qi, const NcvScratch& scratch) {
     auto touched = scratch.touched;
     std::sort(touched.begin(), touched.end());
@@ -443,8 +458,9 @@ SparseRowMatrix build_sparse_ncv_matrix(const TranscriptTable& table, const NcvO
       indices.push_back(gene);
       values.push_back(scratch.counts[static_cast<std::size_t>(gene)]);
     }
-    total_nnz += touched.size();
   });
+  std::size_t total_nnz = 0;
+  for (const auto& row : row_indices) total_nnz += row.size();
 
   std::vector<int> indptr;
   std::vector<int> indices;

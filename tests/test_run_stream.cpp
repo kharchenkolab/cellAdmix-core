@@ -1842,3 +1842,106 @@ TEST_CASE("The neighbor counts and nearest distances of cells do not depend on t
   }
 }
 
+TEST_CASE("The sampled neighborhood matrix of a store is the one of the table of its cells on any number of threads") {
+  const auto& f = stream_fixture();
+  const std::string store = (f.root / "input_store").string();
+  const auto offsets = load_input_store_cell_offsets(store);
+  const auto data = load_input_store_numeric_data(store);   // every molecule, in the order of the store
+  const int n_genes = static_cast<int>(data.transcripts.genes.size());
+  auto same = [](const SparseRowMatrix& a, const SparseRowMatrix& b) {
+    return a.rows() == b.rows() && a.cols() == b.cols() && a.indptr() == b.indptr() &&
+        a.indices() == b.indices() && a.values() == b.values();
+  };
+  const std::vector<std::string> strata(offsets.size(), "all");
+  // Samples: a few rows of some cells, about one row of every third cell
+  // (cells without sampled rows between the others), and every row.
+  for (const int max_rows : {400, 45, 0}) {
+    const auto sample = sample_store_training_rows(offsets, strata, max_rows, 7U, 8);
+    REQUIRE(!sample.rows.empty());
+    for (const int ncv_k : {6, 200}) {   // 200: more than a cell holds
+      NcvOptions options;
+      options.k = ncv_k + 1;
+      options.include_self = true;
+      options.within_cell = true;
+      options.query_indices.assign(sample.rows.begin(), sample.rows.end());
+      const SparseRowMatrix want = build_sparse_ncv_matrix(data.transcripts, options);
+      REQUIRE(want.rows() == static_cast<int>(sample.rows.size()));
+      REQUIRE(want.values().size() > sample.rows.size());
+      // The table builder on several threads.
+      for (const int threads : {2, 5}) {
+        options.num_threads = threads;
+        REQUIRE(same(build_sparse_ncv_matrix(data.transcripts, options), want));
+      }
+      // The store builder: one range for the whole store, and ranges of a
+      // few cells each (so that row groups are shared between ranges and a
+      // range runs over several row groups), on one and on several threads.
+      for (const auto& [span, gap] : std::vector<std::pair<std::int64_t, std::int64_t>>{{512 * 1024, 32 * 1024}, {300, 40}, {1, 0}}) {
+        for (const int threads : {1, 3, 8}) {
+          std::int64_t reported = -1;
+          const SparseRowMatrix got = build_store_training_ncv(
+              store, n_genes, offsets, sample, ncv_k, threads,
+              [&](std::int64_t done, std::int64_t) { reported = done; }, span, gap);
+          REQUIRE(same(got, want));
+          REQUIRE(reported <= static_cast<std::int64_t>(sample.rows.size()));
+        }
+      }
+    }
+  }
+  // Rows that are not rows of their cells, or out of order, are refused.
+  auto sample = sample_store_training_rows(offsets, strata, 45, 7U, 8);
+  auto wrong_cell = sample;
+  wrong_cell.cells[0] = wrong_cell.cells.back();
+  REQUIRE(!thrown_message([&] { build_store_training_ncv(store, n_genes, offsets, wrong_cell, 6, 2); }).empty());
+  auto unordered = sample;
+  std::swap(unordered.rows[0], unordered.rows[1]);
+  std::swap(unordered.cells[0], unordered.cells[1]);
+  REQUIRE(!thrown_message([&] { build_store_training_ncv(store, n_genes, offsets, unordered, 6, 2); }).empty());
+}
+
+TEST_CASE("A store molecule reader kept open gives the rows of single reads") {
+  const auto& f = stream_fixture();
+  const std::string store = (f.root / "input_store").string();
+  InputStoreMoleculeReader reader(store);
+  const InputStoreMoleculeReader second(reader, false);
+  InputStoreMoleculeReader other(second, false);
+  const std::int64_t n = reader.n_rows();
+  REQUIRE(n > 3000);
+  REQUIRE(other.n_rows() == n);
+  // ranges inside one row group (512 rows), over several, at both ends, empty
+  const std::vector<std::pair<std::int64_t, std::int64_t>> ranges = {
+      {0, 1}, {0, 512}, {511, 513}, {100, 1900}, {1024, 1536}, {n - 7, n}, {0, n}, {700, 700}};
+  for (const auto& [start, end] : ranges) {
+    const auto want = load_input_store_molecule_range(store, start, end);
+    REQUIRE(static_cast<std::int64_t>(want.size()) == end - start);
+    for (auto* r : {&reader, &other}) {
+      const auto got = r->read(start, end);
+      REQUIRE(got.row_index == want.row_index);
+      REQUIRE(got.obs_id == want.obs_id);
+      REQUIRE(got.cell_idx == want.cell_idx);
+      REQUIRE(got.gene_idx == want.gene_idx);
+      REQUIRE(got.x == want.x);
+      REQUIRE(got.y == want.y);
+      REQUIRE(got.z == want.z);
+      REQUIRE(got.qv == want.qv);
+      REQUIRE(got.crop_id == want.crop_id);
+      const auto positions = r->read_positions(start, end);
+      REQUIRE(positions.cell_idx == want.cell_idx);
+      REQUIRE(positions.gene_idx == want.gene_idx);
+      REQUIRE(positions.x == want.x);
+      REQUIRE(positions.y == want.y);
+      REQUIRE(positions.z == want.z);
+      REQUIRE(positions.row_index.empty());
+    }
+    if (end > start) {
+      REQUIRE(want.row_index.front() == start);
+      REQUIRE(want.row_index.back() == end - 1);
+    }
+  }
+  // the rows of the whole file are those of the table of all molecules
+  const auto data = load_input_store_numeric_data(store);
+  const auto all = reader.read(0, n);
+  REQUIRE(all.x == data.transcripts.x);
+  REQUIRE(all.gene_idx == data.transcripts.gene_index);
+  REQUIRE(!thrown_message([&] { reader.read(5, 2); }).empty());
+}
+
