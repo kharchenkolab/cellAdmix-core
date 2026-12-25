@@ -633,17 +633,20 @@ class CellAdmixCollectionScore:
                 return _rules_in_sample(table, member, carried[s])
             return {"rules": table, "member": member}
 
+        # The vote in each sample is an independent job; the samples are
+        # processed concurrently within the thread budget, each on its share
+        # of the threads.
+        workers = _parallel_workers(num_threads, 1, len(samples))
+        threads_per_sample = max(1, int(num_threads or 1) // max(1, int(workers)))
+
         def vote_in_sample(s):
             applied = in_sample(s)
             if member_rules is None:
-                return fits[s]._correct_run(applied["rules"], name=name)
+                return fits[s]._correct_run(applied["rules"], name=name, num_threads=threads_per_sample)
             return fits[s]._correct_run(applied["rules"], name=name, rule_members=applied["member"],
-                                        min_votes=min_votes)
+                                        min_votes=min_votes, num_threads=threads_per_sample)
 
-        # The vote in each sample is an independent single-threaded job; the
-        # samples are processed concurrently within the thread budget.
-        manifests = _run_jobs(vote_in_sample, samples,
-                              workers=_parallel_workers(num_threads, 1, len(samples)))
+        manifests = _run_jobs(vote_in_sample, samples, workers=workers)
         corrections = {s: fits[s]._make_correction(name, manifest, in_sample(s)["rules"])
                        for s, manifest in zip(samples, manifests)}
         if member_rules is not None:

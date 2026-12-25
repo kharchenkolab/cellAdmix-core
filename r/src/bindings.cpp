@@ -6007,7 +6007,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     SEXP rule_member_sexp,
     SEXP min_votes_sexp,
     SEXP limit_sexp,
-    SEXP removal_file_sexp) {
+    SEXP removal_file_sexp,
+    SEXP num_threads_sexp) {
   try {
     const DataFrame rules = as<DataFrame>(rules_sexp);
     if (!rules.containsElementNamed("factor") || !rules.containsElementNamed("target_cell_type")) {
@@ -6080,6 +6081,9 @@ extern "C" SEXP _cellAdmixCore_celladmix_correct_run(
     }
     // The removal file of the corrected run, written into out_dir.
     options.removal_file = Rf_isNull(removal_file_sexp) ? true : as<bool>(removal_file_sexp);
+    // Threads that read the molecules; the corrected run is the same on any
+    // number of them.
+    options.num_threads = Rf_isNull(num_threads_sexp) ? 1 : std::max(1, as<int>(num_threads_sexp));
 
     const auto result = celladmix::correct_run(
         as<std::string>(path_sexp),

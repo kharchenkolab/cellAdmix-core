@@ -224,7 +224,9 @@ class CellAdmixScore:
             # run is written unchanged and removes nothing.
             if table.empty:
                 none = pd.DataFrame({"factor": pd.Series(dtype=int), "target_cell_type": pd.Series(dtype=str)})
-                manifest = self.fit._correct_run(none, name=name, removal_file=removal_file, **kwargs)
+                manifest = self.fit._correct_run(
+                    none, name=name, removal_file=removal_file,
+                    num_threads=int(getattr(self.fit.dataset, "num_threads", 1) or 1), **kwargs)
                 return self.fit._make_correction(name, manifest, table)
             return self.fit.correct(table, name=name, removal_file=removal_file, **kwargs)
 

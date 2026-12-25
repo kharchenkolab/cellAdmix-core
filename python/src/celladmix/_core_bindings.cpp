@@ -1680,7 +1680,8 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<double>& limit_amounts,
          double limit_scale,
          unsigned int limit_seed,
-         bool removal_file) {
+         bool removal_file,
+         int num_threads) {
         // Ensemble voting: each rule belongs to one member labeling (-1 =
         // the run's own labels); a molecule is removed when at least
         // min_votes member labelings remove it. Correction rules are
@@ -1704,6 +1705,9 @@ PYBIND11_MODULE(_core, m) {
         options.limit_seed = limit_seed;
         // The removal file of the corrected run, written into out_dir.
         options.removal_file = removal_file;
+        // Threads that read the molecules; the corrected run is the same on
+        // any number of them.
+        options.num_threads = std::max(1, num_threads);
 
         celladmix::RunCorrectionResult result;
         {
@@ -1743,7 +1747,8 @@ PYBIND11_MODULE(_core, m) {
       py::arg("limit_amounts") = std::vector<double>{},
       py::arg("limit_scale") = 1.0,
       py::arg("limit_seed") = 0u,
-      py::arg("removal_file") = true);
+      py::arg("removal_file") = true,
+      py::arg("num_threads") = 1);
 
   m.def(
       "realize_run",

@@ -282,7 +282,8 @@ CellAdmixFit <- R6::R6Class(
           out_dir = out_dir,
           annotation = score_obj$annotation_vector(),
           limit = limit,
-          removal_file = removal_file
+          removal_file = removal_file,
+          num_threads = .celladmix_fit_threads(self)
         )
       } else {
         min_votes <- max(1L, as.integer(ceiling(vote * length(members))))
@@ -294,7 +295,8 @@ CellAdmixFit <- R6::R6Class(
           rule_member = member_rules$member,
           min_votes = min_votes,
           limit = limit,
-          removal_file = removal_file
+          removal_file = removal_file,
+          num_threads = .celladmix_fit_threads(self)
         )
         rules$support <- .celladmix_rule_support(rules, member_rules$pair_sets)
         message(sprintf(

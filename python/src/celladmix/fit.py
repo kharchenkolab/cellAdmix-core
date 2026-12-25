@@ -364,16 +364,19 @@ class CellAdmixFit:
             raise ValueError("rules table is empty")
         manifest = self._correct_run(rules, name=name, rule_members=rule_members, min_votes=min_votes,
                                      limit=limit, limit_scale=limit_scale, limit_seed=limit_seed,
-                                     removal_file=removal_file)
+                                     removal_file=removal_file,
+                                     num_threads=int(getattr(self.dataset, "num_threads", 1) or 1))
         return self._make_correction(name, manifest, rules)
 
     def _correct_run(self, rules: pd.DataFrame, *, name: str, rule_members=None,
                      min_votes: int = 1, limit=None, limit_scale: float = 1.0,
-                     limit_seed: int = 0, removal_file: bool = True) -> dict:
+                     limit_seed: int = 0, removal_file: bool = True,
+                     num_threads: int = 1) -> dict:
         """Write the corrected run and return its manifest; an empty rule
         table writes the run unchanged. ``limit`` caps the removal and
         ``removal_file`` writes the run's removal file as in
-        :meth:`correct`."""
+        :meth:`correct`. The molecules are read on ``num_threads`` threads;
+        the corrected run is the same on any number of them."""
         cell_ids, labels = annotation_vectors(self.dataset.annotation)
         return _core.correct_run(
             str(self.run_path),
@@ -390,6 +393,7 @@ class CellAdmixFit:
             limit_scale=float(limit_scale),
             limit_seed=int(limit_seed),
             removal_file=bool(removal_file),
+            num_threads=max(1, int(num_threads)),
         )
 
     def _make_correction(self, name: str, manifest: dict, rules: pd.DataFrame):

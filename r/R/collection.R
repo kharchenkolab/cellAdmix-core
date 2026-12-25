@@ -802,18 +802,25 @@ CellAdmixCollectionScore <- R6::R6Class(
           list(rules = table, member = member_rules$member)
         }
       }
+      # The vote in each sample is an independent job; the samples are
+      # processed concurrently within the thread budget, each on its share
+      # of the threads.
+      vote_workers <- .celladmix_parallel_workers(num_threads, 1L, length(samples))
+      threads_per_sample <- max(1L, as.integer(num_threads %||% 1L) %/% max(1L, as.integer(vote_workers)))
       corrected_runs <- .celladmix_run_jobs(samples, function(sample) {
         fit <- fits[[sample]]
         out_dir <- file.path(fit$run$paths$corrected_dir, name)
         annotation <- self$sample_scores[[sample]]$annotation_vector()
         applied <- in_sample(sample)
         if (is.null(member_rules)) {
-          celladmix_correct(fit$run, rules = applied$rules, out_dir = out_dir, annotation = annotation)
+          celladmix_correct(fit$run, rules = applied$rules, out_dir = out_dir, annotation = annotation,
+            num_threads = threads_per_sample)
         } else {
           celladmix_correct(fit$run, rules = applied$rules, out_dir = out_dir,
-            annotation = annotation, rule_member = applied$member, min_votes = min_votes)
+            annotation = annotation, rule_member = applied$member, min_votes = min_votes,
+            num_threads = threads_per_sample)
         }
-      }, workers = .celladmix_parallel_workers(num_threads, 1L, length(samples)))
+      }, workers = vote_workers)
       corrections <- lapply(samples, function(sample) {
         fit <- fits[[sample]]
         correction <- CellAdmixCorrection$new(name, fit, self$sample_scores[[sample]],

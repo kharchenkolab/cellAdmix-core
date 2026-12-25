@@ -3272,6 +3272,8 @@ celladmix_plot_coherence_heatmap <- function(
 #' @param removal_file Write the corrected run's removal file
 #'   (`correction_removal.parquet`) into `out_dir`; `FALSE` removes an
 #'   existing one.
+#' @param num_threads Threads that read the molecules for the votes and the
+#'   writing; the corrected run is the same on any number of them.
 #'
 #' @return A `celladmix_correction_run` object.
 #' @keywords internal
@@ -3286,7 +3288,8 @@ celladmix_correct <- function(
     rule_member = NULL,
     min_votes = 1L,
     limit = NULL,
-    removal_file = TRUE
+    removal_file = TRUE,
+    num_threads = 1L
   ) {
   if (!inherits(run, "celladmix_run")) {
     stop("celladmix_correct() expects a celladmix_run")
@@ -3301,7 +3304,7 @@ celladmix_correct <- function(
   .celladmix_make_run_object(
     .celladmix_correct_run(run$path, rules, out_dir = out_dir, cell_types = cell_types,
       rule_member = rule_member, min_votes = min_votes, limit = limit,
-      removal_file = removal_file),
+      removal_file = removal_file, num_threads = num_threads),
     class = "celladmix_correction_run"
   )
 }
