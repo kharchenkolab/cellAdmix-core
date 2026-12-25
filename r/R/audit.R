@@ -2337,19 +2337,17 @@ CellAdmixGenerativeModel <- R6::R6Class(
     .pattern_matrix = function() {
       counts <- private$.counts
       if (!.celladmix_is_core_counts(counts)) return(counts)
-      m <- if (!is.null(counts$env$matrix)) counts$env$matrix else .celladmix_build_held_matrix(counts)
       # The removal is aligned with the entries of the counts in the core,
-      # cell after cell. The matrix of a count accessor holds the same
-      # cells in the same order; were it otherwise, the matrix is made from
-      # the entries in the core themselves.
-      if (!identical(colnames(m), counts$cells) || !identical(rownames(m), counts$genes) ||
-          length(m@x) != counts$n_entries) {
-        raw <- .Call("_cellAdmixCore_celladmix_cell_gene_counts_sparse", .celladmix_core_ptr(counts),
-          PACKAGE = "cellAdmixCore")
-        raw$cell_type <- rep(NA_character_, length(raw$cells))
-        m <- .celladmix_sparse_counts_from_raw(raw)
+      # cell after cell: the matrix kept with the counts serves when it
+      # holds the same cells and genes in the same order, and otherwise the
+      # matrix is made from the entries in the core themselves (without
+      # reading the run again).
+      m <- counts$env$matrix
+      if (!is.null(m) && identical(colnames(m), counts$cells) && identical(rownames(m), counts$genes) &&
+          length(m@x) == counts$n_entries) {
+        return(m)
       }
-      m
+      .celladmix_core_matrix(counts)
     },
     # Molecules of each of the given cells (positions among the cells).
     .cell_totals = function(cols) {

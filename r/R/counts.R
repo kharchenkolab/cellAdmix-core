@@ -151,6 +151,25 @@
   }
 }
 
+# The counts held in the core as a new sparse matrix (genes x cells) made
+# from the entries in the core themselves, cells and genes in the order of
+# the counts, not kept. For the counts of a fit the matrix carries the
+# stored cell types of the run as the attribute cell_type, as fit$counts()
+# gives them.
+.celladmix_core_matrix <- function(counts) {
+  raw <- .Call("_cellAdmixCore_celladmix_cell_gene_counts_sparse", .celladmix_core_ptr(counts),
+    PACKAGE = "cellAdmixCore")
+  raw$cell_type <- rep(NA_character_, length(raw$cells))
+  source <- counts$source
+  if (isTRUE(source$accessor) && identical(source$kind, "run")) {
+    table <- tryCatch(.celladmix_collect_run_cells(source$path), error = function(e) NULL)
+    stored <- if (is.null(table) || is.null(table$cell_type)) NULL else
+      as.character(table$cell_type)[match(raw$cells, as.character(table$cell_id))]
+    raw$cell_type <- if (is.null(stored)) rep("", length(raw$cells)) else ifelse(is.na(stored), "", stored)
+  }
+  .celladmix_sparse_counts_from_raw(raw)
+}
+
 # The counts as a sparse matrix (genes x cells). For counts held in the
 # core the matrix is built once, when a step first asks for it, and kept.
 .celladmix_held_matrix <- function(counts) {
