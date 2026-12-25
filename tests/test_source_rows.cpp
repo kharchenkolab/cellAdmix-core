@@ -26,6 +26,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <new>
 #include <random>
 #include <set>
 #include <sstream>
@@ -980,44 +981,82 @@ TEST_CASE("A Xenium store is the same on any number of threads") {
       "genes.parquet", "cells.parquet", "cell_gene_counts.parquet", "molecules.parquet",
       "cell_offsets.parquet", "source_rows.parquet"};
   // The bundle of the tests above (transcripts in row groups of 300 rows:
-  // cells and genes first occur in different row groups), and one whose
-  // transcript file also holds overlaps_nucleus as a number and as text,
-  // nucleus_distance, and cell ids that are numbers.
+  // cells and genes first occur in different row groups), and bundles whose
+  // transcript file holds cell ids that are numbers, nucleus_distance, and
+  // overlaps_nucleus as a number, as text, and as a dictionary of text; and
+  // one that marks the control features with is_gene instead of
+  // codeword_category.
   const auto plain = make_bundle("celladmix_store_threads");
-  auto with_nucleus = make_bundle("celladmix_store_threads_nucleus");
-  {
+  enum class Form { number, text, dictionary, is_gene };
+  const auto nucleus_bundle = [](const std::string& stem, Form form) {
+    auto bundle = make_bundle(stem);
     arrow::UInt64Builder transcript_id;
     arrow::Int32Builder cell_id;
     arrow::StringBuilder feature_name, category, overlaps_text;
     arrow::FloatBuilder x, y, z, qv, distance;
     arrow::UInt8Builder overlaps;
-    const auto& rows = with_nucleus.rows;
+    arrow::BooleanBuilder is_gene;
+    arrow::Int32Builder overlaps_index;   // into the dictionary {"0", "1", "false", "true"}
+    const auto& rows = bundle.rows;
     for (std::size_t i = 0; i < rows.size(); ++i) {
       ok(transcript_id.Append(1000 + i));
       ok(cell_id.Append(rows[i].cell == "UNASSIGNED" ? -1 : std::stoi(rows[i].cell.substr(4)) + 1));
       ok(feature_name.Append(rows[i].feature));
       ok(category.Append(rows[i].category));
+      ok(is_gene.Append(rows[i].category == "predesigned_gene"));
       ok(x.Append(rows[i].x));
       ok(y.Append(rows[i].y));
       ok(z.Append(rows[i].z));
       ok(qv.Append(rows[i].qv));
-      if (i % 17 == 0) ok(overlaps.AppendNull()); else ok(overlaps.Append(static_cast<std::uint8_t>(i % 3 == 0 ? 1 : 0)));
+      // the same states in every form: missing, inside (1) or outside (0)
+      if (i % 17 == 0) {
+        ok(overlaps.AppendNull());
+        ok(overlaps_text.AppendNull());
+        ok(overlaps_index.AppendNull());
+      } else {
+        const bool inside = i % 3 == 0;
+        ok(overlaps.Append(static_cast<std::uint8_t>(inside ? 1 : 0)));
+        ok(overlaps_text.Append(inside ? (i % 2 == 0 ? "1" : "true") : (i % 2 == 0 ? "0" : "false")));
+        ok(overlaps_index.Append(inside ? (i % 2 == 0 ? 1 : 3) : (i % 2 == 0 ? 0 : 2)));
+      }
       ok(distance.Append(static_cast<float>((i % 50) * 0.25)));
     }
+    std::shared_ptr<arrow::Array> overlaps_array;
+    if (form == Form::text) {
+      overlaps_array = value_of(overlaps_text.Finish());
+    } else if (form == Form::dictionary) {
+      arrow::StringBuilder words;
+      for (const char* word : {"0", "1", "false", "true"}) ok(words.Append(word));
+      overlaps_array = value_of(arrow::DictionaryArray::FromArrays(
+          arrow::dictionary(arrow::int32(), arrow::utf8()), value_of(overlaps_index.Finish()),
+          value_of(words.Finish())));
+    } else {
+      overlaps_array = value_of(overlaps.Finish());
+    }
+    std::vector<std::shared_ptr<arrow::Field>> fields = {
+        arrow::field("transcript_id", arrow::uint64()), arrow::field("cell_id", arrow::int32()),
+        arrow::field("feature_name", arrow::utf8()), arrow::field("x_location", arrow::float32()),
+        arrow::field("y_location", arrow::float32()), arrow::field("z_location", arrow::float32()),
+        arrow::field("qv", arrow::float32()),
+        form == Form::is_gene ? arrow::field("is_gene", arrow::boolean()) : arrow::field("codeword_category", arrow::utf8()),
+        arrow::field("overlaps_nucleus", overlaps_array->type()), arrow::field("nucleus_distance", arrow::float32())};
     const auto table = arrow::Table::Make(
-        arrow::schema({arrow::field("transcript_id", arrow::uint64()), arrow::field("cell_id", arrow::int32()),
-                       arrow::field("feature_name", arrow::utf8()), arrow::field("x_location", arrow::float32()),
-                       arrow::field("y_location", arrow::float32()), arrow::field("z_location", arrow::float32()),
-                       arrow::field("qv", arrow::float32()), arrow::field("codeword_category", arrow::utf8()),
-                       arrow::field("overlaps_nucleus", arrow::uint8()), arrow::field("nucleus_distance", arrow::float32())}),
+        arrow::schema(fields),
         {value_of(transcript_id.Finish()), value_of(cell_id.Finish()), value_of(feature_name.Finish()),
          value_of(x.Finish()), value_of(y.Finish()), value_of(z.Finish()), value_of(qv.Finish()),
-         value_of(category.Finish()), value_of(overlaps.Finish()), value_of(distance.Finish())});
-    auto sink = value_of(arrow::io::FileOutputStream::Open((with_nucleus.dir / "transcripts.parquet").string()));
-    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 257));
+         form == Form::is_gene ? value_of(is_gene.Finish()) : value_of(category.Finish()), overlaps_array,
+         value_of(distance.Finish())});
+    auto sink = value_of(arrow::io::FileOutputStream::Open((bundle.dir / "transcripts.parquet").string()));
+    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 257, parquet::default_writer_properties(),
+                                  parquet::ArrowWriterProperties::Builder().store_schema()->build()));
     ok(sink->Close());
-    fs::remove(with_nucleus.dir / "cells.parquet");
-  }
+    fs::remove(bundle.dir / "cells.parquet");
+    return bundle;
+  };
+  const auto with_nucleus = nucleus_bundle("celladmix_store_threads_nucleus", Form::number);
+  const auto nucleus_text = nucleus_bundle("celladmix_store_threads_nucleus_text", Form::text);
+  const auto nucleus_dictionary = nucleus_bundle("celladmix_store_threads_nucleus_dictionary", Form::dictionary);
+  const auto by_is_gene = nucleus_bundle("celladmix_store_threads_is_gene", Form::is_gene);
   struct Variant {
     const Bundle* bundle;
     double min_qv;
@@ -1040,7 +1079,13 @@ TEST_CASE("A Xenium store is the same on any number of threads") {
       {&plain, 12.0, {}, {}, true},
       {&with_nucleus, -1.0, {}, {}, false},
       {&with_nucleus, 15.0, {right}, {}, false},
+      {&nucleus_text, -1.0, {}, {}, false},
+      {&nucleus_dictionary, -1.0, {}, {}, false},
+      {&nucleus_dictionary, 15.0, {right}, {}, false},
+      {&by_is_gene, -1.0, {}, {}, false},
   };
+  // The store files of the first thread count of each variant.
+  std::vector<std::vector<std::string>> first_of_variant;
   int v = 0;
   for (const auto& variant : variants) {
     std::vector<std::string> first;
@@ -1066,7 +1111,13 @@ TEST_CASE("A Xenium store is the same on any number of threads") {
         first = bytes;
         n_molecules = manifest.n_molecules;
         REQUIRE(n_molecules > 500);
-        REQUIRE(manifest.has_overlaps_nucleus == (variant.bundle == &with_nucleus));
+        REQUIRE(manifest.has_overlaps_nucleus == (variant.bundle != &plain));
+        // Without filters the store holds enough molecules for the counting
+        // sort by cell to run in parts on several threads (1,024 molecules
+        // per part at least).
+        if (variant.min_qv < 0.0 && variant.crops.empty() && variant.cell_filter.empty()) {
+          REQUIRE(n_molecules >= 2 * 1024);
+        }
       } else {
         REQUIRE(manifest.n_molecules == n_molecules);
         for (std::size_t i = 0; i < files.size(); ++i) {
@@ -1076,7 +1127,19 @@ TEST_CASE("A Xenium store is the same on any number of threads") {
       }
       fs::remove_all(dir);
     }
+    first_of_variant.push_back(first);
     ++v;
+  }
+  // overlaps_nucleus as a number, as text and as a dictionary of text gives
+  // the same store; so do the control features marked by is_gene and by
+  // codeword_category (molecules and counts).
+  for (std::size_t i = 0; i < files.size(); ++i) {
+    REQUIRE(first_of_variant[6][i] == first_of_variant[4][i]);
+    REQUIRE(first_of_variant[7][i] == first_of_variant[4][i]);
+    REQUIRE(first_of_variant[8][i] == first_of_variant[5][i]);
+  }
+  for (const std::size_t i : {std::size_t(2), std::size_t(4)}) {   // counts and cell offsets
+    REQUIRE(first_of_variant[9][i] == first_of_variant[4][i]);
   }
   // The stores hold what the rows say: the first variant against the rows.
   {
@@ -1103,7 +1166,8 @@ TEST_CASE("A Xenium store is the same on any number of threads") {
     REQUIRE(data.transcripts.genes == genes);
     fs::remove_all(dir);
   }
-  fs::remove_all(plain.dir);
-  fs::remove_all(with_nucleus.dir);
+  for (const auto* bundle : {&plain, &with_nucleus, &nucleus_text, &nucleus_dictionary, &by_is_gene}) {
+    fs::remove_all(bundle->dir);
+  }
 }
 
