@@ -598,8 +598,12 @@ CellAdmixAudit <- R6::R6Class(
       # owned by two groups: when the group with the second-highest level
       # reaches the highest divided by the margin, the gene is contested
       # and untouchable in both. Returns a CellAdmixGenerativeModel.
-      counts <- .celladmix_held_matrix(private$.counts)
-      cells <- colnames(counts)
+      # The counts are read where the audit holds them: in the core for an
+      # audit of a fit or a dataset (no sparse matrix is built), as the slots
+      # of the matrix for an audit built from one.
+      held <- private$.counts
+      in_core <- .celladmix_is_core_counts(held)
+      cells <- .celladmix_held_cells(held)
       types <- sort(unique(private$.cell_types[!is.na(private$.cell_types)]))
       type_code <- stats::setNames(seq_along(types) - 1L, types)
       cell_tbl <- private$.cells
@@ -652,7 +656,8 @@ CellAdmixAudit <- R6::R6Class(
         }
       }
 
-      gene_names <- rownames(counts)
+      gene_names <- .celladmix_held_genes(held)
+      n_genes <- length(gene_names)
       source_level <- if (is.null(program_types)) as.character(types) else source_names
       if (is.null(decisions)) {
         own_pairs <- lapply(Filter(function(d) d$detected, private$.pair_defs), function(d) {
@@ -768,7 +773,7 @@ CellAdmixAudit <- R6::R6Class(
           if (!t %in% types) stop("unknown cell type in init: ", t)
           m <- init[[t]]
           if (is.null(dim(m))) m <- matrix(m, nrow = 1)
-          if (ncol(m) != nrow(counts)) {
+          if (ncol(m) != n_genes) {
             stop("init programs must have one column per gene")
           }
           for (k in seq_len(nrow(m))) {
@@ -806,10 +811,10 @@ CellAdmixAudit <- R6::R6Class(
       if (!is.null(num_threads)) options$num_threads <- num_threads
 
       res <- .celladmix_fit_generative(
-        counts_indptr = counts@p,
-        counts_indices = counts@i,
-        counts_values = counts@x,
-        n_genes = nrow(counts),
+        counts_indptr = if (in_core) integer(0) else held@p,
+        counts_indices = if (in_core) integer(0) else held@i,
+        counts_values = if (in_core) numeric(0) else held@x,
+        n_genes = n_genes,
         cell_ids = cells,
         x = cell_tbl$x[pos],
         y = cell_tbl$y[pos],
@@ -821,7 +826,8 @@ CellAdmixAudit <- R6::R6Class(
         factor_to_type = integer(0),
         programs_flat = programs_flat,
         program_type = program_type,
-        options = options)
+        options = options,
+        counts_ptr = if (in_core) .celladmix_core_ptr(held) else NULL)
 
       pair_source <- vapply(pair_names, `[[`, "", 1)
       pair_target <- vapply(pair_names, `[[`, "", 2)
@@ -840,7 +846,7 @@ CellAdmixAudit <- R6::R6Class(
       induced <- data.frame(
         source = pair_source[res$induced$pair + 1L],
         target = pair_target[res$induced$pair + 1L],
-        gene = rownames(counts)[res$induced$gene + 1L],
+        gene = gene_names[res$induced$gene + 1L],
         excess = res$induced$excess,
         expected = res$induced$expected,
         z = res$induced$z,
@@ -860,7 +866,6 @@ CellAdmixAudit <- R6::R6Class(
         stringsAsFactors = FALSE)
 
       # the fitted components, for the model's expectation per cell and gene
-      n_genes <- nrow(counts)
       programs <- list(); weights <- list(); cells_of <- list(); ambient_profile <- list()
       for (ti in seq_along(types)) {
         progs <- res$type_programs[[ti]]
@@ -869,7 +874,7 @@ CellAdmixAudit <- R6::R6Class(
         programs[[t]] <- matrix(progs, ncol = n_genes, byrow = TRUE)
         cols <- which(codes == ti - 1L)
         cells_of[[t]] <- cols
-        weights[[t]] <- do.call(rbind, lapply(res$cell_weights[cols], as.numeric))
+        weights[[t]] <- res$type_weights[[ti]]
         ambient_profile[[t]] <- as.numeric(res$type_ambient_profile[[ti]])
       }
       pair_profile <- list(); pair_induced_profile <- list(); pair_st <- list()
@@ -922,8 +927,7 @@ CellAdmixAudit <- R6::R6Class(
       used <- .celladmix_decisions(used_pairs, owners, used_induced, owners2 = owners2)
 
       CellAdmixGenerativeModel$new(
-        counts = counts, removed = res$removed,
-        removed_without_retention = res$removed_without_retention,
+        counts = held, removal = .celladmix_removal(res$removal),
         pairs = pairs_summary, induced = induced, composition = composition,
         n_programs = stats::setNames(res$n_programs_used, types),
         whole_cell_profiles = isTRUE(res$whole_cell_profiles),
@@ -1692,7 +1696,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
     close_types = NULL,
     decisions = NULL,
 
-    initialize = function(counts, removed, removed_without_retention,
+    initialize = function(counts, removal,
                           pairs, induced, composition, n_programs,
                           whole_cell_profiles, init, cell_types = NULL,
                           components = NULL, close_types = NULL, group_of = NULL,
@@ -1710,9 +1714,13 @@ CellAdmixGenerativeModel <- R6::R6Class(
       self$close_types <- if (is.null(close_types)) {
         data.frame(type_a = character(), type_b = character(), tv_distance = numeric())
       } else close_types
+      # counts: the counts the model was fitted on, as the audit holds them
+      # (in the core for an audit of a fit or a dataset, else a sparse
+      # matrix); removal: the two removals held in the core
+      # (.celladmix_removal), aligned with the entries of the counts taken
+      # cell after cell. The model holds no matrix of its own.
       private$.counts <- counts
-      private$.removed <- removed
-      private$.removed_strict <- removed_without_retention
+      private$.removal <- removal
       private$.composition <- composition
       private$.cell_types <- cell_types
       private$.components <- components
@@ -1722,24 +1730,52 @@ CellAdmixGenerativeModel <- R6::R6Class(
     },
 
     counts = function() {
-      # The original counts the model was fitted on (genes x cells).
-      private$.counts
+      # The original counts the model was fitted on, as a sparse matrix
+      # (genes x cells). For counts held in the core the matrix is built
+      # when first asked for and kept with the audit's counts.
+      .celladmix_held_matrix(private$.counts)
+    },
+
+    genes = function() {
+      # The genes of the model, in the order of the counts.
+      .celladmix_held_genes(private$.counts)
+    },
+
+    cells = function() {
+      # The cells of the model, in the order of the counts.
+      .celladmix_held_cells(private$.counts)
+    },
+
+    removed = function(retain_induced = TRUE) {
+      # The model's removal as a vector with one value per nonzero count,
+      # in the order of the entries of the count matrix by cell (fractional
+      # molecules); copied from the core at each call.
+      .celladmix_removal_values(private$.removal, retain_induced)
+    },
+
+    for_saving = function() {
+      # Copy the two removals into the R object, so that saveRDS() stores
+      # them with the model: the removal is held in the core and does not
+      # outlast the session, and a model read back from a file restores it
+      # from this copy at its first use. Returns the model.
+      .celladmix_removal_keep(private$.removal)
+      invisible(self)
     },
 
     coordinates = function() {
       # The x and y coordinates of the model's cells, one row per cell of
       # the count matrix.
       tbl <- private$.components$cell_table
-      pos <- match(colnames(private$.counts), as.character(tbl$cell_id))
+      pos <- match(self$cells(), as.character(tbl$cell_id))
       out <- cbind(x = as.numeric(tbl$x[pos]), y = as.numeric(tbl$y[pos]))
-      rownames(out) <- colnames(private$.counts)
+      rownames(out) <- self$cells()
       out
     },
 
     ambient_fraction = function() {
       # The fitted ambient fraction of each cell of the count matrix (0 for
       # cells of types no fitted pair enters).
-      stats::setNames(as.numeric(private$.components$ambient_scale), colnames(private$.counts))
+      stats::setNames(as.numeric(private$.components$ambient_scale), self$cells())
     },
 
     neighbor_counts = function() {
@@ -1748,7 +1784,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # the association test regresses on and the dose its table reports.
       # Rows are the cells, columns the types.
       ex <- private$.exposure()
-      cells <- colnames(private$.counts)
+      cells <- self$cells()
       rows <- match(cells, as.character(private$.components$cell_table$cell_id))
       out <- as.matrix(ex$counts[rows, , drop = FALSE])
       dimnames(out) <- list(cells, ex$types)
@@ -1760,7 +1796,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # least one such cell among their nearest neighbors and the mean number
       # of such neighbors: the dose beside the association test's effect.
       ex <- private$.exposure()
-      cells <- colnames(private$.counts)
+      cells <- self$cells()
       rows <- match(cells[!is.na(private$.cell_types[cells]) & private$.cell_types[cells] == target],
         as.character(private$.components$cell_table$cell_id))
       rows <- rows[!is.na(rows)]
@@ -1773,7 +1809,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # The fitted expression programs of every target type: a list named
       # by type of matrices, programs (rows, each a distribution over
       # genes) by genes (columns).
-      genes <- rownames(private$.counts)
+      genes <- self$genes()
       lapply(private$.components$programs, function(F) {
         F <- F / pmax(rowSums(F), .Machine$double.xmin)
         colnames(F) <- genes
@@ -1785,7 +1821,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # The fitted source profile of every pair (one share per gene, named
       # by gene), in a list named "<source> -> <target>".
       prof <- private$.components$pair_profile
-      genes <- rownames(private$.counts)
+      genes <- self$genes()
       lapply(prof, function(v) stats::setNames(as.numeric(v), genes))
     },
 
@@ -1794,12 +1830,12 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # (columns) over the typed cells, the material
       # celladmix_pool_decisions() pools for the gene ownership.
       labs <- private$.owner_labels
-      cols <- match(names(labs), colnames(private$.counts))
+      cols <- match(names(labs), self$cells())
       keep <- !is.na(cols)
       labs <- labs[keep]; cols <- cols[keep]
       levels <- sort(unique(labs))
-      out <- sapply(levels, function(l) Matrix::rowSums(private$.counts[, cols[labs == l], drop = FALSE]))
-      out <- matrix(out, nrow = nrow(private$.counts), dimnames = list(rownames(private$.counts), levels))
+      out <- sapply(levels, function(l) .celladmix_held_gene_sums(private$.counts, cols[labs == l]))
+      out <- matrix(out, nrow = length(self$genes()), dimnames = list(self$genes(), levels))
       out
     },
 
@@ -1819,14 +1855,12 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # used program_types). A large shared share with a small distance
       # marks a pair the annotation does not resolve.
       counts <- private$.counts
-      col_type <- as.character(private$.cell_types[colnames(counts)])
+      col_type <- as.character(private$.cell_types[self$cells()])
       types <- sort(unique(col_type[!is.na(col_type)]))
-      prof <- vapply(types, function(t) {
-        v <- Matrix::rowSums(counts[, which(col_type == t), drop = FALSE])
-        v / max(sum(v), 1)
-      }, numeric(nrow(counts)))
+      sums <- lapply(types, function(t) as.numeric(.celladmix_held_gene_sums(counts, which(col_type == t))))
+      prof <- vapply(sums, function(v) v / max(sum(v), 1), numeric(length(self$genes())))
       prof <- matrix(prof, ncol = length(types))
-      totals <- vapply(types, function(t) sum(counts[, which(col_type == t), drop = FALSE]), numeric(1))
+      totals <- vapply(sums, sum, numeric(1))
       owner <- max.col(prof, ties.method = "first")
       attributed <- list()
       for (i in seq_len(nrow(self$pairs))) {
@@ -1872,10 +1906,10 @@ CellAdmixGenerativeModel <- R6::R6Class(
       if (is.null(comp) || is.null(comp$programs[[target]])) {
         stop("no fitted pairs into ", target)
       }
-      n_genes <- nrow(private$.counts)
+      n_genes <- length(self$genes())
       cols <- comp$cells_of[[target]]
-      totals <- as.numeric(Matrix::colSums(private$.counts[, cols, drop = FALSE]))
-      cell_ids <- colnames(private$.counts)[cols]
+      totals <- private$.cell_totals(cols)
+      cell_ids <- self$cells()[cols]
       own <- (comp$weights[[target]] %*% comp$programs[[target]]) * totals
       admixed <- list(); induced <- list()
       for (key in names(comp$pair_profile)) {
@@ -1984,7 +2018,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       expo <- private$.exposure()
       both <- kernels == "both"
       if (both) dens <- private$.range(range_um)
-      counts <- private$.counts
+      counts <- self$counts()
       pos <- match(colnames(counts), as.character(comp$cell_table$cell_id))
       genes <- rownames(counts)
       flagged <- if (nrow(self$induced)) paste(self$induced$source, self$induced$target,
@@ -2096,11 +2130,10 @@ CellAdmixGenerativeModel <- R6::R6Class(
       called <- if ("called" %in% names(responses)) responses[responses$called, , drop = FALSE] else responses
       comp <- private$.components
       counts <- private$.counts
-      removed <- private$.removed
-      position <- counts
-      position@x <- as.numeric(seq_along(counts@x))
+      removed <- self$removed(TRUE)
+      genes <- self$genes()
       expo <- private$.exposure()
-      pos <- match(colnames(counts), as.character(comp$cell_table$cell_id))
+      pos <- match(self$cells(), as.character(comp$cell_table$cell_id))
       with_range <- "range_rate" %in% names(called)
       if (nrow(called)) {
         for (key in unique(paste(called$source, called$target, sep = " -> "))) {
@@ -2113,20 +2146,24 @@ CellAdmixGenerativeModel <- R6::R6Class(
             dens <- private$.range(c(rows$range_in_um[[1]], rows$range_out_um[[1]]))
             at_range <- as.numeric(dens$counts[pos[cols], s])
           }
+          # where the genes of the called rows lie among the entries of the target cells
+          row_genes <- match(rows$gene, genes)
+          where <- .celladmix_held_entry_positions(counts, row_genes[!is.na(row_genes)], cols,
+            private$.num_threads)
+          at <- 0L
           for (i in seq_len(nrow(rows))) {
-            g <- match(rows$gene[[i]], rownames(counts))
-            if (is.na(g)) next
+            if (is.na(row_genes[[i]])) next
+            at <- at + 1L
             response <- rows$contact_rate[[i]] * contact
             if (with_range) response <- response + rows$range_rate[[i]] * at_range
-            idx <- as.numeric(position[g, cols])
+            idx <- where[at, ]
             ok <- idx > 0
             removed[idx[ok]] <- pmax(removed[idx[ok]] - response[ok], 0)
           }
         }
       }
       model <- CellAdmixGenerativeModel$new(
-        counts = counts, removed = removed,
-        removed_without_retention = private$.removed_strict,
+        counts = counts, removal = .celladmix_removal_with(private$.removal, removed),
         pairs = self$pairs, induced = self$induced, composition = private$.composition,
         n_programs = self$n_programs, whole_cell_profiles = self$whole_cell_profiles,
         init = self$init, cell_types = private$.cell_types, components = comp,
@@ -2158,9 +2195,10 @@ CellAdmixGenerativeModel <- R6::R6Class(
     },
 
     removal = function(retain_induced = TRUE) {
-      # The model's removal as a genes x cells matrix (fractional molecules).
-      out <- private$.counts
-      out@x <- if (retain_induced) private$.removed else private$.removed_strict
+      # The model's removal as a genes x cells matrix (fractional
+      # molecules), built at each call.
+      out <- private$.pattern_matrix()
+      out@x <- self$removed(retain_induced)
       out
     },
 
@@ -2169,14 +2207,14 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # molecules per gene: a list with `molecules` and `removed`, genes x
       # types matrices; the material of the collection's removed shares and
       # divergence.
-      ct <- private$.cell_types[colnames(private$.counts)]
+      ct <- private$.cell_types[self$cells()]
       types <- sort(unique(ct[!is.na(ct)]))
       removed <- self$removal(retain_induced)
-      mol <- sapply(types, function(t) Matrix::rowSums(private$.counts[, which(!is.na(ct) & ct == t), drop = FALSE]))
+      mol <- sapply(types, function(t) .celladmix_held_gene_sums(private$.counts, which(!is.na(ct) & ct == t)))
       rem <- sapply(types, function(t) Matrix::rowSums(removed[, which(!is.na(ct) & ct == t), drop = FALSE]))
-      dn <- list(rownames(private$.counts), types)
-      list(molecules = matrix(mol, nrow = nrow(private$.counts), dimnames = dn),
-        removed = matrix(rem, nrow = nrow(private$.counts), dimnames = dn))
+      dn <- list(self$genes(), types)
+      list(molecules = matrix(mol, nrow = length(self$genes()), dimnames = dn),
+        removed = matrix(rem, nrow = length(self$genes()), dimnames = dn))
     },
 
     cell_summary = function(retain_induced = TRUE) {
@@ -2194,8 +2232,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # fit cannot tell the two apart. Such cells make a second mode at
       # the high end of a type's distribution (plot_removed_fraction())
       # and are better excluded from downstream comparisons than relabeled.
-      private$.cell_summary(if (retain_induced) private$.removed else
-        private$.removed_strict)
+      private$.cell_summary(retain_induced)
     },
 
     plot_removed_fraction = function(retain_induced = TRUE, ...) {
@@ -2217,16 +2254,23 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # Derive a correction from the fitted model, without refitting. With
       # retain_induced = FALSE the induced share of each count is removed
       # along with the contamination and ambient shares.
-      removed <- if (retain_induced) private$.removed else
-        private$.removed_strict
-      corrected <- private$.counts
-      corrected@x <- pmax(private$.counts@x - removed, 0)
-      CellAdmixGenerativeCorrection$new(name = name, counts = corrected,
+      # The correction holds the model and builds no matrix: its
+      # cell_summary() is taken from sums in the core, and its counts()
+      # builds the matrix of corrected counts when asked.
+      CellAdmixGenerativeCorrection$new(name = name,
         rules = data.frame(source_cell_type = self$pairs$source,
           target_cell_type = self$pairs$target, stringsAsFactors = FALSE),
         retained_induced = retain_induced,
         cell_types = private$.cell_types,
-        cell_summary = private$.cell_summary(removed), model = self)
+        cell_summary = private$.cell_summary(retain_induced), model = self)
+    },
+
+    corrected_counts = function(retain_induced = TRUE) {
+      # The corrected counts as a new sparse matrix (genes x cells): in
+      # every cell and gene the count less the removal, never below zero.
+      corrected <- private$.pattern_matrix()
+      corrected@x <- pmax(corrected@x - self$removed(retain_induced), 0)
+      corrected
     },
 
     print = function(...) {
@@ -2234,15 +2278,32 @@ CellAdmixGenerativeModel <- R6::R6Class(
       cat("  pairs:", nrow(self$pairs), "\n")
       cat("  induced genes retained:", nrow(self$induced), "\n")
       cat("  removed molecules (expected):",
-        format(round(sum(private$.removed)), big.mark = ","), "\n")
+        format(round(.celladmix_removal_total(private$.removal, TRUE)), big.mark = ","), "\n")
       cat("  initialization:", self$init, "\n")
       invisible(self)
     }
   ),
-  private = list(.counts = NULL, .removed = NULL, .removed_strict = NULL,
+  private = list(.counts = NULL, .removal = NULL,
     .composition = NULL, .cell_types = NULL, .components = NULL, .group_of = NULL,
     .expectations = NULL, .exposure_cache = NULL, .range_cache = NULL, .owner_labels = NULL,
     .num_threads = 1L,
+    # The counts as a sparse matrix whose slots a removal or a correction
+    # replaces: the matrix kept with the counts when one was built, else a
+    # matrix built for this use and not kept.
+    .pattern_matrix = function() {
+      counts <- private$.counts
+      if (!.celladmix_is_core_counts(counts)) return(counts)
+      if (!is.null(counts$env$matrix)) return(counts$env$matrix)
+      .celladmix_build_held_matrix(counts)
+    },
+    # Molecules of each of the given cells (positions among the cells).
+    .cell_totals = function(cols) {
+      counts <- private$.counts
+      if (!.celladmix_is_core_counts(counts)) {
+        return(as.numeric(Matrix::colSums(counts[, cols, drop = FALSE])))
+      }
+      as.numeric(.celladmix_held_totals(counts)[cols])
+    },
     # The inputs of the association test for one target type: the target
     # cells' columns and counts (genes x cells), the expectation terms in
     # low-rank form as list(cell_factors, gene_loadings) with the own term
@@ -2257,7 +2318,7 @@ CellAdmixGenerativeModel <- R6::R6Class(
       expo <- private$.exposure()
       both <- kernels == "both"
       if (both) dens <- private$.range(range_um)
-      counts <- private$.counts
+      counts <- self$counts()
       pos <- match(colnames(counts), as.character(comp$cell_table$cell_id))
       col_type <- as.character(private$.cell_types[colnames(counts)])
       types <- expo$types
@@ -2330,19 +2391,15 @@ CellAdmixGenerativeModel <- R6::R6Class(
         names_x = names_x, names_k = names_k, covariates = C)
     },
 
-    # the per-cell removal summary for one removal vector (aligned with
-    # the nonzero entries of the count matrix)
-    .cell_summary = function(removed) {
+    # the per-cell removal summary for one of the two removals
+    .cell_summary = function(retain_induced = TRUE) {
       counts <- private$.counts
-      n_cells <- ncol(counts)
-      cells <- colnames(counts)
-      column <- rep.int(seq_len(n_cells), diff(counts@p))
-      before <- as.numeric(Matrix::colSums(counts))
-      taken <- numeric(n_cells)
-      if (length(column)) {
-        agg <- tapply(as.numeric(removed), column, sum)
-        taken[as.integer(names(agg))] <- as.numeric(agg)
-      }
+      cells <- .celladmix_held_cells(counts)
+      n_cells <- length(cells)
+      # per cell the molecules before, and the removal summed over the
+      # cell's entries in their order (in the core, on the fit's threads)
+      before <- as.numeric(.celladmix_held_totals(counts))
+      taken <- .celladmix_removal_cell_sums(private$.removal, retain_induced, private$.num_threads)
       taken <- pmin(pmax(taken, 0), before)
       cell_type <- as.character(private$.cell_types[cells])
       label <- cell_type
@@ -2435,19 +2492,23 @@ CellAdmixGenerativeCorrection <- R6::R6Class(
     # the model that made the correction, for its outputs
     model = NULL,
 
-    initialize = function(name, counts, rules, retained_induced,
+    initialize = function(name, rules, retained_induced,
                           cell_types = NULL, cell_summary = NULL, model = NULL) {
+      # The correction holds the model and no matrix of its own: the
+      # corrected counts are the model's counts less its removal, built
+      # when counts() asks for them.
       self$name <- name
       self$rules <- rules
       self$retained_induced <- retained_induced
       self$model <- model
-      private$.counts <- counts
       private$.cell_types <- cell_types
       private$.cell_summary <- cell_summary
     },
 
     counts = function() {
-      private$.counts
+      # The corrected counts as a sparse matrix (genes x cells, fractional
+      # values), built at each call and not kept by the correction.
+      self$model$corrected_counts(self$retained_induced)
     },
 
     cell_summary = function() {
@@ -2478,7 +2539,7 @@ CellAdmixGenerativeCorrection <- R6::R6Class(
                                num_threads = 1L) {
       # Cell-state embedding of the corrected counts, matching the other
       # corrections' cell_state_umap.
-      m <- private$.counts
+      m <- self$counts()
       result <- .celladmix_cluster_counts_matrix(
         p = m@p, i = m@i, x = m@x,
         genes = rownames(m), cells = colnames(m),
@@ -2500,5 +2561,5 @@ CellAdmixGenerativeCorrection <- R6::R6Class(
       invisible(self)
     }
   ),
-  private = list(.counts = NULL, .cell_types = NULL, .cell_summary = NULL)
+  private = list(.cell_types = NULL, .cell_summary = NULL)
 )

@@ -384,11 +384,8 @@ def removal_amounts(source, retain_induced=True):
     cells orientation."""
     from scipy import sparse
 
-    if hasattr(source, "_removed") and hasattr(source, "_matrix"):
-        values = source._removed if retain_induced else source._removed_strict
-        matrix = sparse.csc_matrix(
-            (np.asarray(values, dtype=float), source._matrix.indices, source._matrix.indptr),
-            shape=source._matrix.shape)
+    if hasattr(source, "_removal_matrix"):
+        matrix = source._removal_matrix(retain_induced)
         genes, cell_ids = source._genes, source._cells
     else:
         matrix, genes, cell_ids = source

@@ -104,4 +104,16 @@ std::vector<double> gene_set_sums_by_cell(
     const std::vector<int>& cells,
     int num_threads = 1);
 
+// Where the given genes lie among the entries of the given cells: for each
+// listed gene (rows) and listed cell (columns), row-major, the position of
+// the cell's entry of that gene among the entries taken cell after cell in
+// the order of the cell table (the position of its value in the matrix by
+// cell), or -1 where the cell holds no molecule of the gene. Positions are
+// 64-bit.
+std::vector<std::int64_t> gene_entry_positions(
+    const CellGeneCounts& counts,
+    const std::vector<int>& genes,
+    const std::vector<int>& cells,
+    int num_threads = 1);
+
 }  // namespace celladmix

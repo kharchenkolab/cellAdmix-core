@@ -1029,7 +1029,12 @@
                                       x, y, type_codes, n_types,
                                       molecules_parquet, cells_parquet,
                                       pairs, factor_to_type,
-                                      programs_flat, program_type, options) {
+                                      programs_flat, program_type, options,
+                                      counts_ptr = NULL) {
+  # counts_ptr: the external pointer of counts held in the core, which the
+  # fit then reads in place of the three slots of a sparse matrix (given as
+  # empty vectors). The slots of a matrix are read in place too: p and i as
+  # integers and x as doubles are passed without a copy.
   .Call(
     "_cellAdmixCore_celladmix_fit_generative",
     as.integer(counts_indptr),
@@ -1048,6 +1053,7 @@
     as.numeric(programs_flat),
     as.integer(program_type),
     options,
+    counts_ptr,
     PACKAGE = "cellAdmixCore"
   )
 }

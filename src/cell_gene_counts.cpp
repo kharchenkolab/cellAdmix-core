@@ -163,4 +163,35 @@ std::vector<double> gene_set_sums_by_cell(
   return out;
 }
 
+std::vector<std::int64_t> gene_entry_positions(
+    const CellGeneCounts& counts,
+    const std::vector<int>& genes,
+    const std::vector<int>& cells,
+    int num_threads) {
+  // the row of each listed gene (-1 for the genes not listed; a gene listed twice keeps its first row)
+  std::vector<int> row_of_gene(counts.n_genes(), -1);
+  for (std::size_t r = genes.size(); r-- > 0;) {
+    row_of_gene[static_cast<std::size_t>(checked_index(genes[r], counts.n_genes(), "gene"))] = static_cast<int>(r);
+  }
+  for (const int c : cells) checked_index(c, counts.n_cells(), "cell");
+  const std::vector<std::int64_t> pointer = cell_row_pointer(counts);
+  const std::size_t n = cells.size();
+  std::vector<std::int64_t> out(genes.size() * n, -1);
+  parallelize_on_demand(std::max(1, num_threads), static_cast<int>(n), kCellChunk, [&](int, int start, int length) {
+    for (int i = start; i < start + length; ++i) {
+      const std::size_t c = static_cast<std::size_t>(cells[static_cast<std::size_t>(i)]);
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+        const int row = row_of_gene[static_cast<std::size_t>(counts.gene[static_cast<std::size_t>(p)])];
+        if (row >= 0) out[static_cast<std::size_t>(row) * n + static_cast<std::size_t>(i)] = pointer[c] + (p - counts.begin[c]);
+      }
+    }
+  });
+  // a gene listed more than once has the positions of its first row in every row
+  for (std::size_t r = 0; r < genes.size(); ++r) {
+    const std::size_t first = static_cast<std::size_t>(row_of_gene[static_cast<std::size_t>(genes[r])]);
+    if (first != r) std::copy(out.begin() + static_cast<std::ptrdiff_t>(first * n), out.begin() + static_cast<std::ptrdiff_t>((first + 1) * n), out.begin() + static_cast<std::ptrdiff_t>(r * n));
+  }
+  return out;
+}
+
 }  // namespace celladmix

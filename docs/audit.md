@@ -392,14 +392,18 @@ written by the package hold each cell together, or split only the cells on
 the border of a tile) is brought into the order of the cells with two copies
 of its entries held for the time of the reading.
 
-A sparse matrix is still built where a step needs one: the generative model
-(`audit$fit_generative()`), `plot_annotation_tree()`, and the count
-accessors (`fit$counts()`, `correction$counts()`). A correction that exists
-as a matrix of fractional counts, the count-level correction of the
-generative model, is evaluated on that matrix, and so is every correction
-when the audit itself was built from a matrix; in R such a matrix is limited
-to 2^31 - 1 entries, and a request beyond that stops with an error that
-names the limit.
+A sparse matrix is still built where a step needs one:
+`plot_annotation_tree()`, the count accessors (`fit$counts()`,
+`correction$counts()`), and the steps of the generative model that work on
+a matrix (its association test, its outputs as AnnData or
+SingleCellExperiment objects, the comparison of removals between samples).
+The generative model itself is fitted from the counts held in the core and
+builds none ([generative.md](generative.md), "Memory and run size"). Its
+count-level correction holds fractional counts: `evaluate()` builds their
+matrix for the time of the evaluation and sums it with the matrix
+expressions, as it sums every correction when the audit itself was built
+from a matrix; in R such a matrix is limited to 2^31 - 1 entries, and a
+request beyond that stops with an error that names the limit.
 
 The counts held in the core belong to the session. An audit written to a
 file keeps its tables and can evaluate corrections after it is read back: in

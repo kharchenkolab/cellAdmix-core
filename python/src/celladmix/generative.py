@@ -19,11 +19,17 @@ import scipy.sparse as sp
 
 
 class GenerativeCorrection:
-    """Corrected counts derived from a fitted generative model."""
+    """Corrected counts derived from a fitted generative model: in every
+    cell and gene the count less the model's removal, never below zero.
+    The correction holds the model and no matrix: its cell summary comes
+    from sums over the removal held in the core, :meth:`counts` builds
+    the sparse matrix of fractional counts when it is asked for, and
+    :meth:`write_counts` writes the same values to a Parquet file by row
+    groups without building it."""
 
-    def __init__(self, matrix, genes, cells, rules, name, retained_induced,
+    def __init__(self, model, genes, cells, rules, name, retained_induced,
                  cell_types=None, cell_summary=None):
-        self._matrix = matrix
+        self._model = model     # the model that made the correction, for its counts, removal and outputs
         self._genes = genes
         self._cells = cells
         self.rules = rules
@@ -31,11 +37,12 @@ class GenerativeCorrection:
         self.retained_induced = retained_induced
         self._cell_types = cell_types
         self._cell_summary = cell_summary
-        self._model = None      # the model that made the correction, for its outputs
 
     def counts(self):
-        """Corrected counts as ``(matrix, genes, cells)``."""
-        return self._matrix, list(self._genes), list(self._cells)
+        """Corrected counts as ``(matrix, genes, cells)``, the matrix
+        genes x cells with fractional values. The matrix is built at each
+        call (12 bytes per nonzero count) and not kept by the correction."""
+        return self._model._corrected_matrix(self.retained_induced), list(self._genes), list(self._cells)
 
     def cell_summary(self):
         """Molecule removal per cell, as :meth:`GenerativeModel.cell_summary`
@@ -68,7 +75,7 @@ class GenerativeCorrection:
         from . import _core
         from .state import clustering_result_to_frame
 
-        m = self._matrix.tocsc()
+        m = self.counts()[0].tocsc()
         result = _core.cluster_counts_matrix(
             indptr=m.indptr.tolist(), indices=m.indices.tolist(),
             values=m.data.astype(float).tolist(),
@@ -195,7 +202,7 @@ def pool_decisions(models, *, profiles: bool = False, owner_margin=1.0, quorum: 
             cols = cols[cols >= 0]
             if not len(cols):
                 continue
-            v = pd.Series(np.asarray(m._matrix[:, cols].sum(axis=1)).ravel(), index=genes)
+            v = pd.Series(m._gene_sums(cols), index=genes)
             counts[lab] = counts[lab].add(v, fill_value=0.0) if lab in counts else v
             totals[lab] = totals.get(lab, 0.0) + float(v.sum())
             typed_molecules[name] = typed_molecules[name] + v
@@ -241,7 +248,7 @@ def pool_decisions(models, *, profiles: bool = False, owner_margin=1.0, quorum: 
     if profiles:
         acc, wsum = {}, {}
         for m in names.values():
-            weight = float(m._matrix.sum())
+            weight = m._total_molecules()
             genes = pd.Index(np.asarray(m._genes).astype(str))
             for key, prof in m._components.get("pair_profile", {}).items():
                 v = pd.Series(np.asarray(prof, dtype=float), index=genes)
@@ -312,7 +319,7 @@ class GenerativeModel:
     runs).
     """
 
-    def __init__(self, audit, matrix, genes, cells, removed, removed_strict,
+    def __init__(self, audit, counts, genes, cells, removal,
                  pairs, induced, composition, ambient_scale, n_programs,
                  whole_cell_profiles, init, components=None, group_of=None,
                  close_types=None, decisions=None, owner_labels=None):
@@ -323,11 +330,14 @@ class GenerativeModel:
         self._owner_labels = owner_labels
         self._group_of = dict(group_of or {})    # finer target label -> audit type, when the fit used program_types
         self._audit = audit
-        self._matrix = matrix
+        # The counts the model was fitted on, as the audit holds them (in the
+        # core for an audit of a fit or a dataset), and the two removals,
+        # held in the core and aligned with the entries of the counts taken
+        # cell after cell. The model holds no matrix.
+        self._counts = counts
         self._genes = genes
         self._cells = cells
-        self._removed = removed
-        self._removed_strict = removed_strict
+        self._removal = removal
         self.pairs = pairs
         self.induced = induced
         self._composition = composition
@@ -339,6 +349,102 @@ class GenerativeModel:
         self._expectations = {}
         self.close_types = close_types if close_types is not None else \
             pd.DataFrame(columns=["type_a", "type_b", "tv_distance"])
+
+    def __getstate__(self):
+        # The removal is held in the core and belongs to the process: a
+        # stored model carries its row pointer and its two vectors, and its
+        # counts are those of its stored audit.
+        state = dict(self.__dict__)
+        removal = state.pop("_removal")
+        state.pop("_counts", None)
+        state["_stored_removal"] = dict(row_pointer=np.asarray(removal.row_pointer()),
+                                        removed=np.array(removal.values(True)),
+                                        removed_without_retention=np.array(removal.values(False)))
+        return state
+
+    def __setstate__(self, state):
+        from . import _core
+
+        state = dict(state)
+        stored = state.pop("_stored_removal", None)
+        if stored is None and "_removed" in state:
+            # a model stored when it held its matrix and its removal vectors itself
+            stored = dict(row_pointer=np.asarray(state.pop("_matrix").tocsc().indptr),
+                          removed=state.pop("_removed"), removed_without_retention=state.pop("_removed_strict"))
+        self.__dict__.update(state)
+        self._counts = self._audit._counts
+        self._removal = _core.GenerativeRemoval.from_arrays(
+            np.asarray(stored["row_pointer"], dtype=np.int64), np.asarray(stored["removed"], dtype=float),
+            np.asarray(stored["removed_without_retention"], dtype=float))
+
+    @property
+    def _matrix(self):
+        """The counts as a sparse matrix (genes x cells), for the steps that
+        work on one: built when first asked for and kept by the audit."""
+        return self._audit._matrix
+
+    @property
+    def _removed(self):
+        """The removal with the induced share retained, per count entry: an
+        array that reads the core's memory (no copy; not writable)."""
+        return self._removal.values(True)
+
+    @property
+    def _removed_strict(self):
+        """The removal with the induced share removed too, per count entry."""
+        return self._removal.values(False)
+
+    def _held_in_core(self):
+        from .audit import _CoreCounts
+
+        return isinstance(self._counts, _CoreCounts)
+
+    def _gene_sums(self, cols):
+        """Molecules of each gene over the cells ``cols`` (positions)."""
+        return np.asarray(self._counts.gene_sums(np.asarray(cols)), dtype=float).ravel()
+
+    def _cell_totals(self, cols):
+        """Molecules of each of the cells ``cols`` (positions)."""
+        if self._held_in_core():
+            return np.asarray(self._audit._totals, dtype=float)[np.asarray(cols)]
+        return np.asarray(self._matrix[:, cols].sum(axis=0)).ravel()
+
+    def _total_molecules(self):
+        if self._held_in_core():
+            return float(np.asarray(self._audit._totals, dtype=float).sum())
+        return float(self._matrix.sum())
+
+    def _entry_pattern(self):
+        """The gene index of every count entry and the row pointer over the
+        cells (the ``indices`` and ``indptr`` of the matrix by cell), with
+        which the removal is aligned."""
+        if self._held_in_core():
+            raw = self._counts.handle.to_arrays(values=False)
+            return raw["indices"], raw["indptr"]
+        matrix = self._matrix.tocsc()
+        return matrix.indices, matrix.indptr
+
+    def _removal_matrix(self, retain_induced=True):
+        """The removal as a sparse matrix (genes x cells), built on request."""
+        indices, indptr = self._entry_pattern()
+        return sp.csc_matrix((np.asarray(self._removal.values(retain_induced), dtype=float), indices, indptr),
+                             shape=(len(self._genes), len(self._cells)))
+
+    def _corrected_matrix(self, retain_induced=True):
+        """The corrected counts as a new sparse matrix (genes x cells): the
+        count less the removal, never below zero."""
+        removed = self._removal.values(retain_induced)
+        shape = (len(self._genes), len(self._cells))
+        if self._held_in_core():
+            raw = self._counts.handle.to_arrays()
+            data = raw["data"]
+            np.subtract(data, removed, out=data)
+            np.maximum(data, 0.0, out=data)
+            return sp.csc_matrix((data, raw["indices"], raw["indptr"]), shape=shape)
+        matrix = self._matrix.tocsc()
+        corrected = sp.csc_matrix((matrix.data - removed, matrix.indices.copy(), matrix.indptr.copy()), shape=shape)
+        corrected.data = np.maximum(corrected.data, 0.0)
+        return corrected
 
     def programs(self):
         """The fitted expression programs of every target type: a dict
@@ -367,7 +473,7 @@ class GenerativeModel:
             raise ValueError(f"no fitted pairs into {target!r}")
         n_genes = len(self._genes)
         cols = comp["cells_of"][target]
-        totals = np.asarray(self._matrix[:, cols].sum(axis=0)).ravel()
+        totals = self._cell_totals(cols)
         cell_ids = pd.Index(np.asarray(self._cells)[cols])
         own = (comp["weights"][target] @ comp["programs"][target]) * totals[:, None]
         admixed, induced = {}, {}
@@ -703,16 +809,15 @@ class GenerativeModel:
         resolve; the fit treats their shared markers as admixture in the
         non-owner.
         """
-        matrix = self._matrix.tocsc()
         cells = np.asarray(self._cells).astype(str)
         col_type = self._cell_types.reindex(pd.Index(cells)).astype(object).to_numpy()
         types = [t for t in self._audit._types if (col_type == t).any()]
-        G = matrix.shape[0]
+        G = len(self._genes)
         prof = np.zeros((G, len(types)))
         totals = np.zeros(len(types))
         for i, t in enumerate(types):
             cols = np.flatnonzero(col_type == t)
-            v = np.asarray(matrix[:, cols].sum(axis=1)).ravel()
+            v = self._gene_sums(cols)
             totals[i] = v.sum()
             prof[:, i] = v / max(v.sum(), 1.0)
         owner = prof.argmax(axis=1)
@@ -754,15 +859,21 @@ class GenerativeModel:
         cannot tell the two apart. Such cells make a second mode at the high
         end of a type's distribution (:meth:`plot_removed_fraction`) and are
         better excluded from downstream comparisons than relabeled."""
-        return self._cell_summary(self._removed if retain_induced else self._removed_strict)
+        return self._cell_summary(retain_induced)
 
-    def _cell_summary(self, removed):
-        matrix = self._matrix.tocsc()
-        n_cells = matrix.shape[1]
+    def _cell_summary(self, retain_induced=True):
+        n_cells = len(self._cells)
         cells = pd.Index(np.asarray(self._cells).astype(str))
-        column = np.repeat(np.arange(n_cells), np.diff(matrix.indptr))
-        before = np.bincount(column, weights=matrix.data, minlength=n_cells)
-        taken = np.bincount(column, weights=np.asarray(removed, dtype=float), minlength=n_cells)
+        # per cell the molecules before, and the removal summed over the
+        # cell's entries in their order (in the core, on the fit's threads)
+        if self._held_in_core():
+            before = np.asarray(self._audit._totals, dtype=float).copy()
+        else:
+            matrix = self._matrix.tocsc()
+            column = np.repeat(np.arange(n_cells), np.diff(matrix.indptr))
+            before = np.bincount(column, weights=matrix.data, minlength=n_cells)
+        taken = np.asarray(self._removal.cell_sums(bool(retain_induced), False,
+                                                   int(getattr(self, "_num_threads", 1) or 1)), dtype=float)
         taken = np.clip(taken, 0.0, before)
         cell_type = self._cell_types.reindex(cells).astype(object).to_numpy()
         comp = self._composition
@@ -820,21 +931,17 @@ class GenerativeModel:
         """Derive a correction from the fitted model, without refitting.
 
         With ``retain_induced=False`` the induced share of each count is
-        removed along with the contamination and ambient shares.
+        removed along with the contamination and ambient shares. The
+        correction holds the model and builds no matrix: its
+        ``cell_summary()`` is taken from sums in the core, and its
+        ``counts()`` builds the matrix of corrected counts when asked.
         """
-        removed = self._removed if retain_induced else self._removed_strict
-        corrected = sp.csc_matrix(
-            (self._matrix.data - removed, self._matrix.indices.copy(),
-             self._matrix.indptr.copy()), shape=self._matrix.shape)
-        corrected.data = np.maximum(corrected.data, 0.0)
         rules = self.pairs[["source", "target"]].rename(columns={
             "source": "source_cell_type", "target": "target_cell_type"})
-        correction = GenerativeCorrection(corrected, self._genes, self._cells,
-                                          rules, name, retain_induced,
-                                          cell_types=self._cell_types,
-                                          cell_summary=self._cell_summary(removed))
-        correction._model = self
-        return correction
+        return GenerativeCorrection(self, self._genes, self._cells,
+                                    rules, name, retain_induced,
+                                    cell_types=self._cell_types,
+                                    cell_summary=self._cell_summary(retain_induced))
 
     def retain_responses(self, responses):
         """Keep the called responses: for each called neighboring type,
@@ -849,10 +956,16 @@ class GenerativeModel:
         from scipy import sparse
 
         called = responses[responses["called"]] if "called" in responses.columns else responses
-        removed = self._removed.copy()
-        matrix = self._matrix
-        position = sparse.csc_matrix(
-            (np.arange(matrix.nnz) + 1, matrix.indices, matrix.indptr), shape=matrix.shape)
+        # a removal of its own for the new model (the retained side copied
+        # in the core, the other shared), changed in place
+        removal = self._removal.copy()
+        removed = removal.values(True, True)
+        held = self._held_in_core()
+        position = None
+        if not held:
+            matrix = self._matrix
+            position = sparse.csc_matrix(
+                (np.arange(matrix.nnz) + 1, matrix.indices, matrix.indptr), shape=matrix.shape)
         gene_index = pd.Index(np.asarray(self._genes).astype(str))
         exposure, types, pos = self._exposure()
         with_range = "range_rate" in called.columns
@@ -865,16 +978,21 @@ class GenerativeModel:
                 r0 = rows.iloc[0]
                 density, _, _ = self._range((float(r0.range_in_um), float(r0.range_out_um)))
                 at_range = density[pos[cols], types.index(s)]
-            for r in rows.itertuples():
-                g = gene_index.get_loc(str(r.gene))
+            # where the genes of the called rows lie among the entries of the target cells
+            row_genes = [gene_index.get_loc(str(r.gene)) for r in rows.itertuples()]
+            where = self._counts.handle.entry_positions(
+                np.asarray(row_genes, dtype=np.int64), np.asarray(cols, dtype=np.int64),
+                int(getattr(self, "_num_threads", 1) or 1)) if held else None
+            for k, r in enumerate(rows.itertuples()):
+                g = row_genes[k]
                 response = r.contact_rate * contact
                 if with_range:
                     response = response + r.range_rate * at_range
-                p = np.asarray(position[g, cols].todense()).ravel() - 1
+                p = where[k] if held else np.asarray(position[g, cols].todense()).ravel() - 1
                 ok = p >= 0
                 removed[p[ok]] = np.maximum(removed[p[ok]] - response[ok], 0.0)
-        model = GenerativeModel(self._audit, self._matrix, self._genes, self._cells,
-                                removed, self._removed_strict, self.pairs, self.induced,
+        model = GenerativeModel(self._audit, self._counts, self._genes, self._cells,
+                                removal, self.pairs, self.induced,
                                 self._composition, self._ambient_scale, self.n_programs,
                                 self.whole_cell_profiles, self.init,
                                 components=self._components, group_of=self._group_of,
@@ -1018,7 +1136,14 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
     """
     from . import _core
 
-    matrix = audit._matrix.tocsc()
+    from .audit import _CoreCounts
+
+    # The counts are read where the audit holds them: in the core for an
+    # audit of a fit or a dataset (no matrix is built), as the arrays of the
+    # matrix for an audit built from one.
+    counts = audit._counts
+    held = isinstance(counts, _CoreCounts)
+    matrix = None if held else audit._matrix.tocsc()
     genes = audit._genes
     cells = audit._cells
     types = audit._types
@@ -1209,9 +1334,9 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
         opts["num_threads"] = int(num_threads)
 
     res = _core.fit_generative(
-        counts_indptr=matrix.indptr.astype(np.int32),
-        counts_indices=matrix.indices.astype(np.int32),
-        counts_values=matrix.data.astype(np.float64),
+        counts_indptr=np.zeros(0, dtype=np.int64) if held else matrix.indptr,
+        counts_indices=np.zeros(0, dtype=np.int32) if held else matrix.indices,
+        counts_values=np.zeros(0, dtype=np.float64) if held else matrix.data,
         n_genes=len(genes),
         cell_ids=[str(c) for c in cells],
         x=np.asarray(x, dtype=float),
@@ -1225,10 +1350,10 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
         programs_flat=programs_flat,
         program_type=program_type,
         options=opts,
+        counts=counts.handle if held else None,
     )
 
-    removed = np.asarray(res["removed"], dtype=float)
-    removed_strict = np.asarray(res["removed_without_retention"], dtype=float)
+    removal = res["removal"]       # the two removals, held in the core
     ambient = np.asarray(res["ambient_scale"], dtype=float)
     comp_rows = []
     for j, (source, target) in enumerate(pair_names):
@@ -1292,8 +1417,7 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
         programs[t] = progs.reshape(-1, n_genes)
         cols = np.flatnonzero(type_codes == ti)
         cells_of[t] = cols
-        cw = res["cell_weights"]
-        weights[t] = np.array([cw[c] for c in cols], dtype=float).reshape(len(cols), -1)
+        weights[t] = np.asarray(res["type_weights"][ti], dtype=float).reshape(len(cols), -1)
         ambient_profile[t] = np.asarray(res["type_ambient_profile"][ti], dtype=float)
     components = dict(
         programs=programs, weights=weights, cells_of=cells_of,
@@ -1321,8 +1445,8 @@ def fit_generative(audit, *, init=None, n_programs=4, num_threads=None,
                                induced[["source", "target", "gene"]].assign(samples=[[] for _ in range(len(induced))])
                                if len(induced) else pd.DataFrame(columns=["source", "target", "gene", "samples"]),
                                owners2=owners2)
-    model = GenerativeModel(audit, matrix, genes, cells, removed,
-                           removed_strict, summaries, induced, composition,
+    model = GenerativeModel(audit, counts, genes, cells, removal,
+                           summaries, induced, composition,
                            ambient, n_programs_used,
                            bool(res["whole_cell_profiles"]), init_label,
                            components=components,

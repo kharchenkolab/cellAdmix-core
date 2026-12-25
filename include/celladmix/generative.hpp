@@ -13,13 +13,17 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "celladmix/matrix.hpp"
 
 namespace celladmix {
+
+struct CellGeneCounts;
 
 struct GenerativeOptions {
   // Contamination fraction: prior strength (pseudo-molecules), cap on the
@@ -279,7 +283,8 @@ struct GenerativeCloseTypes {
 
 struct GenerativeResult {
   // Removed molecule mass on the pattern of the input counts: value p of
-  // the result aligns with value p of the input matrix.
+  // the result belongs to entry p of the counts taken cell after cell in
+  // the order of the cells (value p of the input matrix).
   std::vector<double> removed;
   // The same split with the induced share reallocated to removal, so a
   // correction without retention derives from the fitted model directly.
@@ -336,10 +341,14 @@ struct GenerativeResult {
   bool whole_cell_profiles = false;
 };
 
-// Fit the model on a fitted run. counts is the gene x cell matrix in
-// compressed-sparse-column form (indptr over cells); x, y, type_codes are
-// aligned with its columns (type_codes use -1 for unannotated cells);
-// cell_ids are the column names used to match the run's cell table.
+// Fit the model on a fitted run, from the counts held in the core: the fit
+// reads each cell's entries where the counts hold them and copies none of
+// them, so that what it holds besides the counts is the two removals of the
+// result (8 bytes per entry each), the molecule tallies (8 bytes per
+// tallied entry, while the source profiles are made), one rate per entry of
+// the target type being fitted, and tables per cell and per gene. x, y and
+// type_codes are aligned with the cells of the counts (type_codes use -1
+// for unannotated cells), whose ids are matched with the run's cell table.
 // molecules_parquet may be empty, in which case expression programs are
 // initialized from type pseudobulk profiles and transfer profiles from
 // whole-cell counts (used by unit tests and runs without factor labels).
@@ -347,7 +356,75 @@ struct GenerativeResult {
 // type code, -1 unaligned); empty derives it from the data. Explicit
 // expression-program initializations may be passed as programs_flat (one
 // row per program, row-major over genes) with program_type giving each
-// row's type code; empty uses options.init_mode.
+// row's type code; empty uses options.init_mode. Positions of entries are
+// 64-bit throughout, so the number of entries is not limited to 2^31 - 1.
+// The result does not depend on the number of threads.
+GenerativeResult fit_generative(
+    const CellGeneCounts& counts,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options);
+
+// The counts as the arrays of a sparse matrix by cell (compressed-sparse-
+// column form of the gene x cell matrix): indptr with n_cells + 1 positions
+// from zero, and per entry its gene index and its value. The arrays are
+// read in place.
+struct GenerativeCountArrays {
+  std::int64_t n_cells = 0;
+  const std::int64_t* indptr = nullptr;
+  const std::int32_t* indices = nullptr;
+  const double* values = nullptr;
+};
+
+// The same fit from the arrays of a sparse matrix, for counts that exist
+// only as a matrix (an audit built from one; values need not be whole
+// numbers). cell_ids are the column names used to match the run's cell
+// table; x, y, type_codes are aligned with the columns. Value p of each
+// removal aligns with value p of the matrix. The values of a matrix of
+// whole counts and the same counts held in the core give the same result,
+// bit for bit, when the entries of every cell are in the same order.
+GenerativeResult fit_generative(
+    const GenerativeCountArrays& counts,
+    int n_genes,
+    const std::vector<std::string>& cell_ids,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options);
+
+// The arrays given as vectors, with the row pointer in 64 or in 32 bits.
+GenerativeResult fit_generative(
+    const std::vector<std::int64_t>& counts_indptr,
+    const std::vector<int>& counts_indices,
+    const std::vector<double>& counts_values,
+    int n_genes,
+    const std::vector<std::string>& cell_ids,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options);
 GenerativeResult fit_generative(
     const std::vector<int>& counts_indptr,
     const std::vector<int>& counts_indices,
@@ -365,6 +442,52 @@ GenerativeResult fit_generative(
     const std::vector<double>& programs_flat,
     const std::vector<int>& program_type,
     const GenerativeOptions& options);
+
+// The two removals of a fit held apart from the rest of its result, for a
+// binding that keeps them in the core: 8 bytes per count entry each, at the
+// entries' positions among the entries taken cell after cell in the order
+// of the cells (row_pointer gives each cell's first position, n_cells + 1
+// of them). A binding holds a handle, receives sums, and gets a vector only
+// when asked. The two vectors are shared between copies, so a model derived
+// from another one (responses retained in one removal) holds only the
+// vector that differs.
+struct GenerativeRemoval {
+  std::vector<std::int64_t> row_pointer;
+  std::shared_ptr<std::vector<double>> removed;                     // the induced share retained
+  std::shared_ptr<std::vector<double>> removed_without_retention;   // the induced share removed too
+
+  const std::vector<double>& values(bool retain_induced) const {
+    return retain_induced ? *removed : *removed_without_retention;
+  }
+  std::int64_t n_entries() const { return row_pointer.empty() ? 0 : row_pointer.back(); }
+  std::size_t n_cells() const { return row_pointer.empty() ? 0 : row_pointer.size() - 1; }
+};
+
+// Move the two removals out of a result (which is left without them) into
+// a GenerativeRemoval with the row pointer of the counts the fit read:
+// cell_row_pointer(counts) for counts held in the core, the row pointer of
+// the matrix otherwise.
+GenerativeRemoval take_removal(GenerativeResult& result, std::vector<std::int64_t> row_pointer);
+
+// Per cell, the sum of a removal over the cell's entries, added in the
+// order of the entries. The entries are fractional, so the order and the
+// precision of the accumulator decide the last digits: with
+// extended_precision the sum of a cell is accumulated in long double and
+// rounded once (the sum R's sum() gives), otherwise in double (the sum of
+// numpy.bincount). Each cell is summed on its own, so the result does not
+// depend on the number of threads.
+std::vector<double> removal_cell_sums(
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    bool extended_precision = false,
+    int num_threads = 1);
+
+// The row ranges over which the fit sums the cells of a target type: about
+// 65,536 nonzero counts each, at most 64, as boundaries (the first row of
+// each range, then n), from the type's row pointer over its entries (64-bit
+// positions). They depend on the data alone, so the sums reduced range by
+// range in order are the same for any number of threads. Exposed for tests.
+std::vector<int> generative_row_chunks(const std::vector<std::int64_t>& rowptr, int n);
 
 // Weighted pool-adjacent-violators: monotone non-decreasing fit of y with
 // weights w. Exposed for tests.

@@ -132,27 +132,47 @@
   answer
 }
 
+# The counts held in the core as a new sparse matrix (genes x cells), not
+# kept; beyond 2^31 - 1 entries the core stops with an error that names the
+# limit of R's sparse matrices.
+.celladmix_build_held_matrix <- function(counts) {
+  source <- counts$source
+  if (isTRUE(source$accessor) && identical(source$kind, "run")) {
+    # as fit$counts() gives it
+    .celladmix_sparse_counts_from_raw(.celladmix_collect_run_counts_sparse(source$path))
+  } else if (isTRUE(source$accessor) && identical(source$kind, "store")) {
+    # as the count accessor of the dataset gives it
+    .celladmix_sparse_counts_from_raw(.celladmix_collect_input_store_counts(source$path))
+  } else {
+    raw <- .Call("_cellAdmixCore_celladmix_cell_gene_counts_sparse", .celladmix_core_ptr(counts),
+      PACKAGE = "cellAdmixCore")
+    raw$cell_type <- rep(NA_character_, length(raw$cells))
+    .celladmix_sparse_counts_from_raw(raw)
+  }
+}
+
 # The counts as a sparse matrix (genes x cells). For counts held in the
-# core the matrix is built once and kept; beyond 2^31 - 1 entries the core
-# stops with an error that names the limit of R's sparse matrices.
+# core the matrix is built once, when a step first asks for it, and kept.
 .celladmix_held_matrix <- function(counts) {
   if (!.celladmix_is_core_counts(counts)) return(counts)
-  if (is.null(counts$env$matrix)) {
-    source <- counts$source
-    counts$env$matrix <- if (isTRUE(source$accessor) && identical(source$kind, "run")) {
-      # as fit$counts() gives it
-      .celladmix_sparse_counts_from_raw(.celladmix_collect_run_counts_sparse(source$path))
-    } else if (isTRUE(source$accessor) && identical(source$kind, "store")) {
-      # as the count accessor of the dataset gives it
-      .celladmix_sparse_counts_from_raw(.celladmix_collect_input_store_counts(source$path))
-    } else {
-      raw <- .Call("_cellAdmixCore_celladmix_cell_gene_counts_sparse", .celladmix_core_ptr(counts),
-        PACKAGE = "cellAdmixCore")
-      raw$cell_type <- rep(NA_character_, length(raw$cells))
-      .celladmix_sparse_counts_from_raw(raw)
-    }
-  }
+  if (is.null(counts$env$matrix)) counts$env$matrix <- .celladmix_build_held_matrix(counts)
   counts$env$matrix
+}
+
+# Where the given genes lie among the entries of the given cells (both as
+# positions from 1): a matrix, genes by cells, of the position of the cell's
+# entry of that gene among the nonzero counts taken cell after cell (the
+# position of its value in the x slot of the sparse matrix), 0 where the
+# cell holds no molecule of the gene.
+.celladmix_held_entry_positions <- function(counts, genes, cells, num_threads = 1L) {
+  if (!.celladmix_is_core_counts(counts)) {
+    position <- counts
+    position@x <- as.numeric(seq_along(counts@x))
+    return(matrix(as.numeric(as.matrix(position[genes, cells, drop = FALSE])), nrow = length(genes)))
+  }
+  .Call("_cellAdmixCore_celladmix_cell_gene_counts_entry_positions", .celladmix_core_ptr(counts),
+    as.integer(genes) - 1L, .celladmix_core_positions(counts, cells), as.integer(num_threads),
+    PACKAGE = "cellAdmixCore")
 }
 
 # Molecules of each cell, named by cell.
@@ -241,4 +261,66 @@
     counts$env$released <- TRUE
   }
   invisible(NULL)
+}
+
+# --- The removal of a generative model held in the core ---
+#
+# The fit leaves its two removals (with the induced share retained, and
+# with it removed too), 8 bytes per nonzero count each, in the core, aligned
+# with the entries of the counts taken cell after cell. R holds a handle: a
+# list with an environment that carries the external pointer and, when the
+# model was prepared for saving, a copy of the vectors in R. The removal
+# belongs to the session: in a model read back from a file the pointer is
+# empty, and the removal is restored from that copy at its first use.
+.celladmix_removal <- function(ptr) {
+  env <- new.env(parent = emptyenv())
+  env$ptr <- ptr
+  structure(list(env = env), class = "celladmix_removal")
+}
+
+.celladmix_removal_ptr <- function(removal) {
+  env <- removal$env
+  if (.Call("_cellAdmixCore_celladmix_removal_valid", env$ptr, PACKAGE = "cellAdmixCore")) return(env$ptr)
+  if (is.null(env$kept)) {
+    stop(paste0("the removal of this generative model was held in the core of the session that fitted it and ",
+      "was not stored with the model; call model$for_saving() before saveRDS(), or fit the model again"))
+  }
+  env$ptr <- .Call("_cellAdmixCore_celladmix_removal_from_values", env$kept$row_pointer, env$kept$removed,
+    env$kept$removed_without_retention, NULL, PACKAGE = "cellAdmixCore")
+  env$ptr
+}
+
+# One of the two removals as a numeric vector (a copy of the core's).
+.celladmix_removal_values <- function(removal, retain_induced = TRUE) {
+  .Call("_cellAdmixCore_celladmix_removal_values", .celladmix_removal_ptr(removal), isTRUE(retain_induced),
+    PACKAGE = "cellAdmixCore")
+}
+
+# Per cell the removal summed over the cell's entries in their order.
+.celladmix_removal_cell_sums <- function(removal, retain_induced = TRUE, num_threads = 1L) {
+  .Call("_cellAdmixCore_celladmix_removal_cell_sums", .celladmix_removal_ptr(removal), isTRUE(retain_induced),
+    as.integer(num_threads %||% 1L), PACKAGE = "cellAdmixCore")
+}
+
+# The sum of one of the two removals over all entries, in their order.
+.celladmix_removal_total <- function(removal, retain_induced = TRUE) {
+  .Call("_cellAdmixCore_celladmix_removal_total", .celladmix_removal_ptr(removal), isTRUE(retain_induced),
+    PACKAGE = "cellAdmixCore")
+}
+
+# A removal with another vector for the retained side (the responses kept
+# by retain_responses()); the removal without retention is shared.
+.celladmix_removal_with <- function(removal, removed) {
+  .celladmix_removal(.Call("_cellAdmixCore_celladmix_removal_from_values", NULL, as.numeric(removed), NULL,
+    .celladmix_removal_ptr(removal), PACKAGE = "cellAdmixCore"))
+}
+
+# Copy the removal into R, so that saveRDS() stores it with the model.
+.celladmix_removal_keep <- function(removal) {
+  ptr <- .celladmix_removal_ptr(removal)
+  removal$env$kept <- list(
+    row_pointer = .Call("_cellAdmixCore_celladmix_removal_row_pointer", ptr, PACKAGE = "cellAdmixCore"),
+    removed = .celladmix_removal_values(removal, TRUE),
+    removed_without_retention = .celladmix_removal_values(removal, FALSE))
+  invisible(removal)
 }

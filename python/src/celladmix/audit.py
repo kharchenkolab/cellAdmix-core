@@ -83,8 +83,9 @@ class _CoreCounts:
     its sums there, on the dataset's threads, and Python holds no matrix.
     The counts are whole molecules, so every sum is exact and equals the
     sum a sparse matrix of the same counts gives. ``matrix`` builds the
-    sparse matrix when a step asks for it (the generative model, the
-    annotation tree)."""
+    sparse matrix when a step asks for it (the annotation tree, the
+    association test of the generative model); the generative model is
+    fitted from the handle itself."""
 
     def __init__(self, handle, num_threads=1, gene_name=None):
         self.handle = handle

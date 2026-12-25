@@ -29,7 +29,9 @@ constexpr int kMaxComponents = 32;
 #include <arrow/io/api.h>
 #include <parquet/arrow/reader.h>
 
+#include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/clustering.hpp"
+#include "celladmix/parallel.hpp"
 #include "celladmix/run_stream.hpp"
 
 namespace celladmix {
@@ -208,13 +210,13 @@ class WorkPool {
 constexpr std::size_t kChunkNonzeros = 65536;
 constexpr int kMaxChunks = 64;
 
-std::vector<int> row_chunks(const std::vector<int>& rowptr, int n) {
+std::vector<int> row_chunks(const std::vector<std::int64_t>& rowptr, int n) {
   const std::size_t nnz = n > 0 ? static_cast<std::size_t>(rowptr[static_cast<std::size_t>(n)]) : 0;
   const int n_chunks = static_cast<int>(std::max<std::size_t>(1, std::min<std::size_t>(
       static_cast<std::size_t>(kMaxChunks), (nnz + kChunkNonzeros - 1) / kChunkNonzeros)));
   std::vector<int> bounds{0};
   for (int c = 1; c < n_chunks; ++c) {
-    const auto target = static_cast<int>(nnz * static_cast<std::size_t>(c) / static_cast<std::size_t>(n_chunks));
+    const auto target = static_cast<std::int64_t>(nnz * static_cast<std::size_t>(c) / static_cast<std::size_t>(n_chunks));
     const int row = static_cast<int>(std::upper_bound(rowptr.begin(), rowptr.begin() + n + 1, target) - rowptr.begin()) - 1;
     if (row > bounds.back() && row < n) bounds.push_back(row);
   }
@@ -287,16 +289,45 @@ class FitProgress {
 
 // ---- per-target-type working state ------------------------------------------
 
-// Sparse block of the count matrix for one target type: rows are the type's
-// cells (in column order), columns are genes; gpos maps each stored value
-// back to its position in the input matrix's value array.
+// The counts the fit reads, where they are held: the entries of cell c are
+// gene[begin[c] .. end[c]) with their values, which are either the doubles
+// of a sparse matrix or the whole counts held in the core (read as doubles,
+// which is exact). The cells need not lie one after another in the arrays;
+// offset gives each cell's first position among the entries taken cell
+// after cell in the order of the cells (n_cells + 1 positions), which is
+// where the removal of an entry is written. All positions are 64-bit.
+struct CountsView {
+  int n_cells = 0;
+  std::int64_t n_entries = 0;
+  const std::int64_t* begin = nullptr;
+  const std::int64_t* end = nullptr;
+  const std::int64_t* offset = nullptr;
+  const std::int32_t* gene = nullptr;
+  const double* values = nullptr;          // one of the two
+  const std::uint32_t* whole = nullptr;
+
+  double value(std::int64_t p) const {
+    return whole != nullptr ? static_cast<double>(whole[p]) : values[p];
+  }
+};
+
+// The cells of one target type as rows of a block (in the order of the
+// cells), with a row pointer over their entries: position p of the block,
+// for row i from rowptr[i] to rowptr[i + 1], is entry source(i) + p of the
+// counts and position target(i) + p of the removal. The entries themselves
+// are read from the counts in place.
 struct TypeBlock {
-  std::vector<int> cols;        // global column index per row
-  std::vector<int> rowptr;
-  std::vector<int> gene;        // gene index per stored value
-  std::vector<double> value;
-  std::vector<std::int64_t> gpos;
+  const CountsView* counts = nullptr;
+  std::vector<int> cols;        // cell of each row
+  std::vector<std::int64_t> rowptr;
   std::vector<double> totals;   // per-row molecule totals
+
+  std::int64_t source(int i) const {
+    return counts->begin[cols[static_cast<std::size_t>(i)]] - rowptr[static_cast<std::size_t>(i)];
+  }
+  std::int64_t target(int i) const {
+    return counts->offset[cols[static_cast<std::size_t>(i)]] - rowptr[static_cast<std::size_t>(i)];
+  }
 };
 
 struct PairState {
@@ -451,10 +482,14 @@ AdditiveIsotonicFit additive_isotonic_fit(
 
 // ---- the fit -----------------------------------------------------------------
 
-GenerativeResult fit_generative(
-    const std::vector<int>& counts_indptr,
-    const std::vector<int>& counts_indices,
-    const std::vector<double>& counts_values,
+std::vector<int> generative_row_chunks(const std::vector<std::int64_t>& rowptr, int n) {
+  return row_chunks(rowptr, n);
+}
+
+namespace {
+
+GenerativeResult fit_generative_view(
+    const CountsView& counts,
     int n_genes,
     const std::vector<std::string>& cell_ids,
     const std::vector<double>& x,
@@ -471,7 +506,7 @@ GenerativeResult fit_generative(
   const int n_cells = static_cast<int>(cell_ids.size());
   const int G = n_genes;
   WorkPool pool(std::max(1, opt.num_threads));
-  if (static_cast<int>(counts_indptr.size()) != n_cells + 1) {
+  if (counts.n_cells != n_cells) {
     throw std::runtime_error("generative: counts indptr does not match cells");
   }
   if (x.size() != cell_ids.size() || y.size() != cell_ids.size() ||
@@ -516,12 +551,10 @@ GenerativeResult fit_generative(
   progress.emit(msg("Generative fit: ", count_of(n_cells, "cell"), ", ", count_of(G, "gene"),
                     ", ", count_of(n_types, "type"), grouped ? msg(" in ", count_of(n_src, "source group")) : std::string(), ", ",
                     count_of(pairs.size(), "source-target pair"), ", ",
-                    counts_values.size(), " nonzero counts; ",
+                    counts.n_entries, " nonzero counts; ",
                     count_of(opt.outer_rounds, "outer round"), ", ",
                     count_of(opt.num_threads, "thread")));
   GenerativeResult result;
-  result.removed.assign(counts_values.size(), 0.0);
-  result.removed_without_retention.assign(counts_values.size(), 0.0);
   result.n_programs_used.assign(static_cast<std::size_t>(n_types), 0);
   result.ambient_scale.assign(static_cast<std::size_t>(n_cells), 0.0);
   result.pair_cells.resize(pairs.size());
@@ -538,8 +571,8 @@ GenerativeResult fit_generative(
   // Per-cell totals and per-type pseudobulk profiles (counts per million).
   std::vector<double> totals(static_cast<std::size_t>(n_cells), 0.0);
   for (int c = 0; c < n_cells; ++c) {
-    for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
-      totals[static_cast<std::size_t>(c)] += counts_values[static_cast<std::size_t>(p)];
+    for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+      totals[static_cast<std::size_t>(c)] += counts.value(p);
     }
   }
   DenseMatrix profiles_cpm(G, n_types, 0.0);
@@ -549,9 +582,9 @@ GenerativeResult fit_generative(
       const int t = type_codes[static_cast<std::size_t>(c)];
       if (t < 0) continue;
       type_totals[static_cast<std::size_t>(t)] += totals[static_cast<std::size_t>(c)];
-      for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
-        profiles_cpm(counts_indices[static_cast<std::size_t>(p)], t) +=
-            counts_values[static_cast<std::size_t>(p)];
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+        profiles_cpm(counts.gene[p], t) +=
+            counts.value(p);
       }
     }
     for (int t = 0; t < n_types; ++t) {
@@ -583,8 +616,8 @@ GenerativeResult fit_generative(
       if (sg >= 0) owns_src[static_cast<std::size_t>(sg) * n_own + og] = 1;
       if (t >= 0) owns_type[static_cast<std::size_t>(t) * n_own + og] = 1;
       own_totals[static_cast<std::size_t>(og)] += totals[static_cast<std::size_t>(c)];
-      for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
-        own_cpm(counts_indices[static_cast<std::size_t>(p)], og) += counts_values[static_cast<std::size_t>(p)];
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+        own_cpm(counts.gene[p], og) += counts.value(p);
       }
     }
     for (int og = 0; og < n_own; ++og) {
@@ -638,8 +671,8 @@ GenerativeResult fit_generative(
       const int sg = src_codes[static_cast<std::size_t>(c)];
       if (sg < 0) continue;
       src_tot[static_cast<std::size_t>(sg)] += totals[static_cast<std::size_t>(c)];
-      for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
-        src_prof(counts_indices[static_cast<std::size_t>(p)], sg) += counts_values[static_cast<std::size_t>(p)];
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+        src_prof(counts.gene[p], sg) += counts.value(p);
       }
     }
     for (int a = 0; a < n_src; ++a) {
@@ -710,34 +743,40 @@ GenerativeResult fit_generative(
   const bool kept_count_profiles = opt.profile_update == "kept_counts";
   // Position of a gene within a column of the count matrix (-1 when absent),
   // for weighting a tallied molecule count by what a round kept of it.
+  // Needed only for source profiles rebuilt from kept counts. The entries
+  // of a cell are searched by gene where they ascend; otherwise through
+  // the ranks of the cell's entries in the order of their genes.
   bool indices_sorted = true;
-  for (int c = 0; c < n_cells && indices_sorted; ++c) {
-    for (int p = counts_indptr[c] + 1; p < counts_indptr[c + 1]; ++p) {
-      if (counts_indices[static_cast<std::size_t>(p)] <= counts_indices[static_cast<std::size_t>(p - 1)]) {
+  for (int c = 0; kept_count_profiles && c < n_cells && indices_sorted; ++c) {
+    for (std::int64_t p = counts.begin[c] + 1; p < counts.end[c]; ++p) {
+      if (counts.gene[p] <= counts.gene[p - 1]) {
         indices_sorted = false;
         break;
       }
     }
   }
-  std::vector<int> col_order;
+  std::vector<std::int32_t> rank_order;
   if (!indices_sorted) {
-    col_order.resize(counts_indices.size());
-    std::iota(col_order.begin(), col_order.end(), 0);
+    rank_order.resize(static_cast<std::size_t>(counts.n_entries));
     for (int c = 0; c < n_cells; ++c) {
-      std::sort(col_order.begin() + counts_indptr[c], col_order.begin() + counts_indptr[c + 1],
-                [&](int a, int b) { return counts_indices[static_cast<std::size_t>(a)] < counts_indices[static_cast<std::size_t>(b)]; });
+      const auto first = rank_order.begin() + static_cast<std::ptrdiff_t>(counts.offset[c]);
+      const auto last = rank_order.begin() + static_cast<std::ptrdiff_t>(counts.offset[c + 1]);
+      std::iota(first, last, 0);
+      const std::int32_t* genes = counts.gene + counts.begin[c];
+      std::sort(first, last, [&](std::int32_t a, std::int32_t b) { return genes[a] < genes[b]; });
     }
   }
-  const auto count_position = [&](int c, int g) -> int {
-    const int lo = counts_indptr[c];
-    const int hi = counts_indptr[c + 1];
+  const auto count_position = [&](int c, int g) -> std::int64_t {
+    const std::int32_t* genes = counts.gene + counts.begin[c];
+    const std::int64_t n = counts.end[c] - counts.begin[c];
     if (indices_sorted) {
-      const auto it = std::lower_bound(counts_indices.begin() + lo, counts_indices.begin() + hi, g);
-      return (it != counts_indices.begin() + hi && *it == g) ? static_cast<int>(it - counts_indices.begin()) : -1;
+      const auto it = std::lower_bound(genes, genes + n, g);
+      return (it != genes + n && *it == g) ? counts.offset[c] + (it - genes) : -1;
     }
-    const auto it = std::lower_bound(col_order.begin() + lo, col_order.begin() + hi, g,
-                                     [&](int pos, int gene) { return counts_indices[static_cast<std::size_t>(pos)] < gene; });
-    return (it != col_order.begin() + hi && counts_indices[static_cast<std::size_t>(*it)] == g) ? *it : -1;
+    const auto first = rank_order.begin() + static_cast<std::ptrdiff_t>(counts.offset[c]);
+    const auto last = first + static_cast<std::ptrdiff_t>(n);
+    const auto it = std::lower_bound(first, last, g, [&](std::int32_t rank, int gene) { return genes[rank] < gene; });
+    return (it != last && genes[*it] == g) ? counts.offset[c] + *it : -1;
   };
   progress.emit("Computed per-cell totals and per-type expression profiles");
   const DenseMatrix exposure_counts =
@@ -787,8 +826,6 @@ GenerativeResult fit_generative(
   // The molecules inside nuclei, tallied apart only when the profile mixes
   // the two compartments (profile_compartment "fitted" with a flagged run).
   TallyView nucl;
-  // (row pointer of the count matrix in 64 bits, for the tally without a molecule table)
-  std::vector<std::int64_t> count_begin;
   bool split_compartments = false;
   const bool have_molecules = !molecules_parquet.empty();
   const bool explicit_programs = !programs_flat.empty();
@@ -843,7 +880,7 @@ GenerativeResult fit_generative(
         opt.profile_compartment == "whole" ? MoleculeCompartments::Whole
             : opt.profile_compartment == "fitted" ? MoleculeCompartments::Split
                                                   : MoleculeCompartments::Outside,
-        std::max(1, opt.num_threads), static_cast<std::int64_t>(counts_values.size()));
+        std::max(1, opt.num_threads), counts.n_entries);
     const bool has_nucleus = tally.has_nucleus;
     const bool count_all = !has_nucleus || opt.profile_compartment == "whole";
     split_compartments = has_nucleus && opt.profile_compartment == "fitted";
@@ -958,9 +995,7 @@ GenerativeResult fit_generative(
   } else {
     // No molecule table: whole-cell counts serve as the transfer profiles,
     // read where the count matrix holds them.
-    count_begin.assign(counts_indptr.begin(), counts_indptr.end());
-    cyto = TallyView{count_begin.data(), count_begin.data() + 1, counts_indices.data(), nullptr,
-                     counts_values.data()};
+    cyto = TallyView{counts.begin, counts.end, counts.gene, counts.whole, counts.values};
     tally.inside.begin.assign(static_cast<std::size_t>(n_cells), 0);
     nucl = TallyView{tally.inside.begin.data(), tally.inside.begin.data(), nullptr, nullptr, nullptr};
   }
@@ -1034,7 +1069,7 @@ GenerativeResult fit_generative(
           const float v = cyto.at(e);
           double w = 1.0;
           if (weight) {
-            const int pos = count_position(c, g);
+            const std::int64_t pos = count_position(c, g);
             if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
           }
           sum_out[static_cast<std::size_t>(g)] += v * w;
@@ -1045,7 +1080,7 @@ GenerativeResult fit_generative(
           const float v = nucl.at(e);
           double w = 1.0;
           if (weight) {
-            const int pos = count_position(c, g);
+            const std::int64_t pos = count_position(c, g);
             if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
           }
           sum_in[static_cast<std::size_t>(g)] += v * w;
@@ -1098,7 +1133,7 @@ GenerativeResult fit_generative(
               const float v = cyto.at(e);
               double w = 1.0;
               if (weight) {
-                const int pos = count_position(c, g);
+                const std::int64_t pos = count_position(c, g);
                 if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
               }
               far_out[static_cast<std::size_t>(g)] += v * w;
@@ -1109,7 +1144,7 @@ GenerativeResult fit_generative(
               const float v = nucl.at(e);
               double w = 1.0;
               if (weight) {
-                const int pos = count_position(c, g);
+                const std::int64_t pos = count_position(c, g);
                 if (pos >= 0) w = (*weight)[static_cast<std::size_t>(pos)];
               }
               far_in[static_cast<std::size_t>(g)] += v * w;
@@ -1274,9 +1309,9 @@ GenerativeResult fit_generative(
             const bool exposed = exposure_counts(c, S) > 0.0;
             auto& acc = exposed ? c_exp : c_un;
             double tc = 0.0;
-            for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
-              acc[static_cast<std::size_t>(counts_indices[static_cast<std::size_t>(p)])] += counts_values[static_cast<std::size_t>(p)];
-              tc += counts_values[static_cast<std::size_t>(p)];
+            for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+              acc[static_cast<std::size_t>(counts.gene[p])] += counts.value(p);
+              tc += counts.value(p);
             }
             (exposed ? t_exp : t_un) += tc;
           }
@@ -1291,6 +1326,14 @@ GenerativeResult fit_generative(
         },
         "Nuclear share of the source profiles, fitted per source type: ");
     build_profiles(nullptr);
+  }
+
+  // The tallies have served, unless the source profiles are rebuilt from the
+  // kept counts between the rounds.
+  if (!kept_count_profiles) {
+    tally = RunMoleculeTally();
+    cyto = TallyView();
+    nucl = TallyView();
   }
 
   // Target types fitted in each outer round (those with pairs and cells),
@@ -1312,7 +1355,11 @@ GenerativeResult fit_generative(
   // Per count position, the share the previous round kept (own, induced and
   // floor), for source profiles rebuilt from kept counts.
   std::vector<double> kept_frac;
-  if (kept_count_profiles) kept_frac.assign(counts_values.size(), 1.0);
+  if (kept_count_profiles) kept_frac.assign(static_cast<std::size_t>(counts.n_entries), 1.0);
+  // The removal of every entry, at its position among the entries taken cell
+  // after cell. Each round writes the entries of the types it fits.
+  result.removed.assign(static_cast<std::size_t>(counts.n_entries), 0.0);
+  result.removed_without_retention.assign(static_cast<std::size_t>(counts.n_entries), 0.0);
   // Per (source group, target group): the genes the screen selected in any
   // target of the group so far, shared with its other targets.
   std::unordered_map<long long, std::vector<char>> group_selected;
@@ -1338,33 +1385,23 @@ GenerativeResult fit_generative(
       }
       if (plist.empty() || type_cols[static_cast<std::size_t>(T)].empty()) continue;
 
-      // Sparse block for this type's cells.
+      // The block of this type's cells: their rows and a row pointer over
+      // their entries, which stay where the counts hold them.
       TypeBlock blk;
+      blk.counts = &counts;
       blk.cols = type_cols[static_cast<std::size_t>(T)];
       const int n = static_cast<int>(blk.cols.size());
       blk.rowptr.assign(static_cast<std::size_t>(n + 1), 0);
-      std::size_t nnz = 0;
-      for (int i = 0; i < n; ++i) {
-        const int c = blk.cols[static_cast<std::size_t>(i)];
-        nnz += static_cast<std::size_t>(counts_indptr[c + 1] - counts_indptr[c]);
-        blk.rowptr[static_cast<std::size_t>(i + 1)] = static_cast<int>(nnz);
-      }
-      blk.gene.resize(nnz);
-      blk.value.resize(nnz);
-      blk.gpos.resize(nnz);
+      std::int64_t nnz = 0;
       blk.totals.assign(static_cast<std::size_t>(n), 0.0);
       for (int i = 0; i < n; ++i) {
         const int c = blk.cols[static_cast<std::size_t>(i)];
-        int q = blk.rowptr[static_cast<std::size_t>(i)];
-        for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p, ++q) {
-          blk.gene[static_cast<std::size_t>(q)] = counts_indices[static_cast<std::size_t>(p)];
-          blk.value[static_cast<std::size_t>(q)] = counts_values[static_cast<std::size_t>(p)];
-          blk.gpos[static_cast<std::size_t>(q)] = p;
-          blk.totals[static_cast<std::size_t>(i)] += counts_values[static_cast<std::size_t>(p)];
+        for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) {
+          blk.totals[static_cast<std::size_t>(i)] += counts.value(p);
         }
+        nnz += counts.end[c] - counts.begin[c];
+        blk.rowptr[static_cast<std::size_t>(i + 1)] = nnz;
       }
-      std::vector<int> row_of_col(static_cast<std::size_t>(n_cells), -1);
-      for (int i = 0; i < n; ++i) row_of_col[static_cast<std::size_t>(blk.cols[static_cast<std::size_t>(i)])] = i;
       const std::vector<int> chunks = row_chunks(blk.rowptr, n);
 
       const int S_n = static_cast<int>(plist.size());
@@ -1471,18 +1508,17 @@ GenerativeResult fit_generative(
         }
       }
 
-      // Guide-gene content per row from the current kept counts.
-      const auto row_guide_content = [&](const std::vector<double>& kept,
-                                         const std::vector<int>& guide) {
+      // Guide-gene content per row, from the counts.
+      const auto row_guide_content = [&](const std::vector<int>& guide) {
         std::vector<char> in_guide(static_cast<std::size_t>(G), 0);
         for (const int g : guide) in_guide[static_cast<std::size_t>(g)] = 1;
         std::vector<double> row_guide(static_cast<std::size_t>(n), 0.0);
         run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             double s = 0.0;
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              if (in_guide[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])]) {
-                s += kept[static_cast<std::size_t>(p)];
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              if (in_guide[static_cast<std::size_t>(counts.gene[src + p])]) {
+                s += counts.value(src + p);
               }
             }
             row_guide[static_cast<std::size_t>(i)] = s;
@@ -1556,11 +1592,9 @@ GenerativeResult fit_generative(
 
       // Marginal dose-response: isotonic fit of a pair's guide-gene content
       // on its own stratum axis, converted to a whole-profile contamination
-      // fraction per stratum. kept: current per-entry kept counts (raw
-      // counts on the first call).
-      const auto dose_response = [&](const PairState& ps, const std::vector<double>& kept,
-                                     const std::vector<int>& guide) {
-        const auto row_guide = row_guide_content(kept, guide);
+      // fraction per stratum.
+      const auto dose_response = [&](const PairState& ps, const std::vector<int>& guide) {
+        const auto row_guide = row_guide_content(guide);
         std::unordered_map<double, std::pair<double, double>> strata;  // level -> (m, t)
         for (int i = 0; i < n; ++i) {
           auto& slot = strata[ps.stratum[static_cast<std::size_t>(i)]];
@@ -1626,8 +1660,7 @@ GenerativeResult fit_generative(
       // sources' stratum axes; a pair's prior is its own-source component,
       // and the content its other components explain is reported as
       // cross-attributed.
-      const auto dose_joint = [&](const std::vector<double>& kept,
-                                  const std::vector<std::vector<int>>& guides,
+      const auto dose_joint = [&](const std::vector<std::vector<int>>& guides,
                                   const std::vector<double>& shares,
                                   std::vector<std::vector<double>>& lam_rows,
                                   std::vector<double>& cross) {
@@ -1665,7 +1698,7 @@ GenerativeResult fit_generative(
         std::vector<std::vector<double>> guide_rows(static_cast<std::size_t>(S_n));
         for (int j = 0; j < S_n; ++j) {
           if (ref[static_cast<std::size_t>(j)] >= 0) {
-            guide_rows[static_cast<std::size_t>(j)] = row_guide_content(kept, guides[static_cast<std::size_t>(j)]);
+            guide_rows[static_cast<std::size_t>(j)] = row_guide_content(guides[static_cast<std::size_t>(j)]);
           }
         }
         pool.run(S_n, [&](int j) {
@@ -1713,22 +1746,21 @@ GenerativeResult fit_generative(
         });
       };
 
-      // Dose prior per pair from the current kept counts and guide sets.
-      const auto dose_all = [&](const std::vector<double>& kept,
-                                const std::vector<std::vector<int>>& guides,
+      // Dose prior per pair from the counts and the guide sets.
+      const auto dose_all = [&](const std::vector<std::vector<int>>& guides,
                                 const std::vector<double>& shares,
                                 std::vector<std::vector<double>>& lam_rows,
                                 std::vector<double>& cross) {
         lam_rows.assign(static_cast<std::size_t>(S_n), std::vector<double>(static_cast<std::size_t>(n), 0.0));
         cross.assign(static_cast<std::size_t>(S_n), 0.0);
         if (joint_dose) {
-          dose_joint(kept, guides, shares, lam_rows, cross);
+          dose_joint(guides, shares, lam_rows, cross);
           return;
         }
         for (int j = 0; j < S_n; ++j) {
           PairState tmp = plist[static_cast<std::size_t>(j)];
           tmp.share_guide = shares[static_cast<std::size_t>(j)];
-          const auto lam = dose_response(tmp, kept, guides[static_cast<std::size_t>(j)]);
+          const auto lam = dose_response(tmp, guides[static_cast<std::size_t>(j)]);
           for (int i = 0; i < n; ++i) {
             const auto it = lam.find(tmp.stratum[static_cast<std::size_t>(i)]);
             if (it != lam.end()) lam_rows[static_cast<std::size_t>(j)][static_cast<std::size_t>(i)] = it->second;
@@ -1745,7 +1777,7 @@ GenerativeResult fit_generative(
         }
         std::vector<std::vector<double>> lam_rows;
         std::vector<double> cross;
-        dose_all(blk.value, guides, shares, lam_rows, cross);
+        dose_all(guides, shares, lam_rows, cross);
         for (int j = 0; j < S_n; ++j) {
           plist[static_cast<std::size_t>(j)].lam_cell = lam_rows[static_cast<std::size_t>(j)];
           plist[static_cast<std::size_t>(j)].cross_attributed = cross[static_cast<std::size_t>(j)];
@@ -1798,8 +1830,8 @@ GenerativeResult fit_generative(
         if (far_mol >= opt.far_min_molecules) {
           for (int i = 0; i < n; ++i) {
             if (!far[static_cast<std::size_t>(i)]) continue;
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              rates[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])] += blk.value[static_cast<std::size_t>(p)];
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              rates[static_cast<std::size_t>(counts.gene[src + p])] += counts.value(src + p);
             }
           }
           for (auto& v : rates) v /= far_mol;
@@ -1814,8 +1846,8 @@ GenerativeResult fit_generative(
           for (int i = 0; i < n; ++i) {
             if (!e0[static_cast<std::size_t>(i)]) continue;
             t0 += blk.totals[static_cast<std::size_t>(i)];
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              rates[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])] += blk.value[static_cast<std::size_t>(p)];
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              rates[static_cast<std::size_t>(counts.gene[src + p])] += counts.value(src + p);
             }
           }
           for (auto& v : rates) v = 0.5 * v / std::max(t0, 1.0);
@@ -1855,8 +1887,8 @@ GenerativeResult fit_generative(
         std::vector<double> xnorm(static_cast<std::size_t>(n), 0.0);
         for (int i = 0; i < n; ++i) {
           const double ti = std::max(blk.totals[static_cast<std::size_t>(i)], 1.0);
-          for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-            const double f = blk.value[static_cast<std::size_t>(p)] / ti;
+          for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+            const double f = counts.value(src + p) / ti;
             xnorm[static_cast<std::size_t>(i)] += f * f;
           }
         }
@@ -1871,9 +1903,9 @@ GenerativeResult fit_generative(
           while (static_cast<int>(cent.size()) < Kc) {
             std::vector<double> c(static_cast<std::size_t>(G), 0.0);
             const double ti = std::max(blk.totals[static_cast<std::size_t>(pick)], 1.0);
-            for (int p = blk.rowptr[static_cast<std::size_t>(pick)]; p < blk.rowptr[static_cast<std::size_t>(pick + 1)]; ++p) {
-              c[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])] =
-                  blk.value[static_cast<std::size_t>(p)] / ti;
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(pick)], src = blk.source(pick); p < blk.rowptr[static_cast<std::size_t>(pick + 1)]; ++p) {
+              c[static_cast<std::size_t>(counts.gene[src + p])] =
+                  counts.value(src + p) / ti;
             }
             cent.push_back(std::move(c));
             if (static_cast<int>(cent.size()) == Kc) break;
@@ -1884,9 +1916,9 @@ GenerativeResult fit_generative(
             for (int i = 0; i < n; ++i) {
               double dot = 0.0;
               const double ti2 = std::max(blk.totals[static_cast<std::size_t>(i)], 1.0);
-              for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-                dot += blk.value[static_cast<std::size_t>(p)] / ti2 *
-                    cc[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])];
+              for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+                dot += counts.value(src + p) / ti2 *
+                    cc[static_cast<std::size_t>(counts.gene[src + p])];
               }
               const double d = std::max(xnorm[static_cast<std::size_t>(i)] - 2.0 * dot + cn, 0.0);
               d2[static_cast<std::size_t>(i)] = std::min(d2[static_cast<std::size_t>(i)], d);
@@ -1913,9 +1945,9 @@ GenerativeResult fit_generative(
               int bk = 0;
               for (std::size_t k = 0; k < cent.size(); ++k) {
                 double dot = 0.0;
-                for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-                  dot += blk.value[static_cast<std::size_t>(p)] / ti *
-                      cent[k][static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])];
+                for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+                  dot += counts.value(src + p) / ti *
+                      cent[k][static_cast<std::size_t>(counts.gene[src + p])];
                 }
                 const double d = xnorm[static_cast<std::size_t>(i)] - 2.0 * dot + cn[k];
                 if (d < best) { best = d; bk = static_cast<int>(k); }
@@ -1931,9 +1963,9 @@ GenerativeResult fit_generative(
             const double w = wgt[static_cast<std::size_t>(i)];
             const double ti = std::max(blk.totals[static_cast<std::size_t>(i)], 1.0);
             nw[static_cast<std::size_t>(k)] += w;
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              nc[static_cast<std::size_t>(k)][static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])] +=
-                  w * blk.value[static_cast<std::size_t>(p)] / ti;
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              nc[static_cast<std::size_t>(k)][static_cast<std::size_t>(counts.gene[src + p])] +=
+                  w * counts.value(src + p) / ti;
             }
           }
           for (std::size_t k = 0; k < cent.size(); ++k) {
@@ -1954,9 +1986,9 @@ GenerativeResult fit_generative(
             if (assign[static_cast<std::size_t>(i)] != static_cast<int>(k)) continue;
             mol += blk.totals[static_cast<std::size_t>(i)];
             const double w = 1.0 / (1.0 + opt.dose_weight * lam_tot[static_cast<std::size_t>(i)]);
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              prog[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])] +=
-                  w * blk.value[static_cast<std::size_t>(p)];
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              prog[static_cast<std::size_t>(counts.gene[src + p])] +=
+                  w * counts.value(src + p);
             }
           }
           if (mol < opt.program_min_molecules || mol < opt.program_share_min * type_mol) {
@@ -2005,8 +2037,8 @@ GenerativeResult fit_generative(
             auto& acc = exposed ? c_exp : c_un;
             (exposed ? t_exp : t_un) += blk.totals[static_cast<std::size_t>(i)];
             (exposed ? n_exp : n_un) += 1;
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              acc[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)])] += blk.value[static_cast<std::size_t>(p)];
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              acc[static_cast<std::size_t>(counts.gene[src + p])] += counts.value(src + p);
             }
           }
           if (n_exp < 50 || n_un < 50) continue;
@@ -2098,7 +2130,7 @@ GenerativeResult fit_generative(
       }
 
       // ---- expectation-maximization on the nonzero pattern ------------------
-      const std::size_t bn = blk.value.size();
+      const std::size_t bn = static_cast<std::size_t>(nnz);
       std::vector<double> Theta(static_cast<std::size_t>(n) * K, 0.0);
       std::vector<double> Alpha(static_cast<std::size_t>(n) * S_n, 0.0);
       std::vector<double> Lam(static_cast<std::size_t>(n) * S_n, 0.0);
@@ -2125,9 +2157,11 @@ GenerativeResult fit_generative(
         // programs' share of the type's pooled expression.
         std::vector<double> colsum(static_cast<std::size_t>(G), 0.0);
         double total_sum = 0.0;
-        for (std::size_t p = 0; p < bn; ++p) {
-          colsum[static_cast<std::size_t>(blk.gene[p])] += blk.value[p];
-          total_sum += blk.value[p];
+        for (int i = 0; i < n; ++i) {
+          for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+            colsum[static_cast<std::size_t>(counts.gene[src + p])] += counts.value(src + p);
+            total_sum += counts.value(src + p);
+          }
         }
         std::vector<double> prog_share(static_cast<std::size_t>(K), 0.0);
         double ps_sum = 0.0;
@@ -2180,8 +2214,8 @@ GenerativeResult fit_generative(
             const double* uu = &U[static_cast<std::size_t>(i) * S_n];
             const double* rr = &Rho[static_cast<std::size_t>(i) * S_n];
             const double bi = beta[static_cast<std::size_t>(i)];
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              const int g = blk.gene[static_cast<std::size_t>(p)];
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              const int g = counts.gene[src + p];
               double r = eps_g;
               for (int k = 0; k < K; ++k) r += th[k] * F(k, g);
               for (int j = 0; j < S_n; ++j) {
@@ -2250,7 +2284,7 @@ GenerativeResult fit_generative(
           }
         }
       };
-      int max_row = 0;
+      std::int64_t max_row = 0;
       for (int i = 0; i < n; ++i) {
         max_row = std::max(max_row, blk.rowptr[static_cast<std::size_t>(i + 1)] - blk.rowptr[static_cast<std::size_t>(i)]);
       }
@@ -2312,17 +2346,18 @@ GenerativeResult fit_generative(
                 for (int j = 0; j < S_n; ++j) coef[d_ind + j] = uu[j] * rr[j];
               }
               for (int d = 0; d < D; ++d) acc[d] = 0.0;
-              const int p0 = blk.rowptr[static_cast<std::size_t>(i)];
-              const int p1 = blk.rowptr[static_cast<std::size_t>(i + 1)];
-              for (int p = p0; p < p1; ++p) {
-                const double* row = &gene_tab[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)]) *
+              const std::int64_t p0 = blk.rowptr[static_cast<std::size_t>(i)];
+              const std::int64_t p1 = blk.rowptr[static_cast<std::size_t>(i + 1)];
+              const std::int64_t src = blk.source(i);
+              for (std::int64_t p = p0; p < p1; ++p) {
+                const double* row = &gene_tab[static_cast<std::size_t>(counts.gene[src + p]) *
                                               static_cast<std::size_t>(D)];
                 double r = eps_g;
                 for (int d = 0; d < D; ++d) r += coef[d] * row[d];
                 const double tr = std::max(ti * r, 1e-300);
-                const double wv = blk.value[static_cast<std::size_t>(p)] / tr;
+                const double wv = counts.value(src + p) / tr;
                 wrow[static_cast<std::size_t>(p - p0)] = wv;
-                if (check_ll) ll_local += blk.value[static_cast<std::size_t>(p)] * std::log(tr);
+                if (check_ll) ll_local += counts.value(src + p) * std::log(tr);
                 for (int d = 0; d < D; ++d) acc[d] += wv * row[d];
               }
               const double* wf = acc;
@@ -2366,9 +2401,9 @@ GenerativeResult fit_generative(
                 if (need_M) {
                   for (int j = 0; j < S_n; ++j) cf[e_ind + j] = ti * uu[j] * rr[j];
                 }
-                for (int p = p0; p < p1; ++p) {
+                for (std::int64_t p = p0; p < p1; ++p) {
                   const double wv = wrow[static_cast<std::size_t>(p - p0)];
-                  double* s = &csum[static_cast<std::size_t>(blk.gene[static_cast<std::size_t>(p)]) *
+                  double* s = &csum[static_cast<std::size_t>(counts.gene[src + p]) *
                                     static_cast<std::size_t>(E)];
                   for (int e = 0; e < E; ++e) s[e] += cf[e] * wv;
                 }
@@ -2485,24 +2520,32 @@ GenerativeResult fit_generative(
         em_pass(opt.em_iterations, opt.update_programs, "expectation-maximization with the estimated prior strength");
       }
 
-      // The kept count of each molecule position: the own share of its rate.
-      std::vector<double> kept(bn);
-      const auto compute_kept = [&]() {
+      // The kept count of each molecule position is the own share of its
+      // rate; the removal is the count less the kept count, written at the
+      // entry's position among the entries of all cells (every round writes
+      // it, and the last round's values stand). With source profiles rebuilt
+      // from kept counts, the kept share of each position is recorded too.
+      const auto split_counts = [&]() {
         compute_rates();
         run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             const double* th = &Theta[static_cast<std::size_t>(i) * K];
             const double* uu = &U[static_cast<std::size_t>(i) * S_n];
             const double* rr = &Rho[static_cast<std::size_t>(i) * S_n];
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              const int g = blk.gene[static_cast<std::size_t>(p)];
+            const std::int64_t dst = blk.target(i);
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              const int g = counts.gene[src + p];
               double own = eps_g;
               for (int k = 0; k < K; ++k) own += th[k] * F(k, g);
               if (any_induced) {
                 for (int j = 0; j < S_n; ++j) own += uu[j] * rr[j] * M(j, g);
               }
-              kept[static_cast<std::size_t>(p)] = blk.value[static_cast<std::size_t>(p)] * own /
-                  std::max(rate_nz[static_cast<std::size_t>(p)], 1e-300);
+              const double value = counts.value(src + p);
+              const double kept = value * own / std::max(rate_nz[static_cast<std::size_t>(p)], 1e-300);
+              result.removed[static_cast<std::size_t>(dst + p)] = value - kept;
+              if (kept_count_profiles) {
+                kept_frac[static_cast<std::size_t>(dst + p)] = kept / std::max(value, 1e-300);
+              }
             }
           }
         });
@@ -2512,55 +2555,54 @@ GenerativeResult fit_generative(
       for (int i = 0; i < n; ++i) t_all += blk.totals[static_cast<std::size_t>(i)];
 
       // Final split, own fractions, removed mass, and per-pair outputs.
-      compute_kept();
+      split_counts();
       std::vector<double> own_num(static_cast<std::size_t>(G), 0.0);
       std::vector<double> own_den(static_cast<std::size_t>(G), 0.0);
       for (int i = 0; i < n; ++i) {
         const double* th = &Theta[static_cast<std::size_t>(i) * K];
-        for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-          const int g = blk.gene[static_cast<std::size_t>(p)];
+        for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+          const int g = counts.gene[src + p];
           double own_rate = 0.0;
           for (int k = 0; k < K; ++k) own_rate += th[k] * F(k, g);
-          own_num[static_cast<std::size_t>(g)] += blk.value[static_cast<std::size_t>(p)] * own_rate /
+          own_num[static_cast<std::size_t>(g)] += counts.value(src + p) * own_rate /
               std::max(rate_nz[static_cast<std::size_t>(p)], 1e-300);
-          own_den[static_cast<std::size_t>(g)] += blk.value[static_cast<std::size_t>(p)];
+          own_den[static_cast<std::size_t>(g)] += counts.value(src + p);
         }
       }
       if (progress.on()) {
         double removed_mol = 0.0;
-        for (std::size_t p = 0; p < bn; ++p) removed_mol += blk.value[p] - kept[p];
+        for (int i = 0; i < n; ++i) {
+          const std::int64_t dst = blk.target(i);
+          for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+            removed_mol += result.removed[static_cast<std::size_t>(dst + p)];
+          }
+        }
         progress.emit(msg("Finished ", block_label, ": ", whole(removed_mol), " of ", whole(t_all),
                           " molecules (", 100.0 * removed_mol / std::max(t_all, 1.0),
                           "%) attributed to contamination and ambient background"));
       }
       own_num_new[static_cast<std::size_t>(T)] = own_num;
       own_den_new[static_cast<std::size_t>(T)] = own_den;
-      if (kept_count_profiles) {
-        for (std::size_t p = 0; p < bn; ++p) {
-          kept_frac[static_cast<std::size_t>(blk.gpos[p])] = kept[p] / std::max(blk.value[p], 1e-300);
-        }
-      }
 
       if (last_round) {
         // Both removal policies from the same fit: with retention (the
-        // induced share stays) and without (it is removed too).
+        // induced share stays; written above) and without (it is removed
+        // too).
         compute_rates();
         run_chunks(pool, chunks, [&](int begin, int end, int) {
           for (int i = begin; i < end; ++i) {
             const double* th = &Theta[static_cast<std::size_t>(i) * K];
-            for (int p = blk.rowptr[static_cast<std::size_t>(i)]; p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
-              const int g = blk.gene[static_cast<std::size_t>(p)];
+            const std::int64_t dst = blk.target(i);
+            for (std::int64_t p = blk.rowptr[static_cast<std::size_t>(i)], src = blk.source(i); p < blk.rowptr[static_cast<std::size_t>(i + 1)]; ++p) {
+              const int g = counts.gene[src + p];
               double own = eps_g;
               for (int k = 0; k < K; ++k) own += th[k] * F(k, g);
               const double keep2 = own / std::max(rate_nz[static_cast<std::size_t>(p)], 1e-300);
-              result.removed_without_retention[static_cast<std::size_t>(blk.gpos[p])] =
-                  blk.value[p] * (1.0 - keep2);
+              result.removed_without_retention[static_cast<std::size_t>(dst + p)] =
+                  counts.value(src + p) * (1.0 - keep2);
             }
           }
         });
-        for (std::size_t p = 0; p < bn; ++p) {
-          result.removed[static_cast<std::size_t>(blk.gpos[p])] = blk.value[p] - kept[p];
-        }
         for (int i = 0; i < n; ++i) {
           result.ambient_scale[static_cast<std::size_t>(blk.cols[static_cast<std::size_t>(i)])] =
               lam_a > 0.0 ? beta[static_cast<std::size_t>(i)] : 0.0;
@@ -2678,9 +2720,9 @@ GenerativeResult fit_generative(
   if (progress.on()) {
     double removed_mol = 0.0;
     double total_mol = 0.0;
-    for (std::size_t p = 0; p < counts_values.size(); ++p) {
-      removed_mol += result.removed[p];
-      total_mol += counts_values[p];
+    for (const double v : result.removed) removed_mol += v;
+    for (int c = 0; c < n_cells; ++c) {
+      for (std::int64_t p = counts.begin[c]; p < counts.end[c]; ++p) total_mol += counts.value(p);
     }
     progress.emit(msg("Generative fit finished: ", whole(removed_mol), " of ", whole(total_mol),
                       " molecules (", 100.0 * removed_mol / std::max(total_mol, 1.0),
@@ -2688,6 +2730,183 @@ GenerativeResult fit_generative(
                       count_of(result.induced.size(), "induced source-gene pair")));
   }
   return result;
+}
+
+}  // namespace
+
+GenerativeRemoval take_removal(GenerativeResult& result, std::vector<std::int64_t> row_pointer) {
+  if (row_pointer.empty() || row_pointer.front() != 0 ||
+      static_cast<std::size_t>(row_pointer.back()) != result.removed.size() ||
+      result.removed_without_retention.size() != result.removed.size()) {
+    throw std::runtime_error("generative: the row pointer does not match the removal of the result");
+  }
+  GenerativeRemoval out;
+  out.row_pointer = std::move(row_pointer);
+  out.removed = std::make_shared<std::vector<double>>(std::move(result.removed));
+  out.removed_without_retention = std::make_shared<std::vector<double>>(std::move(result.removed_without_retention));
+  result.removed = {};
+  result.removed_without_retention = {};
+  return out;
+}
+
+std::vector<double> removal_cell_sums(
+    const GenerativeRemoval& removal,
+    bool retain_induced,
+    bool extended_precision,
+    int num_threads) {
+  const std::vector<double>& values = removal.values(retain_induced);
+  const int n_cells = static_cast<int>(removal.n_cells());
+  std::vector<double> out(removal.n_cells(), 0.0);
+  parallelize_on_demand(std::max(1, num_threads), n_cells, 4096, [&](int, int start, int length) {
+    for (int c = start; c < start + length; ++c) {
+      const std::int64_t first = removal.row_pointer[static_cast<std::size_t>(c)];
+      const std::int64_t last = removal.row_pointer[static_cast<std::size_t>(c) + 1];
+      if (extended_precision) {
+        long double sum = 0.0L;
+        for (std::int64_t p = first; p < last; ++p) sum += values[static_cast<std::size_t>(p)];
+        out[static_cast<std::size_t>(c)] = static_cast<double>(sum);
+      } else {
+        double sum = 0.0;
+        for (std::int64_t p = first; p < last; ++p) sum += values[static_cast<std::size_t>(p)];
+        out[static_cast<std::size_t>(c)] = sum;
+      }
+    }
+  });
+  return out;
+}
+
+namespace {
+
+// The row pointer of a sparse matrix as the view's positions: the entries
+// of the cells lie one after another, so the first entry of a cell, the end
+// of the cell before it and its position among all entries are one array.
+CountsView view_of_arrays(const GenerativeCountArrays& counts) {
+  if (counts.n_cells < 0 || counts.indptr == nullptr || counts.indptr[0] != 0 ||
+      counts.n_cells > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    throw std::runtime_error("generative: the row pointer of the counts must start at zero, with one position per cell and one more");
+  }
+  for (std::int64_t c = 0; c < counts.n_cells; ++c) {
+    if (counts.indptr[c + 1] < counts.indptr[c]) {
+      throw std::runtime_error("generative: the row pointer of the counts decreases");
+    }
+  }
+  CountsView view;
+  view.n_cells = static_cast<int>(counts.n_cells);
+  view.n_entries = counts.indptr[counts.n_cells];
+  view.begin = counts.indptr;
+  view.end = counts.indptr + 1;
+  view.offset = counts.indptr;
+  view.gene = counts.indices;
+  view.values = counts.values;
+  return view;
+}
+
+}  // namespace
+
+GenerativeResult fit_generative(
+    const GenerativeCountArrays& counts,
+    int n_genes,
+    const std::vector<std::string>& cell_ids,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options) {
+  if (counts.n_cells != static_cast<std::int64_t>(cell_ids.size())) {
+    throw std::runtime_error("generative: counts indptr does not match cells");
+  }
+  return fit_generative_view(view_of_arrays(counts), n_genes, cell_ids, x, y, type_codes, n_types, molecules_parquet,
+                             cells_parquet, pairs, factor_to_type, programs_flat, program_type, options);
+}
+
+GenerativeResult fit_generative(
+    const std::vector<std::int64_t>& counts_indptr,
+    const std::vector<int>& counts_indices,
+    const std::vector<double>& counts_values,
+    int n_genes,
+    const std::vector<std::string>& cell_ids,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options) {
+  if (counts_indptr.size() != cell_ids.size() + 1 ||
+      counts_indices.size() != counts_values.size() ||
+      (!counts_indptr.empty() && counts_indptr.back() != static_cast<std::int64_t>(counts_values.size()))) {
+    throw std::runtime_error("generative: counts indptr does not match cells");
+  }
+  const GenerativeCountArrays arrays{static_cast<std::int64_t>(cell_ids.size()), counts_indptr.data(),
+                                     counts_indices.data(), counts_values.data()};
+  return fit_generative(arrays, n_genes, cell_ids, x, y, type_codes, n_types, molecules_parquet, cells_parquet,
+                        pairs, factor_to_type, programs_flat, program_type, options);
+}
+
+GenerativeResult fit_generative(
+    const std::vector<int>& counts_indptr,
+    const std::vector<int>& counts_indices,
+    const std::vector<double>& counts_values,
+    int n_genes,
+    const std::vector<std::string>& cell_ids,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options) {
+  const std::vector<std::int64_t> indptr(counts_indptr.begin(), counts_indptr.end());
+  return fit_generative(indptr, counts_indices, counts_values, n_genes, cell_ids, x, y, type_codes, n_types,
+                        molecules_parquet, cells_parquet, pairs, factor_to_type, programs_flat, program_type,
+                        options);
+}
+
+GenerativeResult fit_generative(
+    const CellGeneCounts& counts,
+    const std::vector<double>& x,
+    const std::vector<double>& y,
+    const std::vector<int>& type_codes,
+    int n_types,
+    const std::string& molecules_parquet,
+    const std::string& cells_parquet,
+    const std::vector<GenerativePairSpec>& pairs,
+    const std::vector<int>& factor_to_type,
+    const std::vector<double>& programs_flat,
+    const std::vector<int>& program_type,
+    const GenerativeOptions& options) {
+  if (counts.begin.size() != counts.n_cells() || counts.end.size() != counts.n_cells() ||
+      counts.n_cells() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+      counts.n_genes() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::runtime_error("generative: the counts held in the core do not match their cells");
+  }
+  // where each cell's entries lie among the entries taken cell after cell
+  const std::vector<std::int64_t> offset = cell_row_pointer(counts);
+  CountsView view;
+  view.n_cells = static_cast<int>(counts.n_cells());
+  view.n_entries = offset.back();
+  view.begin = counts.begin.data();
+  view.end = counts.end.data();
+  view.offset = offset.data();
+  view.gene = counts.gene.data();
+  view.whole = counts.count.data();
+  return fit_generative_view(view, static_cast<int>(counts.n_genes()), counts.cell_ids, x, y, type_codes, n_types,
+                             molecules_parquet, cells_parquet, pairs, factor_to_type, programs_flat, program_type,
+                             options);
 }
 
 }  // namespace celladmix

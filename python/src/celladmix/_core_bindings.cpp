@@ -1292,7 +1292,8 @@ PYBIND11_MODULE(_core, m) {
          const std::vector<int>& factor_to_type,
          const std::vector<double>& programs_flat,
          const std::vector<int>& program_type,
-         const py::dict& options) {
+         const py::dict& options,
+         const py::object& counts_held) {
         std::vector<celladmix::GenerativePairSpec> pairs;
         for (const auto& item : pair_specs) {
           const py::dict d = item.cast<py::dict>();
@@ -1407,21 +1408,40 @@ PYBIND11_MODULE(_core, m) {
         // Progress lines go to stdout and are flushed one by one, so a
         // redirected log shows them while the fit runs.
         if (verbose) opt.progress = make_progress_logger(true);
-        // the counts, coordinates and labels arrive as arrays and are copied
-        // once, without a Python object per entry
-        const auto counts_indptr = sparse_pointer_to_int(counts_indptr_in, "fit_generative");
-        const auto counts_indices = array_to_vector<int>(counts_indices_in);
-        const auto counts_values = array_to_vector<double>(counts_values_in);
+        // The counts are read where they are held: the counts in the core
+        // (counts, a CellGeneCounts), or else the three arrays of a sparse
+        // matrix, in place when the row pointer is 64-bit, the gene indices
+        // 32-bit and the values doubles (other types are converted once).
+        // The coordinates and labels are copied, one value per cell.
+        std::shared_ptr<celladmix::CellGeneCounts> held;
+        if (!counts_held.is_none()) held = counts_held.cast<std::shared_ptr<celladmix::CellGeneCounts>>();
+        if (!held && (counts_indptr_in.size() != static_cast<py::ssize_t>(cell_ids.size()) + 1 ||
+                      counts_indices_in.size() != counts_values_in.size() ||
+                      counts_indptr_in.data()[counts_indptr_in.size() - 1] != static_cast<std::int64_t>(counts_values_in.size()))) {
+          throw std::runtime_error("fit_generative: the arrays of the count matrix do not match its cells");
+        }
         const auto x = array_to_vector<double>(x_in);
         const auto y = array_to_vector<double>(y_in);
         const auto type_codes = array_to_vector<int>(type_codes_in);
         celladmix::GenerativeResult res;
+        std::vector<std::int64_t> row_pointer;
         {
           py::gil_scoped_release release;
-          res = celladmix::fit_generative(
-              counts_indptr, counts_indices, counts_values, n_genes, cell_ids,
-              x, y, type_codes, n_types, molecules_parquet, cells_parquet,
-              pairs, factor_to_type, programs_flat, program_type, opt);
+          if (held) {
+            res = celladmix::fit_generative(
+                *held, x, y, type_codes, n_types, molecules_parquet, cells_parquet,
+                pairs, factor_to_type, programs_flat, program_type, opt);
+            row_pointer = celladmix::cell_row_pointer(*held);
+          } else {
+            const celladmix::GenerativeCountArrays arrays{
+                static_cast<std::int64_t>(cell_ids.size()), counts_indptr_in.data(), counts_indices_in.data(),
+                counts_values_in.data()};
+            res = celladmix::fit_generative(
+                arrays, n_genes, cell_ids,
+                x, y, type_codes, n_types, molecules_parquet, cells_parquet,
+                pairs, factor_to_type, programs_flat, program_type, opt);
+            row_pointer.assign(counts_indptr_in.data(), counts_indptr_in.data() + counts_indptr_in.size());
+          }
         }
         py::dict out;
         const auto arrays = [](const auto& rows) {
@@ -1429,8 +1449,10 @@ PYBIND11_MODULE(_core, m) {
           for (const auto& r : rows) out_rows.append(vector_to_array(r));
           return out_rows;
         };
-        out["removed"] = vector_to_array(res.removed);
-        out["removed_without_retention"] = vector_to_array(res.removed_without_retention);
+        // The two removals stay in the core: the result carries a handle to
+        // them, and Python receives sums and, when it asks, the vectors.
+        out["removal"] = std::make_shared<celladmix::GenerativeRemoval>(
+            celladmix::take_removal(res, std::move(row_pointer)));
         out["n_programs_used"] = res.n_programs_used;
         out["pair_cells"] = arrays(res.pair_cells);
         out["pair_dose"] = arrays(res.pair_dose);
@@ -1439,7 +1461,33 @@ PYBIND11_MODULE(_core, m) {
         out["pair_induced"] = arrays(res.pair_induced);
         out["ambient_scale"] = vector_to_array(res.ambient_scale);
         out["type_programs"] = arrays(res.type_programs);
-        out["cell_weights"] = arrays(res.cell_weights);
+        // The program weights of the cells of each type as one array, cells
+        // (in their order among the cells) by programs; None for a type
+        // without fitted programs.
+        {
+          std::vector<std::vector<int>> cells_of_type(static_cast<std::size_t>(std::max(n_types, 0)));
+          for (std::size_t c = 0; c < type_codes.size(); ++c) {
+            if (type_codes[c] >= 0 && type_codes[c] < n_types) cells_of_type[static_cast<std::size_t>(type_codes[c])].push_back(static_cast<int>(c));
+          }
+          py::list type_weights;
+          for (int t = 0; t < n_types; ++t) {
+            const auto& cells = cells_of_type[static_cast<std::size_t>(t)];
+            if (res.type_programs[static_cast<std::size_t>(t)].empty() || cells.empty()) {
+              type_weights.append(py::none());
+              continue;
+            }
+            const std::size_t k = res.cell_weights[static_cast<std::size_t>(cells.front())].size();
+            py::array_t<double> w({static_cast<py::ssize_t>(cells.size()), static_cast<py::ssize_t>(k)});
+            double* data = w.mutable_data();
+            for (std::size_t i = 0; i < cells.size(); ++i) {
+              const auto& row = res.cell_weights[static_cast<std::size_t>(cells[i])];
+              if (row.size() != k) throw std::runtime_error("fit_generative: the cells of a type differ in their number of programs");
+              std::copy(row.begin(), row.end(), data + i * k);
+            }
+            type_weights.append(w);
+          }
+          out["type_weights"] = type_weights;
+        }
         out["pair_profile"] = arrays(res.pair_profile);
         out["pair_induced_profile"] = arrays(res.pair_induced_profile);
         out["type_ambient_profile"] = arrays(res.type_ambient_profile);
@@ -1499,7 +1547,69 @@ PYBIND11_MODULE(_core, m) {
       py::arg("factor_to_type"),
       py::arg("programs_flat"),
       py::arg("program_type"),
-      py::arg("options"));
+      py::arg("options"),
+      py::arg("counts") = py::none());
+
+  py::class_<celladmix::GenerativeRemoval, std::shared_ptr<celladmix::GenerativeRemoval>>(
+      m, "GenerativeRemoval",
+      "The two removals of a generative fit held in the core (8 bytes per count entry each), aligned with the "
+      "entries of the counts taken cell after cell.")
+      .def_property_readonly("n_entries", [](const celladmix::GenerativeRemoval& r) { return r.n_entries(); })
+      .def_property_readonly("n_cells", [](const celladmix::GenerativeRemoval& r) { return r.n_cells(); })
+      .def(
+          "values",
+          [](const std::shared_ptr<celladmix::GenerativeRemoval>& r, bool retain_induced, bool writable) {
+            // the vector itself, not a copy; the array keeps the handle alive
+            const std::vector<double>& v = r->values(retain_induced);
+            py::array_t<double> out({static_cast<py::ssize_t>(v.size())}, {static_cast<py::ssize_t>(sizeof(double))},
+                                    v.data(), py::cast(r));
+            if (!writable) py::detail::array_proxy(out.ptr())->flags &= ~py::detail::npy_api::NPY_ARRAY_WRITEABLE_;
+            return out;
+          },
+          py::arg("retain_induced") = true, py::arg("writable") = false,
+          "The removal of every count entry as an array that reads the core's memory (no copy).")
+      .def(
+          "cell_sums",
+          [](const celladmix::GenerativeRemoval& r, bool retain_induced, bool extended_precision, int num_threads) {
+            std::vector<double> sums;
+            {
+              py::gil_scoped_release release;
+              sums = celladmix::removal_cell_sums(r, retain_induced, extended_precision, num_threads);
+            }
+            return vector_to_array(sums);
+          },
+          py::arg("retain_induced") = true, py::arg("extended_precision") = false, py::arg("num_threads") = 1,
+          "Per cell, the sum of the removal over the cell's entries, added in the order of the entries.")
+      .def_static(
+          "from_arrays",
+          [](const py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>& row_pointer,
+             const py::array_t<double, py::array::c_style | py::array::forcecast>& removed,
+             const py::array_t<double, py::array::c_style | py::array::forcecast>& removed_without_retention) {
+            auto out = std::make_shared<celladmix::GenerativeRemoval>();
+            out->row_pointer = array_to_vector<std::int64_t>(row_pointer);
+            out->removed = std::make_shared<std::vector<double>>(array_to_vector<double>(removed));
+            out->removed_without_retention =
+                std::make_shared<std::vector<double>>(array_to_vector<double>(removed_without_retention));
+            if (out->row_pointer.empty() || out->row_pointer.front() != 0 ||
+                static_cast<std::int64_t>(out->removed->size()) != out->n_entries() ||
+                static_cast<std::int64_t>(out->removed_without_retention->size()) != out->n_entries()) {
+              throw std::runtime_error("GenerativeRemoval: the removals do not match the row pointer of the counts");
+            }
+            return out;
+          },
+          py::arg("row_pointer"), py::arg("removed"), py::arg("removed_without_retention"),
+          "A removal held in the core from its row pointer and its two vectors (a model read back from a file).")
+      .def("row_pointer", [](const celladmix::GenerativeRemoval& r) { return vector_to_array(r.row_pointer); },
+           "Each cell's first position among the entries, and the number of entries.")
+      .def(
+          "copy",
+          [](const celladmix::GenerativeRemoval& r) {
+            // a removal of its own for the retained side (to be changed in place); the other vector is shared
+            auto out = std::make_shared<celladmix::GenerativeRemoval>(r);
+            out->removed = std::make_shared<std::vector<double>>(*r.removed);
+            return out;
+          },
+          "A handle whose removal with retention is a copy that can be changed; the removal without retention is shared.");
 
   m.def(
       "score_membrane",
@@ -1940,19 +2050,50 @@ PYBIND11_MODULE(_core, m) {
           py::arg("genes"),
           py::arg("cells"),
           py::arg("num_threads") = 1)
-      .def("to_arrays", [](const celladmix::CellGeneCounts& c) {
-        // The matrix by cell as numpy arrays: values as double, gene
-        // indices as 32-bit and the row pointer as 64-bit integers.
-        // (cells in the order of the cell table)
-        std::vector<std::int32_t> gene;
-        std::vector<double> value;
-        celladmix::ordered_entries(c, gene, value);
-        py::dict out;
-        out["data"] = vector_to_array(value);
-        out["indices"] = vector_to_array(gene);
-        out["indptr"] = vector_to_array(celladmix::cell_row_pointer(c));
-        return out;
-      });
+      .def(
+          "entry_positions",
+          [](const celladmix::CellGeneCounts& c, const py::array& genes, const py::array& cells, int num_threads) {
+            const auto gene_idx = positions_from_array(genes, c.n_genes(), "genes");
+            const auto cell_idx = positions_from_array(cells, c.n_cells(), "cells");
+            std::vector<std::int64_t> positions;
+            {
+              py::gil_scoped_release release;
+              positions = celladmix::gene_entry_positions(c, gene_idx, cell_idx, num_threads);
+            }
+            py::array_t<std::int64_t> out({static_cast<py::ssize_t>(gene_idx.size()), static_cast<py::ssize_t>(cell_idx.size())});
+            std::copy(positions.begin(), positions.end(), out.mutable_data());
+            return out;
+          },
+          py::arg("genes"), py::arg("cells"), py::arg("num_threads") = 1,
+          "For each listed gene (rows) and cell (columns), the position of the cell's entry of that gene among the "
+          "entries taken cell after cell (the position of its value in the matrix by cell), or -1.")
+      .def(
+          "to_arrays",
+          [](const celladmix::CellGeneCounts& c, bool values) {
+            // The matrix by cell as numpy arrays, written in place: values as
+            // double (left out with values=False), gene indices as 32-bit and
+            // the row pointer as 64-bit integers; cells in the order of the
+            // cell table.
+            const std::vector<std::int64_t> pointer = celladmix::cell_row_pointer(c);
+            const py::ssize_t n = static_cast<py::ssize_t>(pointer.back());
+            py::array_t<std::int32_t> gene(n);
+            py::array_t<double> value(values ? n : 0);
+            std::int32_t* g = gene.mutable_data();
+            double* v = value.mutable_data();
+            for (std::size_t cell = 0; cell < c.n_cells(); ++cell) {
+              std::int64_t at = pointer[cell];
+              for (std::int64_t p = c.begin[cell]; p < c.end[cell]; ++p, ++at) {
+                g[at] = c.gene[static_cast<std::size_t>(p)];
+                if (values) v[at] = static_cast<double>(c.count[static_cast<std::size_t>(p)]);
+              }
+            }
+            py::dict out;
+            if (values) out["data"] = value;
+            out["indices"] = gene;
+            out["indptr"] = vector_to_array(pointer);
+            return out;
+          },
+          py::arg("values") = true);
 
   m.def(
       "run_cell_gene_counts",

@@ -722,6 +722,66 @@ loops over pairs or iterations report their position at most every
 `progress_interval_sec` seconds (default 5). Each line is flushed as it
 is written, so a log redirected to a file follows the fit.
 
+### Memory and run size
+
+The model is fitted from the counts of cells by genes that the audit holds
+in the core, 8 bytes per nonzero cell-gene entry
+([audit.md](audit.md), "Memory and run size"). The fit reads each cell's
+entries where they are held and copies none of them; neither R nor Python
+builds a sparse matrix for it, and the positions of entries are 64-bit, so
+the number of entries is not limited to what a sparse matrix of R holds
+(2^31 - 1). Besides the counts, a fit holds:
+
+- its two removals (with the induced share retained and with it removed
+  too), one value per entry each: 16 bytes per entry. They stay in the
+  core. The fitted model holds a handle to them, takes the per-cell sums
+  of `cell_summary()` there, and hands out a vector only when asked
+  (`model$removed()` in R copies it; `model._removed` in Python reads the
+  core's memory without a copy);
+- while the source profiles are made, the molecule tallies of a fit
+  initialized from an NMF fit: the run's molecule table is read by row
+  groups, four columns of it, on the fit's threads, into the molecules of
+  each gene per cell outside and inside the nuclei, 8 bytes per tallied
+  entry (the entries of the two compartments together number about 0.8 of
+  the count entries on a whole-transcriptome panel), and the molecules per
+  type, factor and gene (types x factors x genes values). No structure per
+  molecule is held. The tallies are released before the rounds, unless the
+  source profiles are rebuilt from kept counts
+  (`profile_update = "kept_counts"`), which keeps them and one more value
+  per entry;
+- for the target type being fitted, one rate per entry of its cells
+  (8 bytes per entry of the largest type), the coefficients of its cells
+  (a few values per cell and program or source), and the sums over genes
+  of up to 64 ranges of its cells (64 x genes x (programs + sources)
+  values);
+- tables per cell and type (the exposure counts, the distance and the rank
+  of the nearest cell of every type), per pair and gene, and the per-cell
+  outputs.
+
+The peak of a fit is therefore close to 24 bytes per count entry (the
+counts, which the audit already holds, and the two removals) plus the
+larger of the tallies and the largest type's rates. The memory does not
+depend on the number of molecules.
+
+The audit built from a sparse matrix (not from a fit or a dataset) is
+fitted from the arrays of that matrix in place, and its removals are held
+in the core in the same way.
+
+The steps that follow a fit differ in what they hold. `cell_summary()`,
+the tables of the model and `retain_responses()` work from the counts and
+the removals in the core. A sparse matrix is built where a step works on
+one: `correction$counts()` builds the matrix of corrected counts at each
+call (12 bytes per entry) and does not keep it; `evaluate()` of a
+count-level correction builds that matrix and its form by gene for the
+time of the evaluation; the association test, the outputs as AnnData or
+SingleCellExperiment objects, the comparison of removals between samples
+and `realize()` work on sparse matrices of the counts or of the removal
+(12 bytes per entry each), built when they are asked for; the count matrix
+is then kept with the audit's counts. A model belongs to the session that fitted
+it: a Python model stored with pickle carries its removals, and an R model
+is prepared for `saveRDS()` with `model$for_saving()`, which copies the
+removals into the R object, from which a model read back restores them.
+
 ### Worked examples
 
 Worked examples with figures accompany the package: a

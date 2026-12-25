@@ -149,6 +149,43 @@ GenerativeResult run_scenario(const Scenario& sc, const GenerativeRunFixture& fx
 }
 
 #ifndef CELLADMIX_IDENTITY_REFERENCE
+// The counts of the fixture held in the core. In place: every cell's entries
+// one after another in the order of the cells. Otherwise the cells lie in
+// the reverse order with unused entries between them, as the counts of a
+// run stored in another order of cells with merged stretches do.
+CellGeneCounts core_counts(const GenerativeRunFixture& fx, bool in_place) {
+  CellGeneCounts counts;
+  counts.cell_ids = fx.cell_ids;
+  for (int g = 0; g < fx.n_genes; ++g) counts.genes.push_back("gene_" + std::to_string(g));
+  const std::size_t n_cells = fx.cell_ids.size();
+  counts.begin.assign(n_cells, 0);
+  counts.end.assign(n_cells, 0);
+  for (std::size_t k = 0; k < n_cells; ++k) {
+    const std::size_t c = in_place ? k : n_cells - 1 - k;
+    if (!in_place && k % 5 == 0) {
+      // entries that belong to no cell
+      counts.gene.push_back(static_cast<std::int32_t>(k % static_cast<std::size_t>(fx.n_genes)));
+      counts.count.push_back(1000u);
+    }
+    counts.begin[c] = static_cast<std::int64_t>(counts.gene.size());
+    for (int p = fx.indptr[c]; p < fx.indptr[c + 1]; ++p) {
+      counts.gene.push_back(fx.indices[static_cast<std::size_t>(p)]);
+      counts.count.push_back(static_cast<std::uint32_t>(fx.values[static_cast<std::size_t>(p)]));
+    }
+    counts.end[c] = static_cast<std::int64_t>(counts.gene.size());
+  }
+  return counts;
+}
+
+GenerativeResult run_scenario_from_core(const Scenario& sc, const GenerativeRunFixture& fx, const CellGeneCounts& counts,
+                                        const std::string& molecules, const std::string& cells, int threads) {
+  auto opt = identity_options(threads);
+  auto pairs = fx.pairs;
+  if (sc.set) sc.set(opt, pairs, fx);
+  return fit_generative(counts, fx.x, fx.y, fx.type_codes, fx.n_types, sc.molecules ? molecules : std::string(),
+                        sc.molecules ? cells : std::string(), pairs, {}, {}, {}, opt);
+}
+
 const std::map<std::string, std::uint64_t>& stored_digests() {
   static const std::map<std::string, std::uint64_t> stored = {
 #include "generative_identity_digests.inc"
@@ -224,4 +261,104 @@ TEST_CASE("The generative fit does not depend on the order of the molecule file 
   }
 }
 
+TEST_CASE("The generative fit from counts held in the core equals the stored result of the fit from a matrix") {
+  const auto fx = make_generative_run_fixture();
+  const auto in_place = core_counts(fx, true);
+  const auto scattered = core_counts(fx, false);
+  REQUIRE(scattered.gene.size() > in_place.gene.size());
+  REQUIRE(scattered.n_entries() == in_place.n_entries());
+  for (const auto& sc : scenarios()) {
+    const auto dir = identity_dir(sc.name);
+    const auto [molecules, cells] = write_generative_run(fx, dir, MoleculeOrder::SplitCells, 4096, sc.nucleus_flag);
+    for (const int threads : {1, 3, 8}) {
+      require_stored(sc.name, run_scenario_from_core(sc, fx, in_place, molecules, cells, threads),
+                     "counts held in the core, " + std::to_string(threads) + " threads");
+    }
+    require_stored(sc.name, run_scenario_from_core(sc, fx, scattered, molecules, cells, 3),
+                   "counts held in the core in another order of cells");
+    std::filesystem::remove_all(dir);
+  }
+}
+
+TEST_CASE("The generative fit takes the arrays of a matrix with a 64-bit row pointer in place") {
+  const auto fx = make_generative_run_fixture();
+  const auto sc = scenarios().front();
+  const auto dir = identity_dir(sc.name);
+  const auto [molecules, cells] = write_generative_run(fx, dir, MoleculeOrder::ByCell, 4096, sc.nucleus_flag);
+  const std::vector<std::int64_t> indptr(fx.indptr.begin(), fx.indptr.end());
+  const auto opt = identity_options(2);
+  require_stored(sc.name,
+                 fit_generative(indptr, fx.indices, fx.values, fx.n_genes, fx.cell_ids, fx.x, fx.y, fx.type_codes,
+                                fx.n_types, molecules, cells, fx.pairs, {}, {}, {}, opt),
+                 "vectors with a 64-bit row pointer");
+  const GenerativeCountArrays arrays{static_cast<std::int64_t>(fx.cell_ids.size()), indptr.data(), fx.indices.data(),
+                                     fx.values.data()};
+  require_stored(sc.name,
+                 fit_generative(arrays, fx.n_genes, fx.cell_ids, fx.x, fx.y, fx.type_codes, fx.n_types, molecules, cells,
+                                fx.pairs, {}, {}, {}, opt),
+                 "arrays read in place");
+  // a row pointer that does not start at zero, decreases, or does not match the cells is refused
+  for (int kind = 0; kind < 3; ++kind) {
+    auto bad = indptr;
+    if (kind == 0) bad[0] = 1;
+    if (kind == 1) bad[5] = bad[4] - 1;
+    if (kind == 2) bad.pop_back();
+    bool threw = false;
+    try {
+      if (kind == 2) {
+        fit_generative(bad, fx.indices, fx.values, fx.n_genes, fx.cell_ids, fx.x, fx.y, fx.type_codes, fx.n_types, "", "",
+                       fx.pairs, {}, {}, {}, opt);
+      } else {
+        const GenerativeCountArrays wrong{static_cast<std::int64_t>(fx.cell_ids.size()), bad.data(), fx.indices.data(),
+                                          fx.values.data()};
+        fit_generative(wrong, fx.n_genes, fx.cell_ids, fx.x, fx.y, fx.type_codes, fx.n_types, "", "", fx.pairs, {}, {}, {}, opt);
+      }
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    REQUIRE(threw);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Positions of count entries beyond 2^31 keep their arithmetic") {
+  // the row ranges of a type whose entries number more than 2^31: boundaries at the rows that hold each 64th of them
+  const std::int64_t per_row = 1500;
+  const int n = 4000000;                          // 6 billion entries
+  std::vector<std::int64_t> rowptr(static_cast<std::size_t>(n) + 1);
+  for (int i = 0; i <= n; ++i) rowptr[static_cast<std::size_t>(i)] = per_row * i;
+  REQUIRE_GT(rowptr.back(), std::int64_t(1) << 32);
+  const auto bounds = generative_row_chunks(rowptr, n);
+  REQUIRE(bounds.size() == 65);
+  REQUIRE(bounds.front() == 0);
+  REQUIRE(bounds.back() == n);
+  for (std::size_t c = 1; c + 1 < bounds.size(); ++c) {
+    const std::int64_t target = rowptr.back() / 64 * static_cast<std::int64_t>(c);
+    // the last row whose first entry lies at or before the target
+    REQUIRE(rowptr[static_cast<std::size_t>(bounds[c])] <= target + 64);
+    REQUIRE(rowptr[static_cast<std::size_t>(bounds[c]) + 1] > target - 64);
+    REQUIRE(bounds[c] > bounds[c - 1]);
+  }
+  // a small type is one range, and the ranges of a type below 2^31 entries are those of 32-bit positions
+  REQUIRE(generative_row_chunks({0, 10, 20}, 2) == std::vector<int>({0, 2}));
+  std::vector<std::int64_t> small(1001);
+  for (int i = 0; i <= 1000; ++i) small[static_cast<std::size_t>(i)] = 700 * i;
+  const auto small_bounds = generative_row_chunks(small, 1000);
+  REQUIRE(small_bounds.size() == 12);             // 700,000 entries in ranges of about 65,536
+  for (std::size_t c = 1; c + 1 < small_bounds.size(); ++c) {
+    const int target = static_cast<int>(700000ull * c / 11ull);
+    REQUIRE(small_bounds[c] == target / 700);
+  }
+  // the row pointer of counts whose entries lie beyond 2^31 in their arrays
+  CellGeneCounts mock;
+  mock.cell_ids = {"a", "b", "c"};
+  const std::int64_t far = (std::int64_t(1) << 33) + 7;
+  mock.begin = {far, 5, far + 100};
+  mock.end = {far + 40, 5, far + (std::int64_t(1) << 32)};
+  const auto pointer = cell_row_pointer(mock);
+  REQUIRE(pointer == std::vector<std::int64_t>({0, 40, 40, 40 + (std::int64_t(1) << 32) - 100}));
+  REQUIRE(mock.n_entries() == pointer.back());
+}
+
 #endif
+

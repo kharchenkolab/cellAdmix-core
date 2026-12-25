@@ -1547,7 +1547,7 @@ CellAdmixCollectionAudit <- R6::R6Class(
         if (length(members) < 2) next
         shared[[g]] <- celladmix_share_programs(models[members], max_programs = max_programs)
         for (s in members) {
-          genes <- rownames(models[[s]]$counts())
+          genes <- models[[s]]$genes()
           types <- names(models[[s]]$programs())
           args <- list(...)
           args$init <- lapply(shared[[g]][intersect(names(shared[[g]]), types)], function(P) {

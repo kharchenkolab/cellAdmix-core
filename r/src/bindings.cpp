@@ -5675,7 +5675,8 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
     SEXP factor_to_type_sexp,
     SEXP programs_flat_sexp,
     SEXP program_type_sexp,
-    SEXP options_sexp) {
+    SEXP options_sexp,
+    SEXP counts_ptr_sexp) {
   try {
     std::vector<celladmix::GenerativePairSpec> pairs;
     const List pair_list(pairs_sexp);
@@ -5818,23 +5819,61 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
       };
     }
 
-    const auto res = celladmix::fit_generative(
-        as<std::vector<int>>(counts_indptr_sexp),
-        as<std::vector<int>>(counts_indices_sexp),
-        as<std::vector<double>>(counts_values_sexp),
-        as<int>(n_genes_sexp),
-        as<std::vector<std::string>>(cell_ids_sexp),
-        as<std::vector<double>>(x_sexp),
-        as<std::vector<double>>(y_sexp),
-        as<std::vector<int>>(type_codes_sexp),
-        as<int>(n_types_sexp),
-        as<std::string>(molecules_parquet_sexp),
-        as<std::string>(cells_parquet_sexp),
-        pairs,
-        as<std::vector<int>>(factor_to_type_sexp),
-        as<std::vector<double>>(programs_flat_sexp),
-        as<std::vector<int>>(program_type_sexp),
-        opt);
+    // The counts are read where they are held: the counts in the core
+    // (counts_ptr, an external pointer to a CellGeneCounts), or else the
+    // slots of a sparse matrix, the gene indices and the values in place
+    // and the row pointer widened to 64 bits.
+    const std::vector<double> x = as<std::vector<double>>(x_sexp);
+    const std::vector<double> y = as<std::vector<double>>(y_sexp);
+    const std::vector<int> type_codes = as<std::vector<int>>(type_codes_sexp);
+    const int n_types = as<int>(n_types_sexp);
+    celladmix::GenerativeResult res;
+    std::vector<std::int64_t> row_pointer;
+    if (!Rf_isNull(counts_ptr_sexp)) {
+      XPtr<celladmix::CellGeneCounts> held(counts_ptr_sexp);
+      res = celladmix::fit_generative(
+          *held, x, y, type_codes, n_types,
+          as<std::string>(molecules_parquet_sexp),
+          as<std::string>(cells_parquet_sexp),
+          pairs,
+          as<std::vector<int>>(factor_to_type_sexp),
+          as<std::vector<double>>(programs_flat_sexp),
+          as<std::vector<int>>(program_type_sexp),
+          opt);
+      row_pointer = celladmix::cell_row_pointer(*held);
+    } else {
+      if (TYPEOF(counts_indptr_sexp) != INTSXP || TYPEOF(counts_indices_sexp) != INTSXP ||
+          TYPEOF(counts_values_sexp) != REALSXP) {
+        throw std::runtime_error("celladmix_fit_generative: the count matrix is given as integer pointers and indices and double values");
+      }
+      const std::vector<std::string> cell_ids = as<std::vector<std::string>>(cell_ids_sexp);
+      const R_xlen_t n_pointer = Rf_xlength(counts_indptr_sexp);
+      if (n_pointer != static_cast<R_xlen_t>(cell_ids.size()) + 1 ||
+          Rf_xlength(counts_indices_sexp) != Rf_xlength(counts_values_sexp) ||
+          static_cast<R_xlen_t>(INTEGER(counts_indptr_sexp)[n_pointer - 1]) != Rf_xlength(counts_values_sexp)) {
+        throw std::runtime_error("celladmix_fit_generative: the slots of the count matrix do not match its cells");
+      }
+      row_pointer.assign(INTEGER(counts_indptr_sexp), INTEGER(counts_indptr_sexp) + n_pointer);
+      const celladmix::GenerativeCountArrays arrays{
+          static_cast<std::int64_t>(cell_ids.size()), row_pointer.data(), INTEGER(counts_indices_sexp),
+          REAL(counts_values_sexp)};
+      res = celladmix::fit_generative(
+          arrays,
+          as<int>(n_genes_sexp),
+          cell_ids,
+          x, y, type_codes, n_types,
+          as<std::string>(molecules_parquet_sexp),
+          as<std::string>(cells_parquet_sexp),
+          pairs,
+          as<std::vector<int>>(factor_to_type_sexp),
+          as<std::vector<double>>(programs_flat_sexp),
+          as<std::vector<int>>(program_type_sexp),
+          opt);
+    }
+    // The two removals stay in the core: the result carries an external
+    // pointer to them, and R receives sums and, when it asks, the vectors.
+    XPtr<celladmix::GenerativeRemoval> removal(
+        new celladmix::GenerativeRemoval(celladmix::take_removal(res, std::move(row_pointer))), true);
 
     List pair_cells(res.pair_cells.size());
     List pair_dose(res.pair_dose.size());
@@ -5888,14 +5927,13 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
       close_tv.push_back(ct.tv_distance);
     }
     List out = List::create(
-        Named("removed") = wrap(res.removed),
+        Named("removal") = removal,
         Named("close_types") = List::create(
             Named("type_a") = wrap(close_a),
             Named("type_b") = wrap(close_b),
             Named("tv_distance") = wrap(close_tv)),
         Named("gene_owner") = wrap(res.gene_owner),
         Named("gene_owner2") = wrap(res.gene_owner2),
-        Named("removed_without_retention") = wrap(res.removed_without_retention),
         Named("n_programs_used") = wrap(res.n_programs_used),
         Named("pair_cells") = pair_cells,
         Named("pair_dose") = pair_dose,
@@ -5928,7 +5966,29 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
       return l;
     };
     out["type_programs"] = nested(res.type_programs);
-    out["cell_weights"] = nested(res.cell_weights);
+    // The program weights of the cells of each type as one matrix, cells (in
+    // their order among the cells) by programs; NULL for a type without
+    // fitted programs.
+    {
+      std::vector<std::vector<int>> cells_of_type(static_cast<std::size_t>(std::max(n_types, 0)));
+      for (std::size_t c = 0; c < type_codes.size(); ++c) {
+        if (type_codes[c] >= 0 && type_codes[c] < n_types) cells_of_type[static_cast<std::size_t>(type_codes[c])].push_back(static_cast<int>(c));
+      }
+      List type_weights(static_cast<R_xlen_t>(std::max(n_types, 0)));
+      for (int t = 0; t < n_types; ++t) {
+        const auto& cells = cells_of_type[static_cast<std::size_t>(t)];
+        if (res.type_programs[static_cast<std::size_t>(t)].empty() || cells.empty()) continue;
+        const std::size_t k = res.cell_weights[static_cast<std::size_t>(cells.front())].size();
+        NumericMatrix w(static_cast<int>(cells.size()), static_cast<int>(k));
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+          const auto& row = res.cell_weights[static_cast<std::size_t>(cells[i])];
+          if (row.size() != k) throw std::runtime_error("celladmix_fit_generative: the cells of a type differ in their number of programs");
+          for (std::size_t j = 0; j < k; ++j) w(static_cast<int>(i), static_cast<int>(j)) = row[j];
+        }
+        type_weights[t] = w;
+      }
+      out["type_weights"] = type_weights;
+    }
     out["pair_profile"] = nested(res.pair_profile);
     out["pair_induced_profile"] = nested(res.pair_induced_profile);
     out["type_ambient_profile"] = nested(res.type_ambient_profile);
@@ -5937,6 +5997,140 @@ extern "C" SEXP _cellAdmixCore_celladmix_fit_generative(
     forward_exception_to_r(ex);
   } catch (...) {
     ::Rf_error("celladmix_fit_generative: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// --- The removal of a generative fit held in the core ---
+//
+// An external pointer to a GenerativeRemoval: the two removals, 8 bytes per
+// count entry each, aligned with the entries of the counts taken cell after
+// cell. R receives the per-cell sums and, on request, a vector.
+
+extern "C" SEXP _cellAdmixCore_celladmix_removal_valid(SEXP ptr_sexp) {
+  return Rf_ScalarLogical(TYPEOF(ptr_sexp) == EXTPTRSXP && R_ExternalPtrAddr(ptr_sexp) != nullptr);
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_removal_values(SEXP ptr_sexp, SEXP retain_sexp) {
+  try {
+    XPtr<celladmix::GenerativeRemoval> removal(ptr_sexp);
+    const std::vector<double>& values = removal->values(as<bool>(retain_sexp));
+    return NumericVector(values.begin(), values.end());
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_removal_values: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// Per cell the sum of the removal over the cell's entries in their order,
+// accumulated in extended precision and rounded once, as R's sum() does.
+extern "C" SEXP _cellAdmixCore_celladmix_removal_cell_sums(SEXP ptr_sexp, SEXP retain_sexp, SEXP num_threads_sexp) {
+  try {
+    XPtr<celladmix::GenerativeRemoval> removal(ptr_sexp);
+    return wrap(celladmix::removal_cell_sums(*removal, as<bool>(retain_sexp), true, std::max(1, as<int>(num_threads_sexp))));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_removal_cell_sums: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// The sum of a removal over all entries in their order, accumulated in
+// extended precision and rounded once, as R's sum() does.
+extern "C" SEXP _cellAdmixCore_celladmix_removal_total(SEXP ptr_sexp, SEXP retain_sexp) {
+  try {
+    XPtr<celladmix::GenerativeRemoval> removal(ptr_sexp);
+    long double sum = 0.0L;
+    for (const double v : removal->values(as<bool>(retain_sexp))) sum += v;
+    return Rf_ScalarReal(static_cast<double>(sum));
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_removal_total: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// A removal made of vectors given from R: the row pointer of the counts
+// (doubles, which hold every position) and the two removals; either
+// removal may instead be taken, shared, from another removal held in the
+// core (shared_ptr, with NULL for the vector).
+extern "C" SEXP _cellAdmixCore_celladmix_removal_from_values(
+    SEXP row_pointer_sexp, SEXP removed_sexp, SEXP removed_without_retention_sexp, SEXP shared_ptr_sexp) {
+  try {
+    auto* out = new celladmix::GenerativeRemoval();
+    XPtr<celladmix::GenerativeRemoval> ptr(out, true);
+    if (!Rf_isNull(shared_ptr_sexp)) {
+      XPtr<celladmix::GenerativeRemoval> shared(shared_ptr_sexp);
+      out->row_pointer = shared->row_pointer;
+      out->removed = shared->removed;
+      out->removed_without_retention = shared->removed_without_retention;
+    } else {
+      const NumericVector pointer(row_pointer_sexp);
+      out->row_pointer.resize(static_cast<std::size_t>(pointer.size()));
+      for (R_xlen_t i = 0; i < pointer.size(); ++i) out->row_pointer[static_cast<std::size_t>(i)] = static_cast<std::int64_t>(pointer[i]);
+    }
+    const auto take = [&](SEXP values_sexp, std::shared_ptr<std::vector<double>>& slot) {
+      if (Rf_isNull(values_sexp)) return;
+      const NumericVector values(values_sexp);
+      slot = std::make_shared<std::vector<double>>(values.begin(), values.end());
+    };
+    take(removed_sexp, out->removed);
+    take(removed_without_retention_sexp, out->removed_without_retention);
+    if (!out->removed || !out->removed_without_retention ||
+        static_cast<std::int64_t>(out->removed->size()) != out->n_entries() ||
+        static_cast<std::int64_t>(out->removed_without_retention->size()) != out->n_entries()) {
+      throw std::runtime_error("celladmix_removal_from_values: the removals do not match the row pointer of the counts");
+    }
+    return ptr;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_removal_from_values: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+extern "C" SEXP _cellAdmixCore_celladmix_removal_row_pointer(SEXP ptr_sexp) {
+  try {
+    XPtr<celladmix::GenerativeRemoval> removal(ptr_sexp);
+    NumericVector out(removal->row_pointer.size());
+    for (std::size_t i = 0; i < removal->row_pointer.size(); ++i) out[static_cast<R_xlen_t>(i)] = static_cast<double>(removal->row_pointer[i]);
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_removal_row_pointer: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
+// For each listed gene (rows) and cell (columns) of counts held in the core,
+// the position of the cell's entry of that gene among the entries taken
+// cell after cell, counted from 1 (0 where the cell holds no molecule of
+// the gene), as doubles.
+extern "C" SEXP _cellAdmixCore_celladmix_cell_gene_counts_entry_positions(
+    SEXP ptr_sexp, SEXP genes_sexp, SEXP cells_sexp, SEXP num_threads_sexp) {
+  try {
+    XPtr<celladmix::CellGeneCounts> counts(ptr_sexp);
+    const std::vector<int> genes = as<std::vector<int>>(genes_sexp);
+    const std::vector<int> cells = as<std::vector<int>>(cells_sexp);
+    const std::vector<std::int64_t> positions =
+        celladmix::gene_entry_positions(*counts, genes, cells, std::max(1, as<int>(num_threads_sexp)));
+    NumericMatrix out(static_cast<int>(genes.size()), static_cast<int>(cells.size()));
+    for (std::size_t g = 0; g < genes.size(); ++g) {
+      for (std::size_t c = 0; c < cells.size(); ++c) {
+        out(static_cast<int>(g), static_cast<int>(c)) = static_cast<double>(positions[g * cells.size() + c] + 1);
+      }
+    }
+    return out;
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_cell_gene_counts_entry_positions: unknown C++ exception");
   }
   return R_NilValue;
 }
