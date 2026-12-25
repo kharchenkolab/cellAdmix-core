@@ -64,9 +64,24 @@ test_that("counts held in the core and their sums equal the sparse matrix", {
     expect_identical(built@p, m@p)
     expect_identical(dimnames(built), dimnames(m))
     # with the accessor as its source the matrix is the accessor's, attributes included
-    sourced <- cellAdmixCore:::.celladmix_run_core_counts(s$fit$run$path, threads,
-      matrix_source = function() s$fit$counts())
+    sourced <- cellAdmixCore:::.celladmix_run_core_counts(s$fit$run$path, threads, accessor = TRUE)
     expect_identical(cellAdmixCore:::.celladmix_held_matrix(sourced), m)
+    # cells by position, in any number type; a logical mask (which would
+    # read as the positions 0 and 1) and positions outside the cells are refused
+    positions <- seq(1L, ncol(m), by = 3L)
+    expect_identical(cellAdmixCore:::.celladmix_held_gene_sums(held, positions),
+      Matrix::rowSums(m[, positions, drop = FALSE]))
+    expect_identical(cellAdmixCore:::.celladmix_held_gene_sums(held, as.numeric(positions)),
+      Matrix::rowSums(m[, positions, drop = FALSE]))
+    expect_identical(cellAdmixCore:::.celladmix_held_set_sums(held, genes, positions),
+      Matrix::colSums(m[genes, positions, drop = FALSE]))
+    mask <- seq_len(ncol(m)) %in% positions
+    expect_error(cellAdmixCore:::.celladmix_held_gene_sums(held, mask), "logical mask")
+    expect_error(cellAdmixCore:::.celladmix_held_set_sums(held, genes, mask), "logical mask")
+    for (beyond in list(0L, ncol(m) + 1L, 2^32 + 1, NA_integer_, 1.5)) {
+      expect_error(cellAdmixCore:::.celladmix_held_gene_sums(held, c(1L, beyond)), "whole numbers from 1")
+      expect_error(cellAdmixCore:::.celladmix_held_set_sums(held, genes, beyond), "whole numbers from 1")
+    }
     cellAdmixCore:::.celladmix_release_counts_after(held)
     cellAdmixCore:::.celladmix_release_counts_after(sourced)
   }
@@ -173,4 +188,52 @@ test_that("a count matrix of more entries than an R sparse matrix holds is refus
   expect_identical(cellAdmixCore:::.celladmix_count_row_pointer(c(0, 2, 2147483647)), c(0L, 2L, 2147483647L))
   expect_error(cellAdmixCore:::.celladmix_count_row_pointer(c(0, 2, 2147483653)),
     "2147483653 nonzero cell-gene entries.*2147483647 \\(2\\^31 - 1\\)")
+})
+
+test_that("an audit saved and read back gives the same tables", {
+  s <- audit_counts_state()
+  audit <- suppressMessages(do.call(s$fit$audit_admixture, audit_counts_args))
+  pair <- audit$pairs(detected_only = TRUE)[1L, ]
+  tables <- function(a) list(pairs = a$pairs(), evidence = a$detection_evidence(), exposure = a$exposure(),
+    exposure_pair = a$exposure(pair$source, pair$target, correction = s$realized),
+    evaluation = suppressWarnings(a$evaluate(s$realized, yardstick_min_molecules = 50))$pairs(),
+    summary = suppressWarnings(a$evaluate(s$realized, yardstick_min_molecules = 50))$summary(),
+    remaining = a$remaining(list(c = s$realized)), type_sums = a$type_gene_sums(),
+    matrix = a$type_profiles_counts())
+  want <- tables(audit)
+  file <- tempfile(fileext = ".rds")
+  saveRDS(audit, file)
+  # the file carries where the counts came from, not the fit or the dataset
+  expect_lt(file.size(file), 2e6)
+  back <- readRDS(file)
+  expect_identical(tables(back), want)
+  # ... also when the matrix was not built before saving
+  fresh <- suppressMessages(do.call(s$fit$audit_admixture, audit_counts_args))
+  saveRDS(fresh, file)
+  expect_identical(tables(readRDS(file)), want)
+  # the audit of a dataset likewise
+  from_store <- suppressMessages(do.call(s$fit$dataset$audit_admixture, audit_counts_args))
+  saveRDS(from_store, file)
+  expect_identical(readRDS(file)$exposure(pair$source, pair$target, correction = s$realized),
+    from_store$exposure(pair$source, pair$target, correction = s$realized))
+  unlink(file)
+
+  # The counts are read again from the run; one that is gone or holds
+  # other counts is named.
+  held <- cellAdmixCore:::.celladmix_run_core_counts(s$fit$run$path, 2L)
+  totals <- cellAdmixCore:::.celladmix_held_totals(held)
+  back <- unserialize(serialize(held, NULL))
+  expect_false(.Call("_cellAdmixCore_celladmix_cell_gene_counts_valid", back$env$ptr, PACKAGE = "cellAdmixCore"))
+  expect_identical(cellAdmixCore:::.celladmix_held_totals(back), totals)
+  expect_true(.Call("_cellAdmixCore_celladmix_cell_gene_counts_valid", back$env$ptr, PACKAGE = "cellAdmixCore"))
+  moved <- unserialize(serialize(held, NULL))
+  moved$source$path <- file.path(tempdir(), "no_such_run")
+  expect_error(cellAdmixCore:::.celladmix_held_totals(moved), "read again from the run.*no_such_run")
+  other <- unserialize(serialize(held, NULL))
+  other$cells <- rev(other$cells)
+  expect_error(cellAdmixCore:::.celladmix_held_totals(other), "no longer holds the counts")
+  without_source <- unserialize(serialize(cellAdmixCore:::.celladmix_matrix_core_counts(s$fit$counts()), NULL))
+  expect_error(cellAdmixCore:::.celladmix_held_totals(without_source), "no source")
+  cellAdmixCore:::.celladmix_release_counts_after(held)
+  expect_error(cellAdmixCore:::.celladmix_held_totals(held), "released")
 })

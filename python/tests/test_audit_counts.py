@@ -84,6 +84,34 @@ class AuditCountsTests(unittest.TestCase):
                                           np.asarray(matrix[some_genes][:, some_cells].sum(axis=0)).ravel())
         with self.assertRaises(RuntimeError):
             held.gene_sums(np.array([matrix.shape[1]]), 1)
+        # Positions are taken in any integer width and checked before they
+        # are narrowed; a boolean mask, which would read as the positions 0
+        # and 1, and numbers that are not whole are refused.
+        want = np.asarray(matrix[:, some_cells].sum(axis=1)).ravel()
+        for width in (np.int64, np.int32, np.uint8, np.uint64):
+            np.testing.assert_array_equal(held.gene_sums(some_cells[some_cells < 200].astype(width), 1),
+                                          np.asarray(matrix[:, some_cells[some_cells < 200]].sum(axis=1)).ravel())
+        np.testing.assert_array_equal(held.gene_sums(some_cells.astype(np.int64), 1), want)
+        np.testing.assert_array_equal(held.set_sums(some_genes.astype(np.int64), some_cells.astype(np.int64), 1),
+                                      np.asarray(matrix[some_genes][:, some_cells].sum(axis=0)).ravel())
+        np.testing.assert_array_equal(held.gene_sums(np.array([]), 1), np.zeros(matrix.shape[0]))
+        mask = np.zeros(matrix.shape[1], dtype=bool)
+        mask[some_cells] = True
+        with self.assertRaisesRegex(RuntimeError, "cells.*boolean mask"):
+            held.gene_sums(mask, 1)
+        with self.assertRaisesRegex(RuntimeError, "genes.*boolean mask"):
+            held.set_sums(np.array([True, False]), some_cells, 1)
+        with self.assertRaisesRegex(RuntimeError, "cells.*boolean mask"):
+            held.set_sums(some_genes, mask, 1)
+        for beyond in (2**32, 2**32 + 1, -1, matrix.shape[1]):   # 2^32 would narrow to the position 0
+            with self.assertRaisesRegex(RuntimeError, f"position {beyond} is outside"):
+                held.gene_sums(np.array([0, beyond], dtype=np.int64), 1)
+            with self.assertRaisesRegex(RuntimeError, f"position {beyond} is outside"):
+                held.set_sums(some_genes, np.array([beyond], dtype=np.int64), 1)
+        with self.assertRaisesRegex(RuntimeError, "genes: position 4294967296 is outside"):
+            held.set_sums(np.array([2**32], dtype=np.int64), some_cells, 1)
+        with self.assertRaisesRegex(RuntimeError, "whole-number positions"):
+            held.gene_sums(np.array([0.0, 1.5]), 1)
         # The count accessors give their arrays as numpy arrays.
         raw = _core.collect_counts(str(self.fit.run_path), 2)
         for key in ("data", "indices", "indptr"):
@@ -172,6 +200,43 @@ class AuditCountsTests(unittest.TestCase):
             self.reports_equal(restored.evaluate(self.realized, yardstick_min_molecules=50),
                                self.core.evaluate(self.realized, yardstick_min_molecules=50))
 
+    def test_stored_audit_keeps_no_matrix_and_an_earlier_stored_form_is_read(self):
+        from celladmix.audit import CellAdmixAudit, _CoreCounts, _MatrixCounts
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fresh = self.fit.audit_admixture(**AUDIT)
+        self.assertIsNone(fresh._counts._matrix)
+        restored = pickle.loads(pickle.dumps(fresh))
+        # storing built the matrix for the stored copy only
+        self.assertIsInstance(fresh._counts, _CoreCounts)
+        self.assertIsNone(fresh._counts._matrix)
+        self.assertIsInstance(restored._counts, _MatrixCounts)
+        # a matrix the audit built for a step of its own is used and kept
+        built = fresh._matrix
+        pickle.dumps(fresh)
+        self.assertIs(fresh._counts._matrix, built)
+
+        # The state of an audit stored before the counts were held apart
+        # from it: the matrix under ``_matrix`` and no ``_counts``.
+        state = dict(self.matrix.__getstate__())
+        counts = state.pop("_counts")
+        state["_matrix"] = counts.matrix
+        self.assertNotIn("_counts", state)
+        earlier = CellAdmixAudit.__new__(CellAdmixAudit)
+        earlier.__setstate__(state)
+        self.assertIsInstance(earlier._counts, _MatrixCounts)
+        self.assertEqual((earlier._matrix != self.matrix._matrix).nnz, 0)
+        again = pickle.loads(pickle.dumps(earlier))
+        for audit in (restored, earlier, again):
+            frames_equal(self, audit.pairs(), self.core.pairs())
+            frames_equal(self, audit.exposure(), self.core.exposure())
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self.reports_equal(audit.evaluate(self.realized, yardstick_min_molecules=50),
+                                   self.core.evaluate(self.realized, yardstick_min_molecules=50))
+                frames_equal(self, audit.remaining({"c": self.realized}), self.core.remaining({"c": self.realized}))
+
     def test_labels_looked_up_once_and_neighbors_on_several_threads(self):
         from celladmix._score_utils import (
             cell_annotation_labels, source_exposure_counts, source_nearest_distance)
@@ -185,8 +250,17 @@ class AuditCountsTests(unittest.TestCase):
         with_missing.iloc[1] = np.nan
         numbers = pd.Series(np.arange(len(series)) % 3, index=series.index)
         repeated = pd.concat([series, series.iloc[:5]])               # an index that is not unique
-        for annotation in (series, partial, with_missing, numbers, repeated, dict(series), dict(partial)):
+        codes = pd.Series(np.arange(len(series)) % 3 + 1, index=series.index)
+        nullable = codes.astype("Int64").copy()
+        nullable.iloc[2] = pd.NA
+        by_number = pd.Series(series.to_numpy(), index=np.arange(len(series)))   # ids that are not text
+        kinds = (series, partial, with_missing, numbers, repeated, dict(series), dict(partial),
+                 codes.astype(np.int64), codes.astype(float), series.astype("category"), nullable,
+                 codes.astype(bool), by_number)
+        for annotation in kinds:
             self.assertEqual(cell_annotation_labels(ids, annotation), direct(annotation))
+        self.assertEqual(set(cell_annotation_labels(ids, by_number)), {"None"})
+        self.assertEqual(set(cell_annotation_labels(ids, codes.astype(float))), {"1.0", "2.0", "3.0"})
         labels = cell_annotation_labels(ids, series)
         for k in (6, 30):
             one, types = source_exposure_counts(cells, series, neighbor_k=k)
