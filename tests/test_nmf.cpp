@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <random>
 #include <vector>
 
 #include "celladmix/nmf_kl.hpp"
@@ -294,3 +295,60 @@ TEST_CASE("Fixed-profile weighted LS usages reconstruct an exact factorization")
   const double scale = weighted_reconstruction_loss(x, DenseMatrix(rows, genes, 0.0), weights);
   REQUIRE(loss < 1e-4 * scale);
 }
+
+TEST_CASE("A KL factorization and its restarts do not depend on the number of threads") {
+  // 400 rows of 12 to 30 entries over 60 columns, from three profiles with noise.
+  std::mt19937 rng(3U);
+  std::uniform_real_distribution<double> unit(0.0, 1.0);
+  std::vector<int> indptr = {0};
+  std::vector<int> indices;
+  std::vector<double> values;
+  for (int row = 0; row < 400; ++row) {
+    const int profile = row % 3;
+    for (int col = 0; col < 60; ++col) {
+      const double weight = (col % 3 == profile ? 0.45 : 0.08) + (col == 7 ? 0.5 : 0.0);
+      if (unit(rng) < weight) {
+        indices.push_back(col);
+        values.push_back(1.0 + std::floor(unit(rng) * (col % 3 == profile ? 6.0 : 2.0)));
+      }
+    }
+    indptr.push_back(static_cast<int>(indices.size()));
+  }
+  const SparseRowMatrix x(400, 60, indptr, indices, values);
+  auto same = [](const SparseNmfResult& a, const SparseNmfResult& b) {
+    return a.w.data() == b.w.data() && a.h.data() == b.h.data() && a.losses == b.losses &&
+        a.final_objective == b.final_objective && a.selected_run == b.selected_run &&
+        a.candidate_final_objectives == b.candidate_final_objectives &&
+        a.selected_factor_stability == b.selected_factor_stability;
+  };
+  for (const int n_runs : {1, 3, 5}) {
+    for (const double l1 : {0.0, 0.05}) {
+      SparseNmfOptions options;
+      options.rank = 4;
+      options.max_iterations = 60;
+      options.loss_mode = "kl";
+      options.seed = 21;
+      options.n_runs = n_runs;
+      options.h_l1_penalty = l1;
+      options.num_threads = 1;
+      const auto one = sparse_nmf(x, {}, options);
+      REQUIRE(one.losses.size() > 5U);
+      REQUIRE(std::isfinite(one.final_objective));
+      // more threads than restarts (each restart on several threads), as
+      // many, and fewer
+      for (const int threads : {2, 3, 7, 16}) {
+        options.num_threads = threads;
+        REQUIRE(same(sparse_nmf(x, {}, options), one));
+      }
+    }
+  }
+  // The objective on several threads is the one of one thread.
+  SparseNmfOptions options;
+  options.rank = 4;
+  options.max_iterations = 20;
+  options.loss_mode = "kl";
+  const auto fit = sparse_nmf(x, {}, options);
+  const double objective = sparse_kl_divergence(x, fit.w, fit.h, 1);
+  for (const int threads : {2, 5, 12}) REQUIRE(sparse_kl_divergence(x, fit.w, fit.h, threads) == objective);
+}
+

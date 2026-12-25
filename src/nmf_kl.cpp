@@ -6,11 +6,13 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
+#include "celladmix/parallel.hpp"
 #include "subpar/range.hpp"
 
 namespace celladmix {
@@ -355,9 +357,11 @@ double generalized_kl_objective(
       }
     }
   } else {
-    std::vector<double> partial_losses(static_cast<std::size_t>(workers), 0.0);
-    subpar::parallelize_range<true>(workers, x.rows(), [&](int worker, int start, int length) {
-      double partial = 0.0;
+    // The term of every entry is computed on the threads; the terms are
+    // then added in the order of the entries, as one thread adds them, so
+    // the value does not depend on the number of threads.
+    std::vector<double> terms(x.values().size(), 0.0);
+    subpar::parallelize_range<true>(workers, x.rows(), [&](int, int start, int length) {
       for (int i = start; i < start + length; ++i) {
         for (int p = x.indptr()[static_cast<std::size_t>(i)];
              p < x.indptr()[static_cast<std::size_t>(i + 1)];
@@ -365,12 +369,11 @@ double generalized_kl_objective(
           const int j = x.indices()[static_cast<std::size_t>(p)];
           const double value = x.values()[static_cast<std::size_t>(p)];
           const double fitted = fitted_entry(w, h, i, j, options.update_epsilon);
-          partial += value * (std::log(value / fitted) - 1.0);
+          terms[static_cast<std::size_t>(p)] = value * (std::log(value / fitted) - 1.0);
         }
       }
-      partial_losses[static_cast<std::size_t>(worker)] = partial;
     });
-    loss += std::accumulate(partial_losses.begin(), partial_losses.end(), 0.0);
+    for (const double term : terms) loss += term;
   }
   return loss + h_penalty_value(h, options);
 }
@@ -389,12 +392,43 @@ std::pair<double, double> mean_and_sd(const std::vector<double>& values) {
   return {mean, std::sqrt(ss / static_cast<double>(values.size()))};
 }
 
-// Build the KL numerator for H updates from sparse rows.
+// The entries of a sparse matrix by column, the rows of each column in
+// ascending order: for every column the row of each of its entries and the
+// position of the entry in the matrix by row.
+struct ColumnOrder {
+  std::vector<int> start;   // per column, and the number of entries
+  std::vector<int> row;
+  std::vector<int> position;
+
+  explicit ColumnOrder(const SparseRowMatrix& x)
+      : start(static_cast<std::size_t>(x.cols()) + 1, 0),
+        row(x.indices().size(), 0),
+        position(x.indices().size(), 0) {
+    for (const int j : x.indices()) start[static_cast<std::size_t>(j) + 1] += 1;
+    for (std::size_t j = 0; j + 1 < start.size(); ++j) start[j + 1] += start[j];
+    std::vector<int> next(start.begin(), start.end() - 1);
+    for (int i = 0; i < x.rows(); ++i) {
+      for (int p = x.indptr()[static_cast<std::size_t>(i)]; p < x.indptr()[static_cast<std::size_t>(i + 1)]; ++p) {
+        const int at = next[static_cast<std::size_t>(x.indices()[static_cast<std::size_t>(p)])]++;
+        row[static_cast<std::size_t>(at)] = i;
+        position[static_cast<std::size_t>(at)] = p;
+      }
+    }
+  }
+};
+
+// Build the KL numerator for H updates from sparse rows. On several threads
+// the ratio of every entry is computed by row and the sums are then taken
+// column by column, the rows of a column in ascending order: every sum adds
+// its terms in the order in which one thread adds them, so the result does
+// not depend on the number of threads. by_column, when given, is the column
+// order of x (made here otherwise).
 DenseMatrix generalized_kl_numerator_h(
     const SparseRowMatrix& x,
     const DenseMatrix& w,
     const DenseMatrix& h,
-    const SparseNmfOptions& options) {
+    const SparseNmfOptions& options,
+    const ColumnOrder* by_column = nullptr) {
   DenseMatrix numerator_h(h.rows(), h.cols(), 0.0);
   const int workers = effective_workers(options.num_threads, x.rows());
   if (workers <= 1) {
@@ -413,33 +447,37 @@ DenseMatrix generalized_kl_numerator_h(
     return numerator_h;
   }
 
-  std::vector<DenseMatrix> partials;
-  partials.reserve(static_cast<std::size_t>(workers));
-  for (int worker = 0; worker < workers; ++worker) {
-    partials.emplace_back(h.rows(), h.cols(), 0.0);
-  }
-  subpar::parallelize_range<true>(workers, x.rows(), [&](int worker, int start, int length) {
-    DenseMatrix& partial = partials[static_cast<std::size_t>(worker)];
+  std::vector<double> ratio(x.values().size(), 0.0);
+  subpar::parallelize_range<true>(workers, x.rows(), [&](int, int start, int length) {
     for (int i = start; i < start + length; ++i) {
       for (int p = x.indptr()[static_cast<std::size_t>(i)];
            p < x.indptr()[static_cast<std::size_t>(i + 1)];
            ++p) {
         const int j = x.indices()[static_cast<std::size_t>(p)];
         const double value = x.values()[static_cast<std::size_t>(p)];
-        const double ratio = value / fitted_entry(w, h, i, j, options.update_epsilon);
-        for (int a = 0; a < w.cols(); ++a) {
-          partial(a, j) += w(i, a) * ratio;
+        ratio[static_cast<std::size_t>(p)] = value / fitted_entry(w, h, i, j, options.update_epsilon);
+      }
+    }
+  });
+  std::optional<ColumnOrder> own_order;
+  if (by_column == nullptr) {
+    own_order.emplace(x);
+    by_column = &*own_order;
+  }
+  const int rank = w.cols();
+  parallelize_on_demand(workers, x.cols(), 32, [&](int, int first, int length) {
+    for (int j = first; j < first + length; ++j) {
+      for (int q = by_column->start[static_cast<std::size_t>(j)];
+           q < by_column->start[static_cast<std::size_t>(j) + 1];
+           ++q) {
+        const int i = by_column->row[static_cast<std::size_t>(q)];
+        const double entry_ratio = ratio[static_cast<std::size_t>(by_column->position[static_cast<std::size_t>(q)])];
+        for (int a = 0; a < rank; ++a) {
+          numerator_h(a, j) += w(i, a) * entry_ratio;
         }
       }
     }
   });
-  for (const auto& partial : partials) {
-    for (int a = 0; a < numerator_h.rows(); ++a) {
-      for (int j = 0; j < numerator_h.cols(); ++j) {
-        numerator_h(a, j) += partial(a, j);
-      }
-    }
-  }
   return numerator_h;
 }
 
@@ -508,6 +546,9 @@ SparseNmfResult sparse_nmf_single(
 
   SparseNmfResult result;
   double previous_loss = std::numeric_limits<double>::infinity();
+  // (the column order of x, for the H update on several threads)
+  std::optional<ColumnOrder> by_column;
+  if (options.loss_mode == "kl" && effective_workers(options.num_threads, x.rows()) > 1) by_column.emplace(x);
 
   for (int iteration = 0; iteration < options.max_iterations; ++iteration) {
     DenseMatrix wh;
@@ -522,7 +563,8 @@ SparseNmfResult sparse_nmf_single(
 
     if (options.loss_mode == "kl") {
       const std::vector<double> w_sums = w.col_sums();
-      DenseMatrix numerator_h = generalized_kl_numerator_h(x, w, h, options);
+      DenseMatrix numerator_h = generalized_kl_numerator_h(
+          x, w, h, options, by_column.has_value() ? &*by_column : nullptr);
       const auto col_sums = h_column_sums(h);
       for (int a = 0; a < h.rows(); ++a) {
         for (int j = 0; j < h.cols(); ++j) {
@@ -651,12 +693,17 @@ SparseNmfResult sparse_nmf_multirun(
       static_cast<std::size_t>(n_runs),
       std::numeric_limits<double>::infinity());
   const int workers = effective_workers(options.num_threads, n_runs);
+  // The restarts run side by side; with more threads than restarts each
+  // restart works on its share of the threads. A restart gives the same
+  // result on any number of threads (see the objective and the H update), so
+  // the fit does not depend on the number of threads either.
+  const int threads_per_run = std::max(1, std::max(options.num_threads, 1) / workers);
 
   auto execute_range = [&](int start, int length) {
     for (int run = start; run < start + length; ++run) {
       auto run_options = options;
       run_options.n_runs = 1;
-      run_options.num_threads = 1;
+      run_options.num_threads = threads_per_run;
       run_options.seed = options.seed + static_cast<unsigned int>(run);
       if (run > 0) {
         run_options.init_mode = "random";
