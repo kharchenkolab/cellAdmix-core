@@ -203,6 +203,8 @@ if (CELLADMIX_BUILD_TESTS)
     tests/test_correction.cpp
     tests/test_count_removal.cpp
     tests/test_generative.cpp
+    tests/test_generative_identity.cpp
+    tests/test_generative_tally.cpp
     tests/test_main.cpp
     tests/test_position_stats.cpp
     tests/test_bridge.cpp

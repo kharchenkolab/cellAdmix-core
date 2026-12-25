@@ -153,6 +153,76 @@ RunCellFactorCounts run_cell_factor_counts(
     int num_threads = 1,
     int min_factors = 0);
 
+// --- Molecule tallies of the generative model ---
+
+// Which molecules of a cell are tallied apart for the source profiles of
+// the generative model, where the molecule file flags the molecules that
+// overlap a nucleus (column overlaps_nucleus): every molecule in one tally
+// (Whole), the molecules outside the nuclei alone (Outside), or the
+// molecules outside and inside the nuclei in two tallies (Split). A file
+// without the flag has every molecule in one tally, whatever is asked.
+enum class MoleculeCompartments { Whole, Outside, Split };
+
+// Molecules of each gene in each cell, by cell: the entries of cell c are
+// gene[begin[c] .. end[c]) with their counts, genes ascending, each gene
+// once (8 bytes per entry; the positions are 64-bit).
+struct CellGeneEntries {
+  std::vector<std::int64_t> begin;
+  std::vector<std::int64_t> end;
+  std::vector<std::int32_t> gene;
+  std::vector<std::uint32_t> count;
+
+  std::int64_t n_entries() const {
+    std::int64_t n = 0;
+    for (std::size_t c = 0; c < begin.size(); ++c) n += end[c] - begin[c];
+    return n;
+  }
+};
+
+// What the generative model takes from the molecules of a fit run.
+struct RunMoleculeTally {
+  std::int64_t n_molecules = 0;       // rows of the molecule file
+  bool has_nucleus = false;           // the file holds overlaps_nucleus
+  int n_factors = 0;                  // largest factor label of any molecule, plus one
+  // Per cell (as numbered by cell_of_run_cell) the molecules of each gene:
+  // those outside the nuclei, or all molecules (Whole, or no flag), and
+  // those inside the nuclei (Split with the flag; otherwise no entries).
+  CellGeneEntries outside;
+  CellGeneEntries inside;
+  std::int64_t molecules_outside = 0;  // molecules tallied in `outside`
+  std::int64_t molecules_inside = 0;   // molecules tallied in `inside`
+  // Molecules with a factor label (0 or above) in the tallied cells: per
+  // factor and gene over all those cells, per type, factor and gene over
+  // the cells of each type, and per type and factor.
+  std::vector<std::vector<double>> factor_gene;   // n_factors x n_genes
+  std::vector<DenseMatrix> type_factor_gene;      // per type: n_factors x n_genes
+  DenseMatrix type_factor_share;                  // n_types x n_factors
+};
+
+// One pass over the row groups of a run's molecules.parquet, reading only
+// gene_idx, cell_idx, factor_label and overlaps_nucleus (when present), on
+// num_threads threads, reduced in row order. cell_of_run_cell gives, for
+// every cell index of the file, the cell under which its molecules are
+// tallied (0 .. n_cells - 1), or -1 to leave them out, as are the molecules
+// whose cell index lies outside it; type_of_cell gives each tallied cell's
+// type (0 .. n_types - 1, or -1). Every tally is a count of whole molecules,
+// so it does not depend on the number of threads or on how the rows of a
+// cell are spread over the row groups. No structure per molecule is kept:
+// the memory is the entries (8 bytes each), the factor tables, and the row
+// groups being decoded. reserve_entries, when positive, reserves room for
+// that many entries in each tally (address space that is used only as
+// entries are written).
+RunMoleculeTally tally_run_molecules(
+    const std::string& molecules_parquet,
+    const std::vector<int>& cell_of_run_cell,
+    int n_cells,
+    const std::vector<int>& type_of_cell,
+    int n_types,
+    int n_genes,
+    MoleculeCompartments compartments,
+    int num_threads = 1,
+    std::int64_t reserve_entries = 0);
+
 // --- Molecules of chosen cells ---
 
 // The molecules of some cells of a run in one table. Rows keep the order of

@@ -30,6 +30,7 @@ constexpr int kMaxComponents = 32;
 #include <parquet/arrow/reader.h>
 
 #include "celladmix/clustering.hpp"
+#include "celladmix/run_stream.hpp"
 
 namespace celladmix {
 
@@ -309,6 +310,22 @@ struct PairState {
   std::vector<double> stratum;  // ordered dose covariate per row
   std::vector<double> lam_cell; // dose prior per row of the block
   double cross_attributed = 0.0; // guide molecules explained by other sources
+};
+
+// Molecules of each gene in each cell, as the source profiles sum them:
+// the entries of cell c are gene[begin[c] .. end[c]), valued by whole
+// counts (a tally of the molecule file) or by the values of the count
+// matrix (without a molecule file). A value enters the sums as a float.
+struct TallyView {
+  const std::int64_t* begin = nullptr;
+  const std::int64_t* end = nullptr;
+  const std::int32_t* gene = nullptr;
+  const std::uint32_t* count = nullptr;
+  const double* value = nullptr;
+
+  float at(std::int64_t p) const {
+    return count != nullptr ? static_cast<float>(count[p]) : static_cast<float>(value[p]);
+  }
 };
 
 }  // namespace
@@ -760,15 +777,18 @@ GenerativeResult fit_generative(
   }
 
   // ---- molecule-derived preparation ----------------------------------------
-  // Cytoplasmic gene x cell counts (for interface-local transfer profiles) and
-  // per-type expression-program initializations from factor-labeled molecules.
-  // Without a molecule table, whole-cell counts and pseudobulk programs serve.
-  // Cytoplasmic counts are only ever summed over column subsets, so they are
-  // stored per column as sparse (gene, count) pairs.
-  std::vector<std::vector<std::pair<int, float>>> cyto(static_cast<std::size_t>(n_cells));
+  // Per-cell gene counts of the molecules outside nuclei (for interface-local
+  // transfer profiles) and per-type expression-program initializations from
+  // factor-labeled molecules. Without a molecule table, whole-cell counts and
+  // pseudobulk programs serve. The per-cell counts are only ever summed over
+  // subsets of cells, so they are held by cell as (gene, count) entries.
+  RunMoleculeTally tally;
+  TallyView cyto;
   // The molecules inside nuclei, tallied apart only when the profile mixes
   // the two compartments (profile_compartment "fitted" with a flagged run).
-  std::vector<std::vector<std::pair<int, float>>> nucl(static_cast<std::size_t>(n_cells));
+  TallyView nucl;
+  // (row pointer of the count matrix in 64 bits, for the tally without a molecule table)
+  std::vector<std::int64_t> count_begin;
   bool split_compartments = false;
   const bool have_molecules = !molecules_parquet.empty();
   const bool explicit_programs = !programs_flat.empty();
@@ -814,80 +834,37 @@ GenerativeResult fit_generative(
     progress.emit(msg("Read the run's cell table: ", run_cell_ids.size(), " cells, ",
                       n_matched, " matched to count-matrix columns"));
 
-    const auto mol = read_parquet(molecules_parquet);
-    const auto gene_idx = extract_int_column(*mol, "gene_idx");
-    const auto cell_idx = extract_int_column(*mol, "cell_idx");
-    const auto labels = extract_int_column(*mol, "factor_label");
-    const bool has_nucleus = table_has_column(*mol, "overlaps_nucleus");
-    std::vector<int> nucleus;
-    if (has_nucleus) nucleus = extract_int_column(*mol, "overlaps_nucleus");
+    // One pass over the row groups of the molecule file gives everything
+    // needed: the per-cell gene counts outside (and inside) nuclei, the
+    // per-factor global gene profiles (for alignment), the per-(type, factor)
+    // gene profiles (for program initializations), and per-type factor shares.
+    tally = tally_run_molecules(
+        molecules_parquet, col_of_run, n_cells, type_codes, n_types, G,
+        opt.profile_compartment == "whole" ? MoleculeCompartments::Whole
+            : opt.profile_compartment == "fitted" ? MoleculeCompartments::Split
+                                                  : MoleculeCompartments::Outside,
+        std::max(1, opt.num_threads), static_cast<std::int64_t>(counts_values.size()));
+    const bool has_nucleus = tally.has_nucleus;
     const bool count_all = !has_nucleus || opt.profile_compartment == "whole";
     split_compartments = has_nucleus && opt.profile_compartment == "fitted";
     result.whole_cell_profiles = count_all;
-
-    int n_factors = 0;
-    for (const int k : labels) n_factors = std::max(n_factors, k + 1);
-    progress.emit(msg("Read the molecule table: ", gene_idx.size(), " molecules, ",
+    const int n_factors = tally.n_factors;
+    const auto& factor_gene = tally.factor_gene;
+    const auto& type_factor_gene = tally.type_factor_gene;
+    const auto& type_factor_share = tally.type_factor_share;
+    cyto = TallyView{tally.outside.begin.data(), tally.outside.end.data(), tally.outside.gene.data(),
+                     tally.outside.count.data(), nullptr};
+    nucl = TallyView{tally.inside.begin.data(), tally.inside.end.data(), tally.inside.gene.data(),
+                     tally.inside.count.data(), nullptr};
+    progress.emit(msg("Read the molecule table by row groups: ", tally.n_molecules, " molecules, ",
                       count_of(n_factors, "factor"),
                       has_nucleus ? "" : ", no nucleus-overlap flag"));
-
-    // One pass accumulates everything needed: cytoplasmic per-column counts,
-    // per-factor global gene profiles (for alignment), per-(type, factor)
-    // gene profiles (for program initializations), and per-type factor shares.
-    std::vector<std::vector<double>> factor_gene(
-        static_cast<std::size_t>(n_factors), std::vector<double>(static_cast<std::size_t>(G), 0.0));
-    std::vector<DenseMatrix> type_factor_gene(static_cast<std::size_t>(n_types));
-    for (int t = 0; t < n_types; ++t) type_factor_gene[static_cast<std::size_t>(t)] = DenseMatrix(n_factors, G, 0.0);
-    DenseMatrix type_factor_share(n_types, n_factors, 0.0);
-    {
-      // temporary dense per-column gene tallies would be too large; build the
-      // cytoplasmic counts by sorting (column, gene) keys.
-      std::vector<std::int64_t> keys;
-      std::vector<std::int64_t> keys_nuc;
-      keys.reserve(gene_idx.size());
-      for (std::size_t i = 0; i < gene_idx.size(); ++i) {
-        const int ci = cell_idx[i];
-        if (ci < 0 || ci > max_run_idx) continue;
-        const int col = col_of_run[static_cast<std::size_t>(ci)];
-        if (col < 0) continue;
-        const int g = gene_idx[i];
-        const int k = labels[i];
-        const int t = type_codes[static_cast<std::size_t>(col)];
-        if (k >= 0) {
-          factor_gene[static_cast<std::size_t>(k)][static_cast<std::size_t>(g)] += 1.0;
-          if (t >= 0) {
-            type_factor_gene[static_cast<std::size_t>(t)](k, g) += 1.0;
-            type_factor_share(t, k) += 1.0;
-          }
-        }
-        if (count_all || nucleus[i] == 0) {
-          keys.push_back(static_cast<std::int64_t>(col) * G + g);
-        } else if (split_compartments) {
-          keys_nuc.push_back(static_cast<std::int64_t>(col) * G + g);
-        }
-      }
-      const auto collapse = [&](std::vector<std::int64_t>& ks, std::vector<std::vector<std::pair<int, float>>>& tally) {
-        std::sort(ks.begin(), ks.end());
-        for (std::size_t i = 0; i < ks.size();) {
-          std::size_t j = i;
-          while (j < ks.size() && ks[j] == ks[i]) ++j;
-          const int col = static_cast<int>(ks[i] / G);
-          const int g = static_cast<int>(ks[i] % G);
-          tally[static_cast<std::size_t>(col)].push_back({g, static_cast<float>(j - i)});
-          i = j;
-        }
-      };
-      collapse(keys, cyto);
-      if (split_compartments) collapse(keys_nuc, nucl);
-      std::size_t n_entries = 0;
-      for (const auto& col : cyto) n_entries += col.size();
-      progress.emit(msg("Tallied factor-labeled molecules and ",
-                        count_all ? "whole-cell counts"
-                                  : split_compartments ? "counts inside and outside nuclei"
-                                                       : "cytoplasmic counts (molecules outside nuclei)",
-                        ": ", keys.size() + keys_nuc.size(), " molecules in ", n_entries,
-                        " nonzero cell-gene entries outside nuclei"));
-    }
+    progress.emit(msg("Tallied factor-labeled molecules and ",
+                      count_all ? "whole-cell counts"
+                                : split_compartments ? "counts inside and outside nuclei"
+                                                     : "cytoplasmic counts (molecules outside nuclei)",
+                      ": ", tally.molecules_outside + tally.molecules_inside, " molecules in ",
+                      tally.outside.n_entries(), " nonzero cell-gene entries outside nuclei"));
 
     // Factor-to-type alignment: supplied, or derived by cosine similarity of
     // square-root profiles with a required margin over the second-best type.
@@ -979,14 +956,13 @@ GenerativeResult fit_generative(
       program_init[static_cast<std::size_t>(t)] = std::move(F);
     }
   } else {
-    // No molecule table: whole-cell counts serve as the transfer profiles.
-    for (int c = 0; c < n_cells; ++c) {
-      for (int p = counts_indptr[c]; p < counts_indptr[c + 1]; ++p) {
-        cyto[static_cast<std::size_t>(c)].push_back(
-            {counts_indices[static_cast<std::size_t>(p)],
-             static_cast<float>(counts_values[static_cast<std::size_t>(p)])});
-      }
-    }
+    // No molecule table: whole-cell counts serve as the transfer profiles,
+    // read where the count matrix holds them.
+    count_begin.assign(counts_indptr.begin(), counts_indptr.end());
+    cyto = TallyView{count_begin.data(), count_begin.data() + 1, counts_indices.data(), nullptr,
+                     counts_values.data()};
+    tally.inside.begin.assign(static_cast<std::size_t>(n_cells), 0);
+    nucl = TallyView{tally.inside.begin.data(), tally.inside.begin.data(), nullptr, nullptr, nullptr};
   }
   if (explicit_programs) {
     for (int t = 0; t < n_types; ++t) {
@@ -1053,7 +1029,9 @@ GenerativeResult fit_generative(
       for (const int c : src_cols[static_cast<std::size_t>(S)]) {
         const double d = nearest_target(c, T);
         if (!(d <= r)) continue;
-        for (const auto& [g, v] : cyto[static_cast<std::size_t>(c)]) {
+        for (std::int64_t e = cyto.begin[c]; e < cyto.end[c]; ++e) {
+          const int g = cyto.gene[e];
+          const float v = cyto.at(e);
           double w = 1.0;
           if (weight) {
             const int pos = count_position(c, g);
@@ -1062,7 +1040,9 @@ GenerativeResult fit_generative(
           sum_out[static_cast<std::size_t>(g)] += v * w;
           tot_out += v * w;
         }
-        for (const auto& [g, v] : nucl[static_cast<std::size_t>(c)]) {
+        for (std::int64_t e = nucl.begin[c]; e < nucl.end[c]; ++e) {
+          const int g = nucl.gene[e];
+          const float v = nucl.at(e);
           double w = 1.0;
           if (weight) {
             const int pos = count_position(c, g);
@@ -1113,7 +1093,9 @@ GenerativeResult fit_generative(
           ftot_out = ftot_in = 0.0;
           for (const int c : src_cols[static_cast<std::size_t>(pairs[j].source_type)]) {
             if (only_unexposed && exposure_counts(c, tg) > 0.0) continue;
-            for (const auto& [g, v] : cyto[static_cast<std::size_t>(c)]) {
+            for (std::int64_t e = cyto.begin[c]; e < cyto.end[c]; ++e) {
+              const int g = cyto.gene[e];
+              const float v = cyto.at(e);
               double w = 1.0;
               if (weight) {
                 const int pos = count_position(c, g);
@@ -1122,7 +1104,9 @@ GenerativeResult fit_generative(
               far_out[static_cast<std::size_t>(g)] += v * w;
               ftot_out += v * w;
             }
-            for (const auto& [g, v] : nucl[static_cast<std::size_t>(c)]) {
+            for (std::int64_t e = nucl.begin[c]; e < nucl.end[c]; ++e) {
+              const int g = nucl.gene[e];
+              const float v = nucl.at(e);
               double w = 1.0;
               if (weight) {
                 const int pos = count_position(c, g);
