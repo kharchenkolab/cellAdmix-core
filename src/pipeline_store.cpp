@@ -363,6 +363,7 @@ StoreFitScope build_crop_fit_scope(
     return local;
   };
 
+  InputStoreMoleculeReader reader(store_dir);
   int cell = 0;
   while (cell < static_cast<int>(offsets.size())) {
     while (cell < static_cast<int>(offsets.size()) && offsets[static_cast<std::size_t>(cell)].start < 0) {
@@ -385,7 +386,7 @@ StoreFitScope build_crop_fit_scope(
       ++cell;
     }
 
-    const auto block = load_input_store_molecule_range(store_dir, range_start, range_end);
+    const auto block = reader.read(range_start, range_end);
     if (block.size() == 0) continue;
     if (block.crop_id.size() != block.size()) {
       throw std::runtime_error("analysis_crop requires crop_id metadata in the input store");
@@ -1889,14 +1890,22 @@ StorePipelineResult run_basic_pipeline_store(
   double block_projection_sec = 0.0;
   double block_smoothing_sec = 0.0;
   double block_write_sec = 0.0;
-  constexpr std::int64_t target_block_rows = 512 * 1024;
+  // The molecules are processed in blocks of whole cells of about half a
+  // million rows each, in the order of the store. Each block is written to
+  // molecules.parquet as it is, so the blocks define the row groups of that
+  // file and are the same on any number of threads.
+  struct MoleculeBlockRange {
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+  };
+  std::vector<MoleculeBlockRange> block_ranges;
+  const std::int64_t target_block_rows = std::max<std::int64_t>(1, storage_options.molecule_block_rows);
   int cell = 0;
   while (cell < static_cast<int>(offsets.size())) {
     while (cell < static_cast<int>(offsets.size()) && offsets[static_cast<std::size_t>(cell)].start < 0) {
       ++cell;
     }
     if (cell >= static_cast<int>(offsets.size())) break;
-    const int first_cell = cell;
     std::int64_t range_start = offsets[static_cast<std::size_t>(cell)].start;
     std::int64_t range_end = offsets[static_cast<std::size_t>(cell)].end;
     ++cell;
@@ -1912,70 +1921,126 @@ StorePipelineResult run_basic_pipeline_store(
       range_end = candidate_end;
       ++cell;
     }
-    const int last_cell = cell;
-    auto block_stage_start = std::chrono::steady_clock::now();
-    const auto raw_block = load_input_store_molecule_range(store_dir, range_start, range_end);
-    block_load_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
-    const auto block = filter_block_for_scope(raw_block, analysis_crop, scope.local_cell_by_global);
-    if (block.size() == 0) continue;
-    const auto local_table = make_local_table_for_scoped_block(block, counts.genes, counts.cells);
-    block_stage_start = std::chrono::steady_clock::now();
-    DenseMatrix scores = molecule_scoring == "gene_loadings"
-        ? project_gene_loadings_to_factors(
-            local_table,
-            result.nmf.h,
-            ncv_options,
-            options.num_threads)
-        : is_weighted_ls_variant(options.nmf_variant)
-            ? project_ncv_to_factors(
+    block_ranges.push_back({range_start, range_end});
+  }
+
+  // Several blocks are read, scored and labeled at a time, each on a thread
+  // of its own with its own reader of the store; their results are taken in
+  // the order of the blocks for the counts and for the file. With fewer
+  // blocks than threads the threads left over work inside the blocks. The
+  // times of the steps are summed over the blocks, so with several blocks
+  // at a time they add up to more than the time that passes.
+  struct MoleculeBlockResult {
+    InputStoreMoleculeBlock block;
+    std::vector<int> labels;
+    std::vector<double> margins;
+    DenseMatrix scores;   // kept for the report of the sampled rows only
+    double load_sec = 0.0;
+    double projection_sec = 0.0;
+    double smoothing_sec = 0.0;
+  };
+  const int n_blocks = static_cast<int>(block_ranges.size());
+  const int block_threads = std::max(1, std::min(options.num_threads, n_blocks));
+  const int threads_in_block = std::max(1, options.num_threads / block_threads);
+  const InputStoreMoleculeReader first_block_reader(store_dir, false);
+  std::vector<std::unique_ptr<InputStoreMoleculeReader>> block_readers(static_cast<std::size_t>(block_threads));
+  std::int64_t molecules_done = 0;
+  auto last_block_progress = std::chrono::steady_clock::now();
+  ordered_parallel<MoleculeBlockResult>(
+      n_blocks, block_threads,
+      [&](int worker, int task) {
+        MoleculeBlockResult out;
+        auto& reader = block_readers[static_cast<std::size_t>(worker)];
+        if (!reader) reader = std::make_unique<InputStoreMoleculeReader>(first_block_reader, false);
+        const MoleculeBlockRange& range = block_ranges[static_cast<std::size_t>(task)];
+        auto block_stage_start = std::chrono::steady_clock::now();
+        auto raw_block = reader->read(range.start, range.end);
+        out.load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
+        out.block = analysis_crop.has_value()
+            ? filter_block_for_scope(raw_block, analysis_crop, scope.local_cell_by_global)
+            : std::move(raw_block);
+        const auto& block = out.block;
+        if (block.size() == 0) return out;
+        const auto local_table = make_local_table_for_scoped_block(block, counts.genes, counts.cells);
+        block_stage_start = std::chrono::steady_clock::now();
+        DenseMatrix scores = molecule_scoring == "gene_loadings"
+            ? project_gene_loadings_to_factors(
                 local_table,
                 result.nmf.h,
                 ncv_options,
-                options.num_threads)
-            : project_ncv_to_factors_kl(
+                threads_in_block)
+            : is_weighted_ls_variant(options.nmf_variant)
+                ? project_ncv_to_factors(
+                    local_table,
+                    result.nmf.h,
+                    ncv_options,
+                    threads_in_block)
+                : project_ncv_to_factors_kl(
+                    local_table,
+                    result.nmf.h,
+                    ncv_options,
+                    threads_in_block,
+                    10,
+                    1e-4,
+                    1e-10,
+                    full_transform);
+        out.projection_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
+        block_stage_start = std::chrono::steady_clock::now();
+        out.labels = assign_factors_per_cell(
             local_table,
-            result.nmf.h,
-            ncv_options,
-            options.num_threads,
-            10,
-            1e-4,
-            1e-10,
-            full_transform);
-    block_projection_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
-    block_stage_start = std::chrono::steady_clock::now();
-    const auto labels = assign_factors_per_cell(
-        local_table,
-        scores,
-        options.graph_k,
-        options.same_label_ratio,
-        20,
-        options.num_threads);
-    block_smoothing_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
-    const auto margins = compute_factor_margin(scores);
-    for (std::size_t row = 0; row < block.size(); ++row) {
-      const int global_cell = block.cell_idx[row];
-      const int label = labels[row];
-      transcript_counts[static_cast<std::size_t>(global_cell)] += 1;
-      if (label >= 0 && label < effective_rank) {
-        factor_counts[static_cast<std::size_t>(global_cell) * static_cast<std::size_t>(effective_rank) +
-            static_cast<std::size_t>(label)] += 1;
-      }
-      if (report_ncv_umap) {
-        const auto rank_it = training_rank_by_obs.find(block.row_index[row]);
-        if (rank_it != training_rank_by_obs.end()) {
-          const int training_rank = rank_it->second;
-          const int local_query = training_local_query_indices[static_cast<std::size_t>(training_rank)];
-          report_labels[static_cast<std::size_t>(local_query)] = label;
-          for (int factor = 0; factor < scores.cols(); ++factor) {
-            report_factor_scores(training_rank, factor) = scores(static_cast<int>(row), factor);
+            scores,
+            options.graph_k,
+            options.same_label_ratio,
+            20,
+            threads_in_block);
+        out.smoothing_sec =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
+        out.margins = compute_factor_margin(scores);
+        if (report_ncv_umap) out.scores = std::move(scores);
+        return out;
+      },
+      [&](int task, MoleculeBlockResult& done) {
+        const auto& block = done.block;
+        block_load_sec += done.load_sec;
+        block_projection_sec += done.projection_sec;
+        block_smoothing_sec += done.smoothing_sec;
+        if (block.size() == 0) return;
+        const auto& labels = done.labels;
+        for (std::size_t row = 0; row < block.size(); ++row) {
+          const int global_cell = block.cell_idx[row];
+          const int label = labels[row];
+          transcript_counts[static_cast<std::size_t>(global_cell)] += 1;
+          if (label >= 0 && label < effective_rank) {
+            factor_counts[static_cast<std::size_t>(global_cell) * static_cast<std::size_t>(effective_rank) +
+                static_cast<std::size_t>(label)] += 1;
+          }
+          if (report_ncv_umap) {
+            const auto rank_it = training_rank_by_obs.find(block.row_index[row]);
+            if (rank_it != training_rank_by_obs.end()) {
+              const int training_rank = rank_it->second;
+              const int local_query = training_local_query_indices[static_cast<std::size_t>(training_rank)];
+              report_labels[static_cast<std::size_t>(local_query)] = label;
+              for (int factor = 0; factor < done.scores.cols(); ++factor) {
+                report_factor_scores(training_rank, factor) = done.scores(static_cast<int>(row), factor);
+              }
+            }
           }
         }
-      }
-    }
-    block_stage_start = std::chrono::steady_clock::now();
-    molecule_writer.write_block(block, labels, margins, crop_lookup, storage_options.tile_size);
-    block_write_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - block_stage_start).count();
-  }
+        const auto block_stage_start = std::chrono::steady_clock::now();
+        molecule_writer.write_block(block, labels, done.margins, crop_lookup, storage_options.tile_size);
+        const auto now = std::chrono::steady_clock::now();
+        block_write_sec += std::chrono::duration<double>(now - block_stage_start).count();
+        molecules_done += static_cast<std::int64_t>(block.size());
+        if (verbose && std::chrono::duration<double>(now - last_block_progress).count() >= 60.0) {
+          emit_info(
+              pipeline_start,
+              "Molecule blocks: " + std::to_string(task + 1) + " of " + std::to_string(n_blocks) +
+                  " written (" + std::to_string(molecules_done) + " molecules)",
+              -1.0);
+          last_block_progress = now;
+        }
+      });
   molecule_writer.close();
   const double block_total_sec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - stage_start).count();

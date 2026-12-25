@@ -1945,3 +1945,67 @@ TEST_CASE("A store molecule reader kept open gives the rows of single reads") {
   REQUIRE(!thrown_message([&] { reader.read(5, 2); }).empty());
 }
 
+TEST_CASE("A store fit writes the same files on any number of threads") {
+  const auto& f = stream_fixture();
+  const std::string store = (f.root / "input_store").string();
+  auto file_bytes = [](const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  // Fits with molecule blocks of about 700 rows (a dozen blocks, several at
+  // a time on several threads) and with the default block; four restarts.
+  for (const std::int64_t block_rows : {std::int64_t(700), std::int64_t(512 * 1024)}) {
+    std::map<std::string, std::string> first;
+    for (const int threads : {1, 2, 7}) {
+      BasicPipelineOptions options;
+      options.ncv_k = 6;
+      options.rank = 4;
+      options.graph_k = 4;
+      options.nmf_iterations = 40;
+      options.nmf_n_runs = 4;
+      options.nmf_train_max_rows = 400;
+      options.seed = 5U;
+      options.num_threads = threads;
+      RunStorageOptions storage;
+      storage.tile_size = 20.0;
+      storage.parquet_row_group_size = 211;
+      storage.molecule_block_rows = block_rows;
+      RunSourceInfo info;
+      info.type = "tabular";
+      info.path = (f.root / "molecules.csv").string();
+      const auto dir = stream_dir("celladmix_fit_threads_" + std::to_string(block_rows) + "_" + std::to_string(threads));
+      run_basic_pipeline_store(store, info, options, storage, dir.string());
+      std::map<std::string, std::string> files;
+      for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".parquet") continue;
+        files[std::filesystem::relative(entry.path(), dir).string()] = file_bytes(entry.path());
+      }
+      REQUIRE(files.count("molecules.parquet") == 1);
+      REQUIRE(files.size() >= 4);
+      if (threads == 1) {
+        first = files;
+        // the run with the default block is the run of the fixture
+        if (block_rows == 512 * 1024) {
+          REQUIRE(files.at("molecules.parquet") == file_bytes(f.run / "molecules.parquet"));
+          REQUIRE(files.at("cells.parquet") == file_bytes(f.run / "cells.parquet"));
+        } else {
+          // the same molecules and labels in other row groups
+          const auto small = load_run_data(dir.string());
+          const auto whole = load_run_data(f.run.string());
+          REQUIRE(small.transcripts.x == whole.transcripts.x);
+          REQUIRE(small.labels == whole.labels);
+          REQUIRE(files.at("molecules.parquet") != file_bytes(f.run / "molecules.parquet"));
+        }
+      } else {
+        REQUIRE(files.size() == first.size());
+        for (const auto& [name, bytes] : files) {
+          REQUIRE(first.count(name) == 1);
+          if (first.at(name) != bytes) std::cerr << "  [differs between thread counts] " << name << "\n";
+          REQUIRE(first.at(name) == bytes);
+        }
+      }
+      std::filesystem::remove_all(dir);
+    }
+  }
+}
+

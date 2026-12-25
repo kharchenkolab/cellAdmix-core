@@ -44,6 +44,10 @@ struct RunPaths {
 struct RunStorageOptions {
   double tile_size = 100.0;
   int parquet_row_group_size = 65536;
+  // Rows of the blocks of whole cells in which a store-backed fit scores,
+  // labels and writes its molecules. Every block starts a row group of the
+  // run's molecules.parquet, so the value is part of the layout of that file.
+  std::int64_t molecule_block_rows = 512 * 1024;
 };
 
 // Compact NMF restart diagnostics stored with persisted runs. Stability
