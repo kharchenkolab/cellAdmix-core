@@ -196,3 +196,64 @@ TEST_CASE("The file of corrected counts holds the counts less the removal, writt
   REQUIRE(threw);
   std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("The file of corrected counts holds cells without counts and the ids of millions of cells") {
+  // three million cells with ids of 36 characters (108 MB of ids, more than the footer of a Parquet file is
+  // read with), one or two count entries each, and no entry in every thousandth cell, the first and the last
+  const std::size_t n_cells = 3000000;
+  const int n_genes = 5;
+  CellGeneCounts counts;
+  for (int g = 0; g < n_genes; ++g) counts.genes.push_back("gene_" + std::to_string(g));
+  counts.cell_ids.reserve(n_cells);
+  counts.begin.reserve(n_cells);
+  counts.end.reserve(n_cells);
+  const auto id_of = [](std::size_t c) {
+    std::string digits = std::to_string(c);
+    return "cell-" + std::string(31 - digits.size(), '0') + digits;
+  };
+  const auto empty = [&](std::size_t c) { return c % 1000 == 0 || c + 1 == n_cells; };
+  for (std::size_t c = 0; c < n_cells; ++c) {
+    counts.cell_ids.push_back(id_of(c));
+    counts.begin.push_back(static_cast<std::int64_t>(counts.gene.size()));
+    if (!empty(c)) {
+      counts.gene.push_back(static_cast<std::int32_t>(c % 3));
+      counts.count.push_back(static_cast<std::uint32_t>(1 + c % 4));
+      if (c % 7 == 0) {
+        counts.gene.push_back(4);
+        counts.count.push_back(2u);
+      }
+    }
+    counts.end.push_back(static_cast<std::int64_t>(counts.gene.size()));
+  }
+  REQUIRE(counts.cell_ids[12].size() == 36u);
+  GenerativeRemoval removal;
+  removal.row_pointer = cell_row_pointer(counts);
+  const auto n_entries = static_cast<std::size_t>(removal.n_entries());
+  removal.removed = std::make_shared<std::vector<double>>(n_entries);
+  removal.removed_without_retention = std::make_shared<std::vector<double>>(n_entries);
+  for (std::size_t p = 0; p < n_entries; ++p) {
+    (*removal.removed)[p] = 0.125 * static_cast<double>(p % 5);
+    (*removal.removed_without_retention)[p] = 0.25 * static_cast<double>(p % 5);
+  }
+  const auto dir = correction_dir();
+  const std::string path = (dir / "corrected_many_cells.parquet").string();
+  const std::int64_t written = write_corrected_counts(counts, removal, true, path, std::int64_t(1) << 18);
+  REQUIRE(written == static_cast<std::int64_t>(n_entries));
+  // the file is far smaller than its ids written once per row would be
+  REQUIRE_LT(std::filesystem::file_size(path), std::uintmax_t(400) << 20);
+  const CorrectedCounts file = read_corrected_counts(path);
+  REQUIRE(file.genes == counts.genes);
+  REQUIRE(file.cell_ids == counts.cell_ids);
+  REQUIRE(file.indptr == removal.row_pointer);
+  REQUIRE(file.indices == counts.gene);
+  REQUIRE(file.counts.size() == n_entries);
+  REQUIRE(file.indptr[1] == 0);
+  REQUIRE(file.indptr[n_cells] == file.indptr[n_cells - 1]);
+  bool equal = true;
+  for (std::size_t p = 0; p < n_entries && equal; ++p) {
+    const double value = static_cast<double>(counts.count[p]);
+    equal = file.counts[p] == value && file.corrected[p] == std::max(value - (*removal.removed)[p], 0.0);
+  }
+  REQUIRE(equal);
+  std::filesystem::remove_all(dir);
+}

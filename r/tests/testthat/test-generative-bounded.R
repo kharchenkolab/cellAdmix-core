@@ -139,7 +139,15 @@ test_that("the corrected counts written by row groups read back as the matrix of
   from_matrix <- suppressMessages(do.call(cellAdmixCore:::.celladmix_audit_from_data, c(list(
     counts = fit$counts(), cells = fit$cell_factors(),
     annotation = ds$annotation(as_vector = TRUE)), bounded_audit_params)))
-  models <- list(core = bounded_fit_model(audit), matrix = bounded_fit_model(from_matrix, init = fit))
+  # a matrix in which three cells hold no counts
+  emptied <- fit$counts()
+  emptied[, c(1L, 18L, ncol(emptied))] <- 0
+  emptied <- Matrix::drop0(emptied)
+  from_emptied <- suppressMessages(do.call(cellAdmixCore:::.celladmix_audit_from_data, c(list(
+    counts = emptied, cells = fit$cell_factors(),
+    annotation = ds$annotation(as_vector = TRUE)), bounded_audit_params)))
+  models <- list(core = bounded_fit_model(audit), matrix = bounded_fit_model(from_matrix, init = fit),
+    emptied = bounded_fit_model(from_emptied, init = fit))
   totals <- list()
   for (name in names(models)) {
     for (retain in c(TRUE, FALSE)) {
@@ -154,6 +162,7 @@ test_that("the corrected counts written by row groups read back as the matrix of
       expect_identical(got$corrected@i, expected@i)
       expect_identical(got$corrected@p, expected@p)
       expect_identical(dimnames(got$corrected), dimnames(expected))
+      expect_identical(sum(diff(got$corrected@p) == 0), if (name == "emptied") 3L else 0L)
       expect_identical(got$counts@x, models[[name]]$counts(keep = FALSE)@x)
       expect_identical(celladmix_read_corrected_counts(path)@x, expected@x)
       totals[[paste(name, retain)]] <- sum(expected@x)

@@ -2933,15 +2933,22 @@ std::int64_t write_corrected_view(
   }
   const std::vector<double>& removed = removal.values(retain_induced);
   rows_per_group = std::max<std::int64_t>(1, rows_per_group);
-  const auto schema = arrow::schema({arrow::field("cell_idx", arrow::int32()), arrow::field("gene_idx", arrow::int32()),
-                                     arrow::field("count", arrow::float64()), arrow::field("corrected", arrow::float64())});
+  // The id of the cell is a column: each row group stores the ids of its
+  // cells once (as the dictionary of the column), so their total size is
+  // not bounded by what the footer of a Parquet file may hold. A cell
+  // without counts has one row with empty gene, count and corrected fields.
+  const auto id_type = arrow::dictionary(arrow::int32(), arrow::utf8());
+  const auto schema = arrow::schema({arrow::field("cell_idx", arrow::int32(), false),
+                                     arrow::field("cell_id", id_type, false),
+                                     arrow::field("gene_idx", arrow::int32(), true),
+                                     arrow::field("count", arrow::float64(), true),
+                                     arrow::field("corrected", arrow::float64(), true)});
   auto metadata = std::make_shared<arrow::KeyValueMetadata>();
   metadata->Append("celladmix_format", kCorrectedCountsFormat);
   metadata->Append("n_genes", std::to_string(genes.size()));
   metadata->Append("n_cells", std::to_string(cell_ids.size()));
   metadata->Append("retained_induced", retain_induced ? "true" : "false");
   metadata->Append("genes", join_names(genes));
-  metadata->Append("cells", join_names(cell_ids));
   // written under a temporary name and renamed when complete
   const std::string temporary = path + ".writing";
   auto sink = arrow_unwrap(arrow::io::FileOutputStream::Open(temporary), "Open corrected counts file");
@@ -2956,41 +2963,72 @@ std::int64_t write_corrected_view(
       parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink, properties),
       "Open corrected counts writer");
   arrow_check(writer->AddKeyValueMetadata(metadata), "Attach the names of the corrected counts");
+  // the rows of the row group being filled; `present` is false in the row of a cell without counts
   std::vector<std::int32_t> cell, gene;
   std::vector<double> count, corrected;
+  std::vector<bool> present;
   const auto flush = [&]() {
     if (cell.empty()) return;
-    const auto int_array = [](const std::vector<std::int32_t>& values) {
+    const auto int_array = [](const std::vector<std::int32_t>& values, const std::vector<bool>* valid) {
       arrow::Int32Builder builder;
-      arrow_check(builder.AppendValues(values), "Build a column of corrected counts");
+      arrow_check(valid ? builder.AppendValues(values, *valid) : builder.AppendValues(values),
+                  "Build a column of corrected counts");
       return arrow_unwrap(builder.Finish(), "Finish a column of corrected counts");
     };
-    const auto double_array = [](const std::vector<double>& values) {
+    const auto double_array = [&](const std::vector<double>& values) {
       arrow::DoubleBuilder builder;
-      arrow_check(builder.AppendValues(values), "Build a column of corrected counts");
+      arrow_check(builder.AppendValues(values, present), "Build a column of corrected counts");
       return arrow_unwrap(builder.Finish(), "Finish a column of corrected counts");
     };
-    const auto table = arrow::Table::Make(schema, {int_array(cell), int_array(gene), double_array(count), double_array(corrected)});
+    // the ids of the cells of this row group (the rows hold the cells in ascending order), and per row
+    // the position of its cell among them
+    arrow::StringBuilder ids;
+    std::vector<std::int32_t> id_position(cell.size());
+    std::int32_t position = -1;
+    for (std::size_t i = 0; i < cell.size(); ++i) {
+      if (i == 0 || cell[i] != cell[i - 1]) {
+        arrow_check(ids.Append(cell_ids[static_cast<std::size_t>(cell[i])]), "Build the cell ids of corrected counts");
+        ++position;
+      }
+      id_position[i] = position;
+    }
+    const auto id_array = arrow_unwrap(
+        arrow::DictionaryArray::FromArrays(id_type, int_array(id_position, nullptr),
+                                           arrow_unwrap(ids.Finish(), "Finish the cell ids of corrected counts")),
+        "Build the cell id column of corrected counts");
+    const auto table = arrow::Table::Make(
+        schema, {int_array(cell, nullptr), id_array, int_array(gene, &present), double_array(count), double_array(corrected)});
     arrow_check(writer->WriteTable(*table, rows_per_group), "Write a row group of corrected counts");
     cell.clear();
     gene.clear();
     count.clear();
     corrected.clear();
+    present.clear();
   };
   const std::size_t room = static_cast<std::size_t>(std::min<std::int64_t>(rows_per_group, std::max<std::int64_t>(view.n_entries, 1)));
   cell.reserve(room);
   gene.reserve(room);
   count.reserve(room);
   corrected.reserve(room);
+  present.reserve(room);
   std::int64_t written = 0;
   for (int c = 0; c < view.n_cells; ++c) {
     std::int64_t at = view.offset[c];
+    if (view.begin[c] == view.end[c]) {
+      cell.push_back(c);
+      gene.push_back(0);
+      count.push_back(0.0);
+      corrected.push_back(0.0);
+      present.push_back(false);
+      if (static_cast<std::int64_t>(cell.size()) >= rows_per_group) flush();
+    }
     for (std::int64_t p = view.begin[c]; p < view.end[c]; ++p, ++at) {
       const double value = view.value(p);
       cell.push_back(c);
       gene.push_back(view.gene[p]);
       count.push_back(value);
       corrected.push_back(std::max(value - removed[static_cast<std::size_t>(at)], 0.0));
+      present.push_back(true);
       ++written;
       if (static_cast<std::int64_t>(cell.size()) >= rows_per_group) flush();
     }
@@ -3052,11 +3090,12 @@ CorrectedCounts read_corrected_counts(const std::string& path) {
   }
   CorrectedCounts out;
   out.genes = split_names(stored("genes"), static_cast<std::size_t>(std::stoull(stored("n_genes"))));
-  out.cell_ids = split_names(stored("cells"), static_cast<std::size_t>(std::stoull(stored("n_cells"))));
+  out.cell_ids.assign(static_cast<std::size_t>(std::stoull(stored("n_cells"))), std::string());
+  std::vector<bool> named(out.cell_ids.size(), false);
   std::shared_ptr<arrow::Schema> schema;
   arrow_check(reader->GetSchema(&schema), "Read the schema of the corrected counts");
   std::vector<int> columns;
-  for (const char* name : {"cell_idx", "gene_idx", "count", "corrected"}) {
+  for (const char* name : {"cell_idx", "gene_idx", "count", "corrected", "cell_id"}) {
     const int idx = schema->GetFieldIndex(name);
     if (idx < 0) throw std::runtime_error(std::string("corrected counts: missing column ") + name);
     columns.push_back(idx);
@@ -3066,31 +3105,47 @@ CorrectedCounts read_corrected_counts(const std::string& path) {
   out.indices.reserve(n_rows);
   out.corrected.reserve(n_rows);
   out.counts.reserve(n_rows);
-  std::int32_t last_cell = 0;
+  std::int32_t last_cell = -1;
   for (int group = 0; group < file_metadata->num_row_groups(); ++group) {
     std::shared_ptr<arrow::Table> table;
     arrow_check(reader->ReadRowGroup(group, columns, &table), "Read a row group of corrected counts");
     const auto combined = arrow_unwrap(table->CombineChunks(), "Combine a row group of corrected counts");
     if (combined->num_rows() == 0) continue;
+    if (combined->column(4)->type()->id() != arrow::Type::STRING) {
+      throw std::runtime_error("corrected counts: the column cell_id of " + path + " does not hold text");
+    }
     const auto& cell = static_cast<const arrow::Int32Array&>(*combined->column(0)->chunk(0));
     const auto& gene = static_cast<const arrow::Int32Array&>(*combined->column(1)->chunk(0));
     const auto& count = static_cast<const arrow::DoubleArray&>(*combined->column(2)->chunk(0));
     const auto& corrected = static_cast<const arrow::DoubleArray&>(*combined->column(3)->chunk(0));
+    const auto& id = static_cast<const arrow::StringArray&>(*combined->column(4)->chunk(0));
     for (std::int64_t i = 0; i < combined->num_rows(); ++i) {
       const std::int32_t c = cell.Value(i);
-      const std::int32_t g = gene.Value(i);
-      if (c < last_cell || static_cast<std::size_t>(c) >= out.cell_ids.size() || g < 0 ||
-          static_cast<std::size_t>(g) >= out.genes.size()) {
+      if (c < last_cell || static_cast<std::size_t>(c) >= out.cell_ids.size()) {
         throw std::runtime_error("corrected counts: the rows of " + path + " are not in the order of its cells and genes");
       }
-      last_cell = c;
+      if (c != last_cell) {
+        // the first row of a cell names it
+        out.cell_ids[static_cast<std::size_t>(c)] = id.GetString(i);
+        named[static_cast<std::size_t>(c)] = true;
+        last_cell = c;
+      }
+      // (the row of a cell without counts has no gene)
+      if (gene.IsNull(i)) continue;
+      const std::int32_t g = gene.Value(i);
+      if (g < 0 || static_cast<std::size_t>(g) >= out.genes.size()) {
+        throw std::runtime_error("corrected counts: the rows of " + path + " are not in the order of its cells and genes");
+      }
       out.indptr[static_cast<std::size_t>(c) + 1] += 1;
       out.indices.push_back(g);
       out.counts.push_back(count.Value(i));
       out.corrected.push_back(corrected.Value(i));
     }
   }
-  for (std::size_t c = 0; c < out.cell_ids.size(); ++c) out.indptr[c + 1] += out.indptr[c];
+  for (std::size_t c = 0; c < out.cell_ids.size(); ++c) {
+    if (!named[c]) throw std::runtime_error("corrected counts: " + path + " holds no row of one of its cells");
+    out.indptr[c + 1] += out.indptr[c];
+  }
   return out;
 }
 

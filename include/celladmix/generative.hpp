@@ -489,9 +489,13 @@ std::vector<double> removal_cell_sums(
 // Parquet file by row groups, without a matrix: one row per nonzero count
 // entry, cell after cell in the order of the cells, with the columns
 // cell_idx and gene_idx (32-bit positions among the cells and genes),
-// count (the count before the correction) and corrected. The names of the
-// genes and the ids of the cells are stored with the file, so that it is
-// read without the run it came from. Returns the number of rows written.
+// cell_id (the id of the cell), count (the count before the correction)
+// and corrected. A cell without counts has one row with empty gene_idx,
+// count and corrected. The names of the genes are stored in the footer of
+// the file and the ids of the cells in their column (each row group holds
+// the ids of its cells once), so that the file is read without the run it
+// came from and holds any number of cells. Returns the number of count
+// entries written.
 std::int64_t write_corrected_counts(
     const CellGeneCounts& counts,
     const GenerativeRemoval& removal,

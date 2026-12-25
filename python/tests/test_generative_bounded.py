@@ -172,8 +172,20 @@ class GenerativeBoundedTests(unittest.TestCase):
             warnings.simplefilter("ignore")
             from_matrix = CellAdmixAudit(self.fit.counts(), self.fit.cell_factors(), self.ds.annotation, **AUDIT)
         on_matrix = self.model(from_matrix, init=self.fit)
+        # a matrix in which three cells hold no counts
+        counts, count_genes, count_cells = self.fit.counts()
+        emptied = sp.lil_matrix(counts)
+        for column in (0, 17, counts.shape[1] - 1):
+            emptied[:, column] = 0
+        emptied = sp.csc_matrix(emptied)
+        emptied.eliminate_zeros()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            from_emptied = CellAdmixAudit((emptied, count_genes, count_cells), self.fit.cell_factors(),
+                                          self.ds.annotation, **AUDIT)
+        on_emptied = self.model(from_emptied, init=self.fit)
         root = Path(self.tmp.name)
-        for name, m in (("core", model), ("matrix", on_matrix)):
+        for name, m in (("core", model), ("matrix", on_matrix), ("emptied", on_emptied)):
             for retain in (True, False):
                 correction = m.correct(retain_induced=retain)
                 path = correction.write_counts(root / f"corrected_{name}_{retain}.parquet", rows_per_group=250)
@@ -186,11 +198,20 @@ class GenerativeBoundedTests(unittest.TestCase):
                 self.assertTrue(np.array_equal(matrix.data, expected.data))
                 self.assertEqual(abs(original - m._count_matrix()).sum(), 0.0)
                 self.assertEqual(len(read_corrected_counts(path)), 3)
-                # one row per nonzero count, in several row groups
+                # one row per nonzero count and one per cell without counts, in several row groups
                 file = pq.ParquetFile(path)
-                self.assertEqual(file.metadata.num_rows, expected.nnz)
+                without_counts = int((np.diff(expected.indptr) == 0).sum())
+                self.assertEqual(without_counts, 3 if name == "emptied" else 0)
+                self.assertEqual(file.metadata.num_rows, expected.nnz + without_counts)
                 self.assertGreater(file.metadata.num_row_groups, 5)
-                self.assertEqual(file.schema_arrow.names, ["cell_idx", "gene_idx", "count", "corrected"])
+                self.assertEqual(file.schema_arrow.names, ["cell_idx", "cell_id", "gene_idx", "count", "corrected"])
+                # every row names its cell, and the footer holds the gene names but no cell ids
+                table = file.read().to_pandas()
+                self.assertEqual([str(v) for v in table["cell_id"]], [str(cells[i]) for i in table["cell_idx"]])
+                self.assertEqual(int(table["gene_idx"].isna().sum()), without_counts)
+                self.assertEqual(int(table["corrected"].isna().sum()), without_counts)
+                self.assertNotIn(b"cells", file.metadata.metadata)
+                self.assertIn(b"genes", file.metadata.metadata)
         # writing built no matrix of the counts held in the core
         self.assertIsNone(audit._counts._matrix)
         # the two removals give two files

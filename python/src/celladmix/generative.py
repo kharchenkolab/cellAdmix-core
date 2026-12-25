@@ -48,10 +48,12 @@ class GenerativeCorrection:
         """Write the corrected counts to one Parquet file, row group by
         row group, without building their matrix: one row per nonzero
         count, cell after cell, with ``cell_idx`` and ``gene_idx``
-        (positions among the cells and genes), ``count`` (before the
-        correction) and ``corrected``; the gene names and cell ids are
-        stored with the file. :func:`celladmix.read_corrected_counts`
-        reads it back. Returns the path."""
+        (positions among the cells and genes), ``cell_id``, ``count``
+        (before the correction) and ``corrected``; a cell without counts
+        has one row with empty ``gene_idx``, ``count`` and ``corrected``.
+        The gene names are stored in the footer of the file.
+        :func:`celladmix.read_corrected_counts` reads it back. Returns the
+        path."""
         from . import _core
 
         model = self._model

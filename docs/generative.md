@@ -609,10 +609,14 @@ memory. For a section too large for that, `correction$write_counts(path)`
 (`correction.write_counts(path)` in Python) writes the corrected counts to
 one Parquet file, row group by row group, without building a matrix: one
 row per nonzero count, cell after cell, with the positions of the cell and
-the gene (`cell_idx`, `gene_idx`, from 0), the count before the correction
-(`count`) and the corrected count (`corrected`); the gene names and cell
-ids are stored with the file. `celladmix_read_corrected_counts(path)` in R
-and `celladmix.read_corrected_counts(path)` in Python read it back as the
+the gene (`cell_idx`, `gene_idx`, from 0), the id of the cell (`cell_id`),
+the count before the correction (`count`) and the corrected count
+(`corrected`). A cell without counts has one row in which `gene_idx`,
+`count` and `corrected` are empty, so that the file lists every cell. The
+gene names are stored in the footer of the file (key `genes`, joined by
+the unit separator character), and the file holds any number of cells.
+`celladmix_read_corrected_counts(path)` in R and
+`celladmix.read_corrected_counts(path)` in Python read it back as the
 matrix `counts()` gives, and any Parquet reader reads it by row groups.
 
 ### A molecule-level correction

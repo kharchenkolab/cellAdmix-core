@@ -115,8 +115,8 @@ sample, named by sample, with the samples' own cell ids.
 
 A generative correction can also be written without a matrix in memory:
 `correction.write_counts(path)` / `correction$write_counts(path)` writes
-one Parquet file with a row per nonzero count (`cell_idx`, `gene_idx`,
-`count`, `corrected`) by row groups, read back by
+one Parquet file with a row per nonzero count (`cell_idx`, `cell_id`,
+`gene_idx`, `count`, `corrected`) by row groups, read back by
 `celladmix.read_corrected_counts(path)` /
 `celladmix_read_corrected_counts(path)`; see
 [generative.md](generative.md), "Reading the outputs".

@@ -2294,9 +2294,11 @@ CellAdmixGenerativeModel <- R6::R6Class(
       # Write the corrected counts to one Parquet file, row group by row
       # group, without building their matrix: one row per nonzero count,
       # cell after cell, with cell_idx and gene_idx (positions among the
-      # cells and genes, from 0), count (before the correction) and
-      # corrected; the gene names and cell ids are stored with the file.
-      # celladmix_read_corrected_counts() reads it back. Returns the path.
+      # cells and genes, from 0), cell_id, count (before the correction)
+      # and corrected; a cell without counts has one row with empty
+      # gene_idx, count and corrected. The gene names are stored in the
+      # footer of the file. celladmix_read_corrected_counts() reads it
+      # back. Returns the path.
       counts <- private$.counts
       in_core <- .celladmix_is_core_counts(counts)
       .Call("_cellAdmixCore_celladmix_write_corrected_counts", .celladmix_removal_ptr(private$.removal),
