@@ -1532,6 +1532,9 @@ CellAdmixCollectionAudit <- R6::R6Class(
           } else added <- NULL
           if (length(members) > 1 || !is.null(added) && nrow(added)) {
             for (s in members) {
+              # (the sample's first fit has given its decisions: it is released before the sample is fitted again)
+              models[[s]]$release()
+              models[s] <- list(NULL)
               models[[s]] <- self$audits[[s]]$fit_generative(decisions = set_decisions, owner_margin = fit_margin, ...)
             }
           }
@@ -1557,6 +1560,8 @@ CellAdmixCollectionAudit <- R6::R6Class(
             m
           })
           args$update_programs <- FALSE
+          models[[s]]$release()         # released before the sample is fitted with the shared programs
+          models[s] <- list(NULL)
           models[[s]] <- do.call(self$audits[[s]]$fit_generative,
             c(list(decisions = by_set[[set_of[[s]]]], owner_margin = fit_margin), args))
         }
@@ -1736,14 +1741,14 @@ CellAdmixCollectionGenerativeModel <- R6::R6Class(
       # of detect_responses() in every sample; further arguments go to
       # detect_responses().
       all_types <- sort(unique(unlist(lapply(self$models, function(m) {
-        tt <- m$type_totals(); colnames(tt$molecules)
+        colnames(m$type_totals(removed = FALSE)$molecules)
       }))))
-      genes <- sort(unique(unlist(lapply(self$models, function(m) rownames(m$type_totals()$molecules)))))
+      genes <- sort(unique(unlist(lapply(self$models, function(m) m$genes()))))
       targets <- if (is.null(targets)) all_types else as.character(targets)
       frames <- list()
       for (s in names(self$models)) {
         m <- self$models[[s]]
-        tt <- m$type_totals()
+        tt <- m$type_totals(removed = FALSE)
         cs <- m$cell_summary()
         n_cells <- table(cs$cell_type)
         pairs <- m$pairs

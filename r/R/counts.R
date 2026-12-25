@@ -281,6 +281,7 @@
 .celladmix_removal_ptr <- function(removal) {
   env <- removal$env
   if (.Call("_cellAdmixCore_celladmix_removal_valid", env$ptr, PACKAGE = "cellAdmixCore")) return(env$ptr)
+  if (isTRUE(env$released)) stop("the removal of this generative model was released (model$release())")
   if (is.null(env$kept)) {
     stop(paste0("the removal of this generative model was held in the core of the session that fitted it and ",
       "was not stored with the model; call model$for_saving() before saveRDS(), or fit the model again"))
@@ -313,6 +314,15 @@
 .celladmix_removal_with <- function(removal, removed) {
   .celladmix_removal(.Call("_cellAdmixCore_celladmix_removal_from_values", NULL, as.numeric(removed), NULL,
     .celladmix_removal_ptr(removal), PACKAGE = "cellAdmixCore"))
+}
+
+# Free the removal in the core at once (a model that will not be used
+# again); a copy kept in R by .celladmix_removal_keep() is dropped too.
+.celladmix_removal_release <- function(removal) {
+  .Call("_cellAdmixCore_celladmix_removal_release", removal$env$ptr, PACKAGE = "cellAdmixCore")
+  removal$env$kept <- NULL
+  removal$env$released <- TRUE
+  invisible(NULL)
 }
 
 # Copy the removal into R, so that saveRDS() stores it with the model.

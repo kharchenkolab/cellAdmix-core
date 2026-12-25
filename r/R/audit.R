@@ -1754,6 +1754,15 @@ CellAdmixGenerativeModel <- R6::R6Class(
       .celladmix_removal_values(private$.removal, retain_induced)
     },
 
+    release = function() {
+      # Free the model's removal in the core at once, for a model that will
+      # not be used again (R frees it otherwise when its collector next
+      # runs, without knowing its size). The collection's fit_generative()
+      # releases each sample's earlier fits this way.
+      .celladmix_removal_release(private$.removal)
+      invisible(NULL)
+    },
+
     for_saving = function() {
       # Copy the two removals into the R object, so that saveRDS() stores
       # them with the model: the removal is held in the core and does not
@@ -2203,18 +2212,23 @@ CellAdmixGenerativeModel <- R6::R6Class(
       out
     },
 
-    type_totals = function(retain_induced = TRUE) {
+    type_totals = function(retain_induced = TRUE, removed = TRUE) {
       # Per cell type (the audit's types) the molecules and the removed
       # molecules per gene: a list with `molecules` and `removed`, genes x
       # types matrices; the material of the collection's removed shares and
-      # divergence.
+      # divergence. The molecules are sums over the counts where the model
+      # holds them; the removed molecules are summed over the removal as a
+      # sparse matrix, built for the call. With removed = FALSE only the
+      # molecules are returned, and no matrix is built.
       ct <- private$.cell_types[self$cells()]
       types <- sort(unique(ct[!is.na(ct)]))
-      removed <- self$removal(retain_induced)
-      mol <- sapply(types, function(t) .celladmix_held_gene_sums(private$.counts, which(!is.na(ct) & ct == t)))
-      rem <- sapply(types, function(t) Matrix::rowSums(removed[, which(!is.na(ct) & ct == t), drop = FALSE]))
       dn <- list(self$genes(), types)
-      list(molecules = matrix(mol, nrow = length(self$genes()), dimnames = dn),
+      mol <- sapply(types, function(t) .celladmix_held_gene_sums(private$.counts, which(!is.na(ct) & ct == t)))
+      molecules <- matrix(mol, nrow = length(self$genes()), dimnames = dn)
+      if (!isTRUE(removed)) return(list(molecules = molecules))
+      removal <- self$removal(retain_induced)
+      rem <- sapply(types, function(t) Matrix::rowSums(removal[, which(!is.na(ct) & ct == t), drop = FALSE]))
+      list(molecules = molecules,
         removed = matrix(rem, nrow = length(self$genes()), dimnames = dn))
     },
 

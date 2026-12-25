@@ -6098,6 +6098,23 @@ extern "C" SEXP _cellAdmixCore_celladmix_read_corrected_counts(SEXP path_sexp) {
   return R_NilValue;
 }
 
+// Free the removal behind a pointer at once (the vectors it shares with
+// another removal stay with that one). R frees an external pointer only
+// when its collector runs, which does not see the size of the removal.
+extern "C" SEXP _cellAdmixCore_celladmix_removal_release(SEXP ptr_sexp) {
+  try {
+    if (TYPEOF(ptr_sexp) == EXTPTRSXP && R_ExternalPtrAddr(ptr_sexp) != nullptr) {
+      XPtr<celladmix::GenerativeRemoval> removal(ptr_sexp);
+      removal.release();
+    }
+  } catch (std::exception& ex) {
+    forward_exception_to_r(ex);
+  } catch (...) {
+    ::Rf_error("celladmix_removal_release: unknown C++ exception");
+  }
+  return R_NilValue;
+}
+
 // The sum of a removal over all entries in their order, accumulated in
 // extended precision and rounded once, as R's sum() does.
 extern "C" SEXP _cellAdmixCore_celladmix_removal_total(SEXP ptr_sexp, SEXP retain_sexp) {

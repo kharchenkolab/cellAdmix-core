@@ -1211,6 +1211,8 @@ class CellAdmixCollectionAudit:
                                                     ignore_index=True)
                 if len(members) > 1 or len(added):
                     for s in members:
+                        # (the sample's first fit has given its decisions: it is released before the sample is fitted again)
+                        models[s] = None
                         models[s] = fit_generative(self.audits[s], decisions=set_decisions, **kwargs)
             by_set[g] = set_decisions
             set_of.update({s: g for s in members})
@@ -1225,6 +1227,7 @@ class CellAdmixCollectionAudit:
                 genes = pd.Index(np.asarray(audit._genes).astype(str))
                 init = {t: P.reindex(columns=genes).fillna(0.0).to_numpy()
                         for t, P in shared[g].items() if t in set(audit._types)}
+                models[s] = None        # released before the sample is fitted with the shared programs
                 models[s] = fit_generative(audit, decisions=by_set[set_of[s]],
                                            **dict(kwargs, init=init, update_programs=False))
         if decisions is not None or decisions_over != "sample":
@@ -1440,7 +1443,7 @@ class CellAdmixCollectionGenerativeModel:
             types = m._cell_types.reindex(cells)
             counts = types.value_counts()
             pairs = m.pairs.set_index(["source", "target"])
-            tot_by_type = {t: float(np.asarray(m._matrix[:, np.flatnonzero((types == t).to_numpy())].sum())) for t in counts.index}
+            tot_by_type = {t: m._molecules_of(np.flatnonzero((types == t).to_numpy())) for t in counts.index}
             for t in targets:
                 n_cells = int(counts.get(t, 0))
                 if n_cells < min_cells:
@@ -1458,10 +1461,16 @@ class CellAdmixCollectionGenerativeModel:
                 det["pair_fitted"] = det["source"].map(lambda x: (x, t) in pairs.index)
                 det["removed_fraction"] = det["source"].map(
                     lambda x: float(pairs.loc[(x, t), "removed_molecules_expected"]) / max(tot_by_type.get(t, 1.0), 1.0) if (x, t) in pairs.index else 0.0)
-                present = set(zip(det["source"], det["gene"].astype(str)))
-                absent = [(x, g) for x in all_types if x != t for g in genes if (x, g) not in present]
-                if absent:
-                    missing.append(pd.DataFrame(dict(sample=s, target=t, source=[x for x, _ in absent], gene=[g for _, g in absent],
+                # the rows of the design the test did not give: every other type by every gene, less those present
+                others = [x for x in all_types if x != t]
+                grid = pd.MultiIndex.from_arrays([np.repeat(np.asarray(others, dtype=object), len(genes)),
+                                                  np.tile(np.asarray(genes, dtype=object), len(others))])
+                present = pd.MultiIndex.from_arrays([det["source"].to_numpy(dtype=object),
+                                                     det["gene"].astype(str).to_numpy(dtype=object)])
+                absent = grid[~grid.isin(present)]
+                if len(absent):
+                    missing.append(pd.DataFrame(dict(sample=s, target=t, source=absent.get_level_values(0).to_numpy(),
+                                                     gene=absent.get_level_values(1).to_numpy(),
                                                      reason="neighboring type absent")))
                 frames.append(det)
         out = pd.concat(frames + missing, ignore_index=True) if frames or missing else pd.DataFrame()
@@ -1528,14 +1537,15 @@ class CellAdmixCollectionGenerativeModel:
         of one sample's removal against another's."""
         frames = []
         for s, m in self.models.items():
-            matrix = m._matrix.tocsc()
-            removed = sp.csc_matrix((np.asarray(m._removed, dtype=float), matrix.indices, matrix.indptr), shape=matrix.shape)
+            # the molecules from sums over the counts where the model holds them; the removed molecules summed over
+            # the removal as a sparse matrix, built for the call
+            removed = m._removal_matrix()
             genes = pd.Index(np.asarray(m._genes).astype(str))
             cells = pd.Index(np.asarray(m._cells).astype(str))
             types = m._cell_types.reindex(cells)
             for t in sorted(set(types.dropna()) - {"None"}):
                 cols = np.flatnonzero((types == t).to_numpy())
-                tot = np.asarray(matrix[:, cols].sum(axis=1)).ravel()
+                tot = m._gene_sums(cols)
                 rem = np.asarray(removed[:, cols].sum(axis=1)).ravel()
                 keep = tot >= min_molecules
                 frames.append(pd.DataFrame({"cell_type": t, "gene": genes[keep], f"molecules_{s}": tot[keep],
@@ -1564,14 +1574,13 @@ class CellAdmixCollectionGenerativeModel:
         names = list(self.models)
         profiles = {}
         for s, m in self.models.items():
-            matrix = m._matrix.tocsc()
-            removed = sp.csc_matrix((np.asarray(m._removed, dtype=float), matrix.indices, matrix.indptr), shape=matrix.shape)
+            removed = m._removal_matrix()
             genes = pd.Index(np.asarray(m._genes).astype(str))
             cells = pd.Index(np.asarray(m._cells).astype(str))
             types = m._cell_types.reindex(cells)
             for t in sorted(set(types.dropna()) - {"None"}):
                 cols = np.flatnonzero((types == t).to_numpy())
-                before = pd.Series(np.asarray(matrix[:, cols].sum(axis=1)).ravel(), index=genes)
+                before = pd.Series(m._gene_sums(cols), index=genes)
                 after = before - pd.Series(np.asarray(removed[:, cols].sum(axis=1)).ravel(), index=genes)
                 profiles[(s, t)] = (before, after)
         tv = lambda p, q: 0.5 * float(np.abs(p / max(p.sum(), 1e-12) - q / max(q.sum(), 1e-12)).sum())

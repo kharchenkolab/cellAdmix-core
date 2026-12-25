@@ -1,9 +1,11 @@
-"""The generative model on several samples: the comparison of its samples'
-removals.
+"""The generative model on several samples: what the collection holds and
+the comparison of its samples' removals.
 
 Two samples whose gene lists differ (one expresses a gene the other
-lacks) are fitted alike, and the tables that compare their removals count
-a gene a sample lacks as absent there."""
+lacks) are fitted alike; the tables that compare their removals count a
+gene a sample lacks as absent there; and neither the fits of the
+collection nor those tables leave a sparse matrix of the counts with the
+samples' audits."""
 
 import sys
 import tempfile
@@ -59,6 +61,26 @@ class GenerativeCollectionTests(unittest.TestCase):
         # the gene only one sample holds moves the distance between the two profiles of B
         b = div.set_index("cell_type").loc["B"]
         self.assertGreater(float(b["tv_before"]), 0.0)
+
+    def test_the_fits_and_tables_of_the_collection_leave_no_count_matrix(self):
+        self.model.pairs()
+        self.model.induced()
+        self.model.cell_summary()
+        self.model.decision_support()
+        self.model.removed_shares(min_molecules=10)
+        self.model.divergence(min_molecules=10)
+        correction = self.model.correct()
+        correction.cell_summary()
+        correction.summary()
+        for s, audit in self.audits.audits.items():
+            self.assertIsNone(audit._counts._matrix, s)
+        # the pooled decisions and the shared programs name every sample's genes
+        self.assertIsNotNone(self.model.decisions)
+        self.assertGreater(len(self.model.shared_programs), 0)
+        report = self.audits.evaluate(correction, warn_uncovered=False)
+        self.assertEqual(sorted(report.summary()["sample"]), ["s1", "s2"])
+        for s, audit in self.audits.audits.items():
+            self.assertIsNone(audit._counts._matrix, s)
 
 
 if __name__ == "__main__":

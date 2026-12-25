@@ -1,5 +1,5 @@
-# The generative model on several samples: the comparison of its samples'
-# removals.
+# The generative model on several samples: what the collection holds and the
+# comparison of its samples' removals.
 
 generative_collection_model <- function() {
   # the first sample's B cells next to A express r0, a gene the second sample does not hold
@@ -30,4 +30,24 @@ test_that("the removals of samples with different gene lists are compared, a gen
   expect_true(all(is.finite(div$tv_before)) && all(is.finite(div$tv_after)) && all(is.finite(div$share_difference)))
   expect_true(all(div$genes > 0))
   expect_gt(div$tv_before[div$cell_type == "B"], 0)
+})
+
+test_that("the fits and tables of the collection leave no count matrix with the samples' audits", {
+  fitted <- generative_collection_model()
+  model <- fitted$model
+  invisible(model$pairs()); invisible(model$induced()); invisible(model$cell_summary())
+  invisible(model$decision_support()); invisible(model$removed_shares(min_molecules = 10))
+  invisible(model$divergence(min_molecules = 10))
+  correction <- model$correct()
+  invisible(correction$cell_summary()); invisible(correction$summary())
+  held <- lapply(fitted$audits$audits, function(a) a$.__enclos_env__$private$.counts)
+  for (s in names(held)) expect_null(held[[s]]$env$matrix, info = s)
+  expect_gt(length(model$shared_programs), 0)
+  report <- suppressWarnings(fitted$audits$evaluate(correction, warn_uncovered = FALSE))
+  expect_setequal(report$summary()$sample, c("s1", "s2"))
+  for (s in names(held)) expect_null(held[[s]]$env$matrix, info = s)
+  # a model that has been released says so when its removal is asked for
+  first <- model$models$s1
+  first$release()
+  expect_error(first$removed(), "released")
 })

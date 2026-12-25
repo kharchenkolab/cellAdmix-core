@@ -551,7 +551,8 @@ samples' corrections diverge, for pooled and for independent fits alike:
   difference of the removed share per gene, weighted by the gene's
   molecules; the correlation of the removed share across genes; the genes
   removed in one sample only; and the distance between the two samples'
-  profiles of the type before and after the correction. The correction of
+  profiles of the type before and after the correction (a gene that one
+  of the two samples lacks counts as absent there). The correction of
   replicates should not increase that distance.
 - `decision_agreement()`: per kind of decision, the number the samples'
   own fits made alike and the number made in some samples only.
@@ -573,6 +574,18 @@ pair of samples. In a cohort, a label that does not match its counterparts
 in another patient need not stop the fit, since decisions are pooled only
 within a group, but its influences should not be compared between patients
 as those of one population.
+
+The collection holds what each sample's model holds
+([generative.md](generative.md), "Memory and run size"): the sample's
+counts in the core, with its audit, and its two removals, 24 bytes per
+nonzero cell-gene entry together, summed over the samples, and the
+working set of the one sample being fitted. A sample is fitted up to three
+times (on its own, with the pooled decisions, with the shared programs);
+its earlier fit is released before the next one starts, so that only the
+final models remain. The tables above take the molecules per type and gene
+from sums over the counts in the core and build no count matrix;
+`removed_shares()` and `divergence()` build each sample's removal as a
+sparse matrix for the time of the call.
 
 The decisions are also a plain object. Every fitted model carries the
 ones it used (`model$decisions`, `model.decisions`).

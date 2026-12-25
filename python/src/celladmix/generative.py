@@ -431,6 +431,12 @@ class GenerativeModel:
             return np.asarray(self._audit._totals, dtype=float)[np.asarray(cols)]
         return np.asarray(self._matrix[:, cols].sum(axis=0)).ravel()
 
+    def _molecules_of(self, cols):
+        """All molecules of the cells ``cols`` (positions)."""
+        if self._held_in_core():
+            return float(np.asarray(self._audit._totals, dtype=float)[np.asarray(cols)].sum())
+        return float(np.asarray(self._matrix[:, cols].sum()))
+
     def _total_molecules(self):
         if self._held_in_core():
             return float(np.asarray(self._audit._totals, dtype=float).sum())
