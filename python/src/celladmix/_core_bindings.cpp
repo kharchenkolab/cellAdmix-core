@@ -43,6 +43,36 @@ std::vector<T> array_to_vector(const py::array_t<T, py::array::c_style | py::arr
   return std::vector<T>(a.data(), a.data() + a.size());
 }
 
+// Positions of cells or genes among the n of counts held in the core, given
+// from Python as an array of integers of any width. A boolean mask is not
+// taken (it would be read as the positions 0 and 1), nor an array of
+// another kind unless it is empty; each position is checked against n
+// before it is narrowed to int.
+std::vector<int> positions_from_array(const py::array& given, std::size_t n, const char* what) {
+  if (given.size() == 0) return {};
+  const char kind = given.dtype().kind();
+  if (kind == 'b') {
+    throw std::runtime_error(
+        std::string(what) + " are given as positions; a boolean mask is not taken (use numpy.flatnonzero)");
+  }
+  if (kind != 'i' && kind != 'u') {
+    throw std::runtime_error(std::string(what) + " are given as an array of whole-number positions");
+  }
+  const auto wide = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>::ensure(given);
+  if (!wide) throw std::runtime_error(std::string(what) + " could not be read as 64-bit positions");
+  std::vector<int> out(static_cast<std::size_t>(wide.size()));
+  const std::int64_t* values = wide.data();
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    if (values[i] < 0 || static_cast<std::uint64_t>(values[i]) >= n) {
+      throw std::runtime_error(
+          std::string(what) + ": position " + std::to_string(values[i]) + " is outside the " + std::to_string(n) +
+          " the counts hold");
+    }
+    out[i] = static_cast<int>(values[i]);
+  }
+  return out;
+}
+
 // The row (or column) pointer of a sparse matrix handed in from Python.
 // The steps that take such a matrix index its entries with int. The pointer
 // is received in 64 bits (scipy uses 64-bit positions for a matrix of more
@@ -1866,10 +1896,8 @@ PYBIND11_MODULE(_core, m) {
           py::arg("num_threads") = 1)
       .def(
           "gene_sums",
-          [](const celladmix::CellGeneCounts& c,
-             const py::array_t<int, py::array::c_style | py::array::forcecast>& cells,
-             int num_threads) {
-            const auto cell_list = array_to_vector<int>(cells);
+          [](const celladmix::CellGeneCounts& c, const py::array& cells, int num_threads) {
+            const auto cell_list = positions_from_array(cells, c.n_cells(), "cells");
             std::vector<double> out;
             {
               py::gil_scoped_release release;
@@ -1881,12 +1909,9 @@ PYBIND11_MODULE(_core, m) {
           py::arg("num_threads") = 1)
       .def(
           "set_sums",
-          [](const celladmix::CellGeneCounts& c,
-             const py::array_t<int, py::array::c_style | py::array::forcecast>& genes,
-             const py::array_t<int, py::array::c_style | py::array::forcecast>& cells,
-             int num_threads) {
-            const auto gene_list = array_to_vector<int>(genes);
-            const auto cell_list = array_to_vector<int>(cells);
+          [](const celladmix::CellGeneCounts& c, const py::array& genes, const py::array& cells, int num_threads) {
+            const auto gene_list = positions_from_array(genes, c.n_genes(), "genes");
+            const auto cell_list = positions_from_array(cells, c.n_cells(), "cells");
             std::vector<double> out;
             {
               py::gil_scoped_release release;
@@ -1936,6 +1961,37 @@ PYBIND11_MODULE(_core, m) {
         return out;
       },
       py::arg("store_dir"));
+
+  m.def(
+      "matrix_cell_gene_counts",
+      [](const SparsePointerArray& indptr,
+         const py::array_t<int, py::array::c_style | py::array::forcecast>& indices,
+         const py::array_t<double, py::array::c_style | py::array::forcecast>& values,
+         const std::vector<std::string>& genes,
+         const std::vector<std::string>& cells) {
+        // Counts held in the core made from a sparse matrix of genes by
+        // cells compressed by cell (column pointer, gene indices, values)
+        // of whole counts.
+        celladmix::CellCountMatrix matrix;
+        matrix.genes = genes;
+        matrix.cells.cell_ids = cells;
+        matrix.cells.centroid_x.assign(cells.size(), 0.0);
+        matrix.cells.centroid_y.assign(cells.size(), 0.0);
+        matrix.indptr = array_to_vector<std::int64_t>(indptr);
+        matrix.indices = array_to_vector<int>(indices);
+        matrix.values = array_to_vector<double>(values);
+        if (matrix.indptr.size() != cells.size() + 1 || matrix.indices.size() != matrix.values.size() ||
+            matrix.indptr.front() != 0 || matrix.indptr.back() != static_cast<std::int64_t>(matrix.values.size()) ||
+            !std::is_sorted(matrix.indptr.begin(), matrix.indptr.end())) {
+          throw std::runtime_error("the sparse matrix of counts is not consistent with its cells");
+        }
+        return std::make_shared<celladmix::CellGeneCounts>(celladmix::to_cell_gene_counts(matrix));
+      },
+      py::arg("indptr"),
+      py::arg("indices"),
+      py::arg("values"),
+      py::arg("genes"),
+      py::arg("cells"));
 
   m.def(
       "cluster_store_counts",

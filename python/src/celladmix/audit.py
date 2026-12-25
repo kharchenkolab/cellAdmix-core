@@ -94,15 +94,21 @@ class _CoreCounts:
         self.cells = pd.Index([str(c) for c in handle.cells()])
         self._matrix = None
 
+    def build_matrix(self):
+        """The counts as a new sparse matrix (genes x cells), not kept."""
+        from scipy import sparse
+
+        if self._matrix is not None:
+            return self._matrix
+        raw = self.handle.to_arrays()
+        return sparse.csc_matrix(
+            (raw["data"], raw["indices"], raw["indptr"]),
+            shape=(len(self.genes), len(self.cells)))
+
     @property
     def matrix(self):
         if self._matrix is None:
-            from scipy import sparse
-
-            raw = self.handle.to_arrays()
-            self._matrix = sparse.csc_matrix(
-                (raw["data"], raw["indices"], raw["indptr"]),
-                shape=(len(self.genes), len(self.cells)))
+            self._matrix = self.build_matrix()
         return self._matrix
 
     def totals(self):
@@ -114,15 +120,19 @@ class _CoreCounts:
     def release_rows(self):
         pass
 
+    # Cells and genes are given to the sums as arrays of positions of any
+    # integer width; the core refuses a boolean mask and a position outside
+    # the counts.
     def gene_sums(self, cols):
-        return self.handle.gene_sums(np.asarray(cols, dtype=np.int32), self.num_threads)
+        return self.handle.gene_sums(np.asarray(cols), self.num_threads)
 
     def gene_block_sums(self, genes, cols):
+        # (the sums of all genes come from the same pass over the entries
+        # of the cells as the sums of a few would)
         return self.gene_sums(cols)[np.asarray(genes, dtype=int)]
 
     def set_sums(self, genes, cols):
-        return self.handle.set_sums(np.asarray(genes, dtype=np.int32),
-                                    np.asarray(cols, dtype=np.int32), self.num_threads)
+        return self.handle.set_sums(np.asarray(genes), np.asarray(cols), self.num_threads)
 
     set_sums_by_column = set_sums
 
@@ -739,12 +749,25 @@ class CellAdmixAudit:
 
     def __getstate__(self):
         # A stored audit carries its counts as a matrix: the counts held in
-        # the core belong to the process.
+        # the core belong to the process. The matrix is built for the stored
+        # state only; the audit itself keeps holding its counts in the core.
         state = dict(self.__dict__)
         counts = state.get("_counts")
         if isinstance(counts, _CoreCounts):
-            state["_counts"] = _MatrixCounts(counts.matrix, counts.genes, counts.cells)
+            stored = _MatrixCounts(counts.build_matrix(), counts.genes, counts.cells)
+            stored._given = None
+            state["_counts"] = stored
         return state
+
+    def __setstate__(self, state):
+        # An audit stored before its counts were held apart from it carries
+        # the matrix itself (``_matrix``), which is wrapped here.
+        state = dict(state)
+        if "_counts" not in state and "_matrix" in state:
+            stored = _MatrixCounts(state.pop("_matrix"), state["_genes"], state["_cells"])
+            stored._given = None
+            state["_counts"] = stored
+        self.__dict__.update(state)
 
     def _counts_after(self, correction):
         """The counts after ``correction`` in the audit's gene and cell
