@@ -39,6 +39,7 @@
 #include "celladmix/graph.hpp"
 #include "celladmix/ncv.hpp"
 #include "celladmix/nmf_kl.hpp"
+#include "celladmix/parallel.hpp"
 #include "celladmix/pipeline_common.hpp"
 #include "celladmix/cell_gene_counts.hpp"
 #include "celladmix/run_stream.hpp"
@@ -2205,51 +2206,80 @@ std::unique_ptr<parquet::arrow::FileReader> open_parquet_file_reader(
   return arrow_unwrap(builder.Build(), "Build parquet reader");
 }
 
-// Sequential reader of one integer column, read in the requested counts.
-class IntColumnStream {
+// Reader of ranges of rows of one integer column, for a thread of its own.
+// The row group read last is kept: consecutive ranges often fall into it.
+class IntColumnRangeReader {
  public:
-  IntColumnStream(const std::string& path, const std::string& column) {
-    reader_ = open_parquet_file_reader(path);
-    std::shared_ptr<arrow::Schema> schema;
-    arrow_check(reader_->GetSchema(&schema), "Get parquet column schema");
-    std::vector<int> row_groups(static_cast<std::size_t>(reader_->num_row_groups()));
-    std::iota(row_groups.begin(), row_groups.end(), 0);
-    num_rows_ = reader_->parquet_reader()->metadata()->num_rows();
-    batches_ = arrow_unwrap(
-        reader_->GetRecordBatchReader(row_groups, {find_column_index(schema, column)}),
-        "Get parquet column batch reader");
+  // The description of the file, read once and shared by the readers of the
+  // threads.
+  struct File {
+    std::string path;
+    int column = 0;
+    std::shared_ptr<parquet::FileMetaData> metadata;
+    std::vector<std::int64_t> start;   // first row of each row group, and the number of rows
+
+    File(const std::string& file_path, const std::string& column_name) : path(file_path) {
+      auto reader = open_parquet_file_reader(path);
+      std::shared_ptr<arrow::Schema> schema;
+      arrow_check(reader->GetSchema(&schema), "Get parquet column schema");
+      column = find_column_index(schema, column_name);
+      metadata = reader->parquet_reader()->metadata();
+      std::int64_t offset = 0;
+      for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+        start.push_back(offset);
+        offset += metadata->RowGroup(rg)->num_rows();
+      }
+      start.push_back(offset);
+    }
+    std::int64_t num_rows() const { return start.back(); }
+  };
+
+  explicit IntColumnRangeReader(const File& file)
+      : file_(&file), reader_(open_parquet_file_reader(file.path, file.metadata)) {
+    reader_->set_use_threads(false);
   }
 
-  std::int64_t num_rows() const { return num_rows_; }
-
-  // Append the next n values to out (out is cleared first).
-  void read(std::int64_t n, std::vector<int>& out) {
+  // Rows [first, first + n) of the column (out is cleared first).
+  void read(std::int64_t first, std::int64_t n, std::vector<int>& out) {
     out.clear();
     out.reserve(static_cast<std::size_t>(n));
-    while (static_cast<std::int64_t>(out.size()) < n) {
-      if (!current_ || position_ >= current_->num_rows()) {
-        arrow_check(batches_->ReadNext(&current_), "Read parquet column batch");
-        position_ = 0;
-        if (!current_) {
-          throw std::runtime_error("parquet column ended before the molecules");
+    if (first < 0 || first + n > file_->num_rows()) {
+      throw std::runtime_error("parquet column ended before the molecules");
+    }
+    const auto& start = file_->start;
+    std::int64_t row = first;
+    const std::int64_t end = first + n;
+    int group = static_cast<int>(std::upper_bound(start.begin(), start.end() - 1, row) - start.begin()) - 1;
+    for (; row < end; ++group) {
+      const std::int64_t group_start = start[static_cast<std::size_t>(group)];
+      const std::int64_t group_end = start[static_cast<std::size_t>(group) + 1];
+      if (group_end <= row) continue;
+      if (cached_group_ != group) {
+        cached_.clear();
+        cached_.reserve(static_cast<std::size_t>(group_end - group_start));
+        auto batches = arrow_unwrap(
+            reader_->GetRecordBatchReader({group}, {file_->column}), "Get parquet column batch reader");
+        std::shared_ptr<arrow::RecordBatch> batch;
+        while (true) {
+          arrow_check(batches->ReadNext(&batch), "Read parquet column batch");
+          if (!batch) break;
+          NumericArrayView view(batch->column(0));
+          for (std::int64_t i = 0; i < batch->num_rows(); ++i) cached_.push_back(view.int_value(i));
         }
+        cached_group_ = group;
       }
-      NumericArrayView view(current_->column(0));
-      const std::int64_t take = std::min<std::int64_t>(
-          n - static_cast<std::int64_t>(out.size()), current_->num_rows() - position_);
-      for (std::int64_t i = 0; i < take; ++i) {
-        out.push_back(view.int_value(position_ + i));
-      }
-      position_ += take;
+      const std::int64_t take = std::min(end, group_end) - row;
+      const auto from = cached_.begin() + static_cast<std::ptrdiff_t>(row - group_start);
+      out.insert(out.end(), from, from + static_cast<std::ptrdiff_t>(take));
+      row += take;
     }
   }
 
  private:
+  const File* file_;
   std::unique_ptr<parquet::arrow::FileReader> reader_;
-  std::shared_ptr<arrow::RecordBatchReader> batches_;
-  std::shared_ptr<arrow::RecordBatch> current_;
-  std::int64_t position_ = 0;
-  std::int64_t num_rows_ = 0;
+  int cached_group_ = -1;
+  std::vector<int> cached_;
 };
 
 // The rules of one ensemble member as a lookup by (factor label, cell-type code).
@@ -2757,17 +2787,27 @@ RunCorrectionResult correct_run(
   // Ensemble member labels are aligned row for row with molecules.parquet;
   // they are matched by obs id, which equals the row match when obs ids are
   // unique (checked below).
-  std::vector<std::unique_ptr<IntColumnStream>> member_streams(members.size());
+  std::vector<std::unique_ptr<IntColumnRangeReader::File>> member_files(members.size());
   bool any_member_labels = false;
   for (std::size_t j = 0; j < members.size(); ++j) {
     if (members[j].member < 0) continue;
-    member_streams[j] = std::make_unique<IntColumnStream>(
+    member_files[j] = std::make_unique<IntColumnRangeReader::File>(
         ensemble_labels_parquet_path(run_path_or_dir, members[j].member), "label");
-    if (member_streams[j]->num_rows() != n_rows) {
+    if (member_files[j]->num_rows() != n_rows) {
       throw std::runtime_error("ensemble member labels do not match molecules.parquet row count");
     }
     any_member_labels = true;
   }
+  // The molecules are read row group by row group on the threads, each with
+  // readers of its own; what depends on the order of the molecules is done
+  // by this thread, which takes the row groups in their order.
+  const int threads = std::max(1, std::min(options.num_threads, std::max(n_row_groups, 1)));
+  const auto molecules_metadata = metadata;
+  auto open_molecules = [&]() {
+    auto own = open_parquet_file_reader(manifest.paths.molecules_parquet, molecules_metadata);
+    own->set_use_threads(threads == 1);
+    return own;
+  };
 
   // Per-cell accumulators.
   CorrectionCellCounts counts;
@@ -2837,7 +2877,7 @@ RunCorrectionResult correct_run(
 
   BitVector keep(n_rows_u);
   auto layout_row = [&](int rg, std::uint64_t row, bool kept, int cell, int label,
-                        int parent_crop, double x, double y, double z) {
+                        int parent_crop, int tx, int ty, int tz) {
     const std::size_t c = counts.canonical[static_cast<std::size_t>(cell)];
     counts.before[c] += 1;
     if (fallback_types != nullptr && counts.summary_type[c].empty()) {
@@ -2850,7 +2890,7 @@ RunCorrectionResult correct_run(
     ++n_kept;
     counts.max_kept_label = std::max(counts.max_kept_label, label);
     if (label >= 0) counts.add_factor(c, label);
-    const TileKey key = tile_key(crop, x, y, z);
+    const TileKey key{crop, tx, ty, tz};
     auto& has = rg_has_kept[static_cast<std::size_t>(rg)];
     auto& kmin = rg_key_min[static_cast<std::size_t>(rg)];
     auto& kmax = rg_key_max[static_cast<std::size_t>(rg)];
@@ -2904,80 +2944,148 @@ RunCorrectionResult correct_run(
     }
     const int obs_col = static_cast<int>(projected.size());
     if (any_member_labels) projected.push_back(find_column_index(schema, "obs_id"));
-    std::vector<std::vector<int>> member_labels(members.size());
-    for (int rg = 0; rg < n_row_groups; ++rg) {
-      auto batches = arrow_unwrap(
-          reader->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
-      std::uint64_t row = static_cast<std::uint64_t>(row_group_start[static_cast<std::size_t>(rg)]);
-      std::shared_ptr<arrow::RecordBatch> batch;
-      while (true) {
-        arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
-        if (!batch) break;
-        const std::int64_t n = batch->num_rows();
-        NumericArrayView cell_view(batch->column(0));
-        NumericArrayView gene_view(batch->column(1));
-        NumericArrayView label_view(batch->column(2));
-        std::shared_ptr<arrow::Array> crop_array, x_array, y_array, z_array, obs_array;
-        if (!limited) {
-          crop_array = batch->column(3);
-          x_array = batch->column(4);
-          y_array = batch->column(5);
-          z_array = batch->column(6);
-        }
-        if (any_member_labels) obs_array = batch->column(obs_col);
-        NumericArrayView crop_view(crop_array);
-        NumericArrayView x_view(x_array);
-        NumericArrayView y_view(y_array);
-        NumericArrayView z_view(z_array);
-        NumericArrayView obs_view(obs_array);
-        for (std::size_t j = 0; j < members.size(); ++j) {
-          if (member_streams[j]) member_streams[j]->read(n, member_labels[j]);
-        }
-        for (std::int64_t i = 0; i < n; ++i, ++row) {
-          const int gene = gene_view.int_value(i);
-          const int cell = cell_view.int_value(i);
-          if (gene < 0 || gene >= static_cast<int>(n_genes)) {
-            throw std::runtime_error("gene_idx out of range in molecules.parquet");
-          }
-          if (cell < 0 || cell >= static_cast<int>(n_cells)) {
-            throw std::runtime_error("cell_idx out of range in molecules.parquet");
-          }
-          if (any_member_labels) {
-            const auto obs = static_cast<std::int64_t>(obs_view.value(i));
-            if (obs < 0) throw std::runtime_error("negative obs id in molecules.parquet");
-            const auto word = static_cast<std::size_t>(obs / 64);
-            if (word >= seen_obs.size()) seen_obs.resize(std::max(word + 1, seen_obs.size() * 2), 0ULL);
-            const std::uint64_t bit = 1ULL << (obs % 64);
-            if (seen_obs[word] & bit) {
-              throw std::runtime_error(
-                  "obs id repeated in molecules.parquet; ensemble member labels cannot be matched");
+    // What a row group gives for each of its rows.
+    struct VotedGroup {
+      std::vector<int> cell;
+      std::vector<int> gene;
+      std::vector<int> label;
+      std::vector<int> votes;
+      std::vector<int> parent_crop;   // with the tiles, when the layout is collected in this pass
+      std::vector<int> tx;
+      std::vector<int> ty;
+      std::vector<int> tz;
+      std::vector<std::int64_t> obs;  // when members are matched
+    };
+    struct VoteReaders {
+      std::unique_ptr<parquet::arrow::FileReader> molecules;
+      std::vector<std::unique_ptr<IntColumnRangeReader>> members;
+      std::vector<std::vector<int>> member_labels;
+    };
+    std::vector<VoteReaders> vote_readers(static_cast<std::size_t>(threads));
+    ordered_parallel<VotedGroup>(
+        n_row_groups, threads,
+        [&](int worker, int rg) {
+          auto& own = vote_readers[static_cast<std::size_t>(worker)];
+          if (!own.molecules) {
+            own.molecules = open_molecules();
+            own.members.resize(members.size());
+            own.member_labels.resize(members.size());
+            for (std::size_t j = 0; j < members.size(); ++j) {
+              if (member_files[j]) own.members[j] = std::make_unique<IntColumnRangeReader>(*member_files[j]);
             }
-            seen_obs[word] |= bit;
           }
-          const int label = label_view.int_value(i);
-          const int code = cell_type_code[static_cast<std::size_t>(cell)];
-          int votes = 0;
+          const std::int64_t first_row = row_group_start[static_cast<std::size_t>(rg)];
+          const std::int64_t group_rows = row_group_start[static_cast<std::size_t>(rg) + 1] - first_row;
           for (std::size_t j = 0; j < members.size(); ++j) {
-            const int member_label = member_streams[j] ? member_labels[j][static_cast<std::size_t>(i)] : label;
-            if (members[j].removes(member_label, code)) ++votes;
+            if (own.members[j]) own.members[j]->read(first_row, group_rows, own.member_labels[j]);
           }
-          if (votes > 0) result.vote_histogram[static_cast<std::size_t>(votes - 1)] += 1;
-          const bool kept = votes < min_votes;
-          if (kept) {
-            keep.set(row);
-          } else if (limited) {
-            removed.index.push_back(row);
-            removed.votes.push_back(votes);
-            removed_cell.push_back(cell);
-            removed_gene.push_back(gene);
-          }
+          VotedGroup group;
+          const auto rows = static_cast<std::size_t>(group_rows);
+          group.cell.reserve(rows);
+          group.label.reserve(rows);
+          group.votes.reserve(rows);
+          if (limited) group.gene.reserve(rows);
           if (!limited) {
-            layout_row(rg, row, kept, cell, label, crop_view.int_value(i),
-                       x_view.value(i), y_view.value(i), z_view.value(i));
+            group.parent_crop.reserve(rows);
+            group.tx.reserve(rows);
+            group.ty.reserve(rows);
+            group.tz.reserve(rows);
           }
-        }
-      }
-    }
+          if (any_member_labels) group.obs.reserve(rows);
+          auto batches = arrow_unwrap(
+              own.molecules->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
+          std::shared_ptr<arrow::RecordBatch> batch;
+          std::size_t in_group = 0;
+          while (true) {
+            arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
+            if (!batch) break;
+            const std::int64_t n = batch->num_rows();
+            NumericArrayView cell_view(batch->column(0));
+            NumericArrayView gene_view(batch->column(1));
+            NumericArrayView label_view(batch->column(2));
+            std::shared_ptr<arrow::Array> crop_array, x_array, y_array, z_array, obs_array;
+            if (!limited) {
+              crop_array = batch->column(3);
+              x_array = batch->column(4);
+              y_array = batch->column(5);
+              z_array = batch->column(6);
+            }
+            if (any_member_labels) obs_array = batch->column(obs_col);
+            NumericArrayView crop_view(crop_array);
+            NumericArrayView x_view(x_array);
+            NumericArrayView y_view(y_array);
+            NumericArrayView z_view(z_array);
+            NumericArrayView obs_view(obs_array);
+            for (std::int64_t i = 0; i < n; ++i, ++in_group) {
+              const int gene = gene_view.int_value(i);
+              const int cell = cell_view.int_value(i);
+              if (gene < 0 || gene >= static_cast<int>(n_genes)) {
+                throw std::runtime_error("gene_idx out of range in molecules.parquet");
+              }
+              if (cell < 0 || cell >= static_cast<int>(n_cells)) {
+                throw std::runtime_error("cell_idx out of range in molecules.parquet");
+              }
+              if (any_member_labels) {
+                const auto obs = static_cast<std::int64_t>(obs_view.value(i));
+                if (obs < 0) throw std::runtime_error("negative obs id in molecules.parquet");
+                group.obs.push_back(obs);
+              }
+              const int label = label_view.int_value(i);
+              const int code = cell_type_code[static_cast<std::size_t>(cell)];
+              int votes = 0;
+              for (std::size_t j = 0; j < members.size(); ++j) {
+                const int member_label = own.members[j] ? own.member_labels[j][in_group] : label;
+                if (members[j].removes(member_label, code)) ++votes;
+              }
+              group.cell.push_back(cell);
+              group.label.push_back(label);
+              group.votes.push_back(votes);
+              if (limited) group.gene.push_back(gene);
+              if (!limited) {
+                group.parent_crop.push_back(crop_view.int_value(i));
+                group.tx.push_back(tile_index(x_view.value(i), tile_size));
+                group.ty.push_back(tile_index(y_view.value(i), tile_size));
+                group.tz.push_back(tile_index(z_view.value(i), tile_size));
+              }
+            }
+          }
+          if (in_group != rows) {
+            throw std::runtime_error("a row group of molecules.parquet delivered another number of rows than it holds");
+          }
+          return group;
+        },
+        [&](int rg, VotedGroup& group) {
+          std::uint64_t row = static_cast<std::uint64_t>(row_group_start[static_cast<std::size_t>(rg)]);
+          const std::size_t rows = group.cell.size();
+          for (std::size_t i = 0; i < rows; ++i, ++row) {
+            if (any_member_labels) {
+              const std::int64_t obs = group.obs[i];
+              const auto word = static_cast<std::size_t>(obs / 64);
+              if (word >= seen_obs.size()) seen_obs.resize(std::max(word + 1, seen_obs.size() * 2), 0ULL);
+              const std::uint64_t bit = 1ULL << (obs % 64);
+              if (seen_obs[word] & bit) {
+                throw std::runtime_error(
+                    "obs id repeated in molecules.parquet; ensemble member labels cannot be matched");
+              }
+              seen_obs[word] |= bit;
+            }
+            const int votes = group.votes[i];
+            if (votes > 0) result.vote_histogram[static_cast<std::size_t>(votes - 1)] += 1;
+            const bool kept = votes < min_votes;
+            if (kept) {
+              keep.set(row);
+            } else if (limited) {
+              removed.index.push_back(row);
+              removed.votes.push_back(votes);
+              removed_cell.push_back(group.cell[i]);
+              removed_gene.push_back(group.gene[i]);
+            }
+            if (!limited) {
+              layout_row(rg, row, kept, group.cell[i], group.label[i], group.parent_crop[i],
+                         group.tx[i], group.ty[i], group.tz[i]);
+            }
+          }
+        });
   }
   seen_obs.clear();
   seen_obs.shrink_to_fit();
@@ -3034,7 +3142,8 @@ RunCorrectionResult correct_run(
         NumericArrayView z_view(batch->column(5));
         for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
           layout_row(rg, row, keep.test(row), cell_view.int_value(i), label_view.int_value(i),
-                     crop_view.int_value(i), x_view.value(i), y_view.value(i), z_view.value(i));
+                     crop_view.int_value(i), tile_index(x_view.value(i), tile_size),
+                     tile_index(y_view.value(i), tile_size), tile_index(z_view.value(i), tile_size));
         }
       }
     }
@@ -3076,63 +3185,102 @@ RunCorrectionResult correct_run(
     if (has_nucleus_distance) projected.push_back(find_column_index(schema, "nucleus_distance"));
     if (has_tx_id) projected.push_back(find_column_index(schema, "transcript_id"));
 
-    // Visit the kept rows of the row groups whose key range meets [lo, hi].
+    // The kept rows of a row group with their columns, as the row group's
+    // thread reads them.
+    struct KeptRows {
+      std::vector<std::int64_t> row;
+      std::vector<TileKey> key;
+      std::vector<int> gene, cell, label, overlaps;
+      std::vector<double> x, y, z, margin, qv, distance;
+      std::vector<std::string> transcript_id;
+    };
+    std::vector<std::unique_ptr<parquet::arrow::FileReader>> kept_readers(static_cast<std::size_t>(threads));
+    // Every crop of the parent was given its index when the rows were laid
+    // out, so the threads only look it up.
+    const auto crop_of_parent = [&](int parent_crop) { return new_crop_of_parent.at(parent_crop); };
+
+    // Visit the kept rows of the row groups whose key range meets [lo, hi],
+    // in the order of the rows. The row groups are read on the threads.
     auto for_each_kept_row = [&](const TileKey* lo, const TileKey* hi, auto&& visit) {
+      std::vector<int> wanted;
       for (int rg = 0; rg < n_row_groups; ++rg) {
         if (!rg_has_kept[static_cast<std::size_t>(rg)]) continue;
         if (lo != nullptr && (rg_key_max[static_cast<std::size_t>(rg)] < *lo ||
                               *hi < rg_key_min[static_cast<std::size_t>(rg)])) {
           continue;
         }
-        auto batches = arrow_unwrap(
-            reader->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
-        std::uint64_t row = static_cast<std::uint64_t>(row_group_start[static_cast<std::size_t>(rg)]);
-        std::shared_ptr<arrow::RecordBatch> batch;
-        while (true) {
-          arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
-          if (!batch) break;
-          int col = 0;
-          NumericArrayView crop_view(batch->column(col++));
-          NumericArrayView x_view(batch->column(col++));
-          NumericArrayView y_view(batch->column(col++));
-          NumericArrayView z_view(batch->column(col++));
-          NumericArrayView gene_view(batch->column(col++));
-          NumericArrayView cell_view(batch->column(col++));
-          NumericArrayView label_view(batch->column(col++));
-          NumericArrayView margin_view(batch->column(col++));
-          std::shared_ptr<arrow::Array> qv_array;
-          std::shared_ptr<arrow::Array> overlaps_array;
-          std::shared_ptr<arrow::Array> distance_array;
-          std::shared_ptr<arrow::Array> tx_array;
-          if (has_qv) qv_array = batch->column(col++);
-          if (has_overlaps_nucleus) overlaps_array = batch->column(col++);
-          if (has_nucleus_distance) distance_array = batch->column(col++);
-          if (has_tx_id) tx_array = batch->column(col++);
-          NumericArrayView qv_view(qv_array);
-          NumericArrayView overlaps_view(overlaps_array);
-          NumericArrayView distance_view(distance_array);
-          std::optional<StringArrayView> tx_view;
-          if (has_tx_id) tx_view.emplace(tx_array);
-          std::string transcript_id;
-          for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
-            if (!keep.test(row)) continue;
-            const double x = x_view.value(i);
-            const double y = y_view.value(i);
-            const double z = z_view.value(i);
-            const int crop = new_crop_index(crop_view.int_value(i));
-            const TileKey key = tile_key(crop, x, y, z);
-            if (lo != nullptr && (key < *lo || *hi < key)) continue;
-            if (has_tx_id) transcript_id = tx_view->value(i);
-            visit(static_cast<std::int64_t>(row), crop, key, x, y, z,
-                  gene_view.int_value(i), cell_view.int_value(i), label_view.int_value(i),
-                  margin_view.value(i),
-                  has_qv ? qv_view.value(i) : 0.0,
-                  has_overlaps_nucleus ? overlaps_view.int_value(i) : 0,
-                  has_nucleus_distance ? distance_view.value(i) : 0.0,
-                  has_tx_id ? &transcript_id : nullptr);
-          }
-        }
+        wanted.push_back(rg);
       }
+      ordered_parallel<KeptRows>(
+          static_cast<int>(wanted.size()), threads,
+          [&](int worker, int task) {
+            auto& own = kept_readers[static_cast<std::size_t>(worker)];
+            if (!own) own = open_molecules();
+            const int rg = wanted[static_cast<std::size_t>(task)];
+            KeptRows out;
+            auto batches = arrow_unwrap(
+                own->GetRecordBatchReader({rg}, projected), "Get molecules record batch reader");
+            std::uint64_t row = static_cast<std::uint64_t>(row_group_start[static_cast<std::size_t>(rg)]);
+            std::shared_ptr<arrow::RecordBatch> batch;
+            while (true) {
+              arrow_check(batches->ReadNext(&batch), "Read molecules record batch");
+              if (!batch) break;
+              int col = 0;
+              NumericArrayView crop_view(batch->column(col++));
+              NumericArrayView x_view(batch->column(col++));
+              NumericArrayView y_view(batch->column(col++));
+              NumericArrayView z_view(batch->column(col++));
+              NumericArrayView gene_view(batch->column(col++));
+              NumericArrayView cell_view(batch->column(col++));
+              NumericArrayView label_view(batch->column(col++));
+              NumericArrayView margin_view(batch->column(col++));
+              std::shared_ptr<arrow::Array> qv_array;
+              std::shared_ptr<arrow::Array> overlaps_array;
+              std::shared_ptr<arrow::Array> distance_array;
+              std::shared_ptr<arrow::Array> tx_array;
+              if (has_qv) qv_array = batch->column(col++);
+              if (has_overlaps_nucleus) overlaps_array = batch->column(col++);
+              if (has_nucleus_distance) distance_array = batch->column(col++);
+              if (has_tx_id) tx_array = batch->column(col++);
+              NumericArrayView qv_view(qv_array);
+              NumericArrayView overlaps_view(overlaps_array);
+              NumericArrayView distance_view(distance_array);
+              std::optional<StringArrayView> tx_view;
+              if (has_tx_id) tx_view.emplace(tx_array);
+              for (std::int64_t i = 0; i < batch->num_rows(); ++i, ++row) {
+                if (!keep.test(row)) continue;
+                const double x = x_view.value(i);
+                const double y = y_view.value(i);
+                const double z = z_view.value(i);
+                const TileKey key = tile_key(crop_of_parent(crop_view.int_value(i)), x, y, z);
+                if (lo != nullptr && (key < *lo || *hi < key)) continue;
+                out.row.push_back(static_cast<std::int64_t>(row));
+                out.key.push_back(key);
+                out.x.push_back(x);
+                out.y.push_back(y);
+                out.z.push_back(z);
+                out.gene.push_back(gene_view.int_value(i));
+                out.cell.push_back(cell_view.int_value(i));
+                out.label.push_back(label_view.int_value(i));
+                out.margin.push_back(margin_view.value(i));
+                if (has_qv) out.qv.push_back(qv_view.value(i));
+                if (has_overlaps_nucleus) out.overlaps.push_back(overlaps_view.int_value(i));
+                if (has_nucleus_distance) out.distance.push_back(distance_view.value(i));
+                if (has_tx_id) out.transcript_id.push_back(tx_view->value(i));
+              }
+            }
+            return out;
+          },
+          [&](int, KeptRows& rows) {
+            for (std::size_t i = 0; i < rows.row.size(); ++i) {
+              visit(rows.row[i], rows.key[i].crop, rows.key[i], rows.x[i], rows.y[i], rows.z[i],
+                    rows.gene[i], rows.cell[i], rows.label[i], rows.margin[i],
+                    has_qv ? rows.qv[i] : 0.0,
+                    has_overlaps_nucleus ? rows.overlaps[i] : 0,
+                    has_nucleus_distance ? rows.distance[i] : 0.0,
+                    has_tx_id ? &rows.transcript_id[i] : nullptr);
+            }
+          });
     };
 
     if (kept_in_order) {
@@ -3234,7 +3382,7 @@ RunCorrectionResult correct_run(
 
   // The removal file needs the run's manifest on disk; it records its
   // outcome in run.json itself.
-  const auto outcome = write_run_removal_file(paths.root_dir, options.removal_file, 1);
+  const auto outcome = write_run_removal_file(paths.root_dir, options.removal_file, std::max(options.num_threads, 1));
   out_manifest.removal_file_written = outcome.written;
   out_manifest.removal_file_reason = outcome.reason;
 

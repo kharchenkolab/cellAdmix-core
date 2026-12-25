@@ -342,13 +342,21 @@ bool check_case(const std::string& label, const std::filesystem::path& run, cons
   const auto ref = reference_correct(run.string(), old_dir.string(), o, python_semantics);
   RunCorrectionOptions options = o;
   options.annotation_sets_molecule_types = python_semantics;
-  const auto got = correct_run(run.string(), new_dir.string(), options);
-  bool ok = same_outputs(old_dir, new_dir);
-  ok = ok && got.n_removed == ref.n_removed && got.n_members == ref.n_members &&
-      got.vote_histogram == ref.vote_histogram;
-  if (o.limit) {
-    ok = ok && got.limit_amount_molecules == ref.amount && got.limit_cap_molecules == ref.cap &&
-        got.limit_restored == ref.restored;
+  // The correction on one thread and on several: each gives the files of
+  // the in-memory correction.
+  bool ok = true;
+  RunCorrectionResult got;
+  for (const int threads : {1, 3, 8}) {
+    std::filesystem::remove_all(new_dir);
+    options.num_threads = threads;
+    got = correct_run(run.string(), new_dir.string(), options);
+    ok = ok && same_outputs(old_dir, new_dir);
+    ok = ok && got.n_removed == ref.n_removed && got.n_members == ref.n_members &&
+        got.vote_histogram == ref.vote_histogram;
+    if (o.limit) {
+      ok = ok && got.limit_amount_molecules == ref.amount && got.limit_cap_molecules == ref.cap &&
+          got.limit_restored == ref.restored;
+    }
   }
   std::cerr << "  [correction] " << label << ": removed " << got.n_removed << " of " << got.n_molecules
             << (ok ? " (identical)" : " (DIFFERENT)") << "\n";

@@ -264,8 +264,13 @@ struct RunCorrectionOptions {
   // in the range being written.
   std::size_t max_buffered_molecules = std::size_t(1) << 24;
 
+  // Threads that read the molecules (for the votes of the members and for
+  // the writing). The corrected run does not depend on their number.
+  int num_threads = 1;
+
   // Write the corrected run's removal file into out_dir after the run
-  // (write_run_removal_file, on one thread); false removes an existing one.
+  // (write_run_removal_file, on num_threads threads); false removes an
+  // existing one.
   bool removal_file = true;
 };
 
