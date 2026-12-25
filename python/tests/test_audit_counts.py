@@ -169,6 +169,33 @@ class AuditCountsTests(unittest.TestCase):
             self.reports_equal(restored.evaluate(self.realized, yardstick_min_molecules=50),
                                self.core.evaluate(self.realized, yardstick_min_molecules=50))
 
+    def test_labels_looked_up_once_and_neighbors_on_several_threads(self):
+        from celladmix._score_utils import (
+            cell_annotation_labels, source_exposure_counts, source_nearest_distance)
+
+        cells = self.fit.cell_factors()
+        ids = cells["cell_id"].astype(str)
+        direct = lambda ann: [str(ann.get(str(c), None)) for c in ids]
+        series = self.ds.annotation
+        partial = series.iloc[::3]                                    # cells without a label
+        with_missing = series.astype(object).copy()
+        with_missing.iloc[1] = np.nan
+        numbers = pd.Series(np.arange(len(series)) % 3, index=series.index)
+        repeated = pd.concat([series, series.iloc[:5]])               # an index that is not unique
+        for annotation in (series, partial, with_missing, numbers, repeated, dict(series), dict(partial)):
+            self.assertEqual(cell_annotation_labels(ids, annotation), direct(annotation))
+        labels = cell_annotation_labels(ids, series)
+        for k in (6, 30):
+            one, types = source_exposure_counts(cells, series, neighbor_k=k)
+            self.assertGreater(one.sum(), 0)
+            for threads in (2, 5):
+                again, again_types = source_exposure_counts(cells, series, neighbor_k=k, labels=labels,
+                                                            num_threads=threads)
+                np.testing.assert_array_equal(again, one)
+                self.assertEqual(again_types, types)
+        near, near_types = source_nearest_distance(cells, series)
+        np.testing.assert_array_equal(source_nearest_distance(cells, series, labels=labels, num_threads=4)[0], near)
+
     def test_dataset_audit_is_that_of_the_store_matrix(self):
         from celladmix.audit import CellAdmixAudit, _CoreCounts
 

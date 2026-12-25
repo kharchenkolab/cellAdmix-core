@@ -1689,3 +1689,39 @@ TEST_CASE("Cell-by-gene counts collected by row groups equal the counts of the m
   std::filesystem::remove_all(split);
 }
 
+TEST_CASE("The neighbor counts and nearest distances of cells do not depend on the number of threads") {
+  // Cells on a jittered grid with some at the same place, five types and unlabeled cells.
+  std::mt19937 rng(101U);
+  std::uniform_real_distribution<double> jitter(-3.0, 3.0);
+  std::vector<double> x;
+  std::vector<double> y;
+  std::vector<int> codes;
+  for (int i = 0; i < 4000; ++i) {
+    x.push_back(10.0 * (i % 80) + jitter(rng));
+    y.push_back(10.0 * (i / 80) + jitter(rng));
+    codes.push_back(i % 13 == 0 ? -1 : (i * 7 + i / 80) % 5);
+  }
+  for (int i = 0; i < 40; ++i) {   // duplicates of existing positions
+    x.push_back(x[static_cast<std::size_t>(i * 50)]);
+    y.push_back(y[static_cast<std::size_t>(i * 50)]);
+    codes.push_back(i % 5);
+  }
+  for (const int k : {1, 15, 240}) {
+    const DenseMatrix one = cell_neighbor_type_counts(x, y, codes, 5, k, 1);
+    REQUIRE(one.rows() == static_cast<int>(x.size()));
+    double total = 0.0;
+    for (const double v : one.data()) total += v;
+    REQUIRE(total > 0.0);
+    for (const int threads : {2, 7}) {
+      REQUIRE(cell_neighbor_type_counts(x, y, codes, 5, k, threads).data() == one.data());
+    }
+    REQUIRE(cell_neighbor_type_counts(x, y, codes, 5, k).data() == one.data());
+  }
+  const DenseMatrix near = cell_nearest_type_distance(x, y, codes, 6, 1);   // type 5 has no cells
+  REQUIRE(std::isinf(near(0, 5)));
+  REQUIRE(near(0, 0) >= 0.0);
+  for (const int threads : {3, 8}) {
+    REQUIRE(cell_nearest_type_distance(x, y, codes, 6, threads).data() == near.data());
+  }
+}
+

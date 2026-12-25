@@ -136,3 +136,17 @@ test_that("the audit of a dataset is that of the store's matrix", {
   expect_identical(from_dataset$detection_evidence(), from_matrix$detection_evidence())
   expect_identical(from_dataset$exposure(), from_matrix$exposure())
 })
+
+test_that("the neighbor counts and nearest distances do not depend on the number of threads", {
+  s <- audit_counts_state()
+  cells <- s$fit$cell_factors()
+  for (k in c(6L, 30L)) {
+    one <- cellAdmixCore:::.celladmix_source_exposure_counts(cells, s$annotation, k)
+    expect_gt(sum(one$counts), 0)
+    for (threads in c(2L, 5L)) {
+      expect_identical(cellAdmixCore:::.celladmix_source_exposure_counts(cells, s$annotation, k, num_threads = threads), one)
+    }
+  }
+  near <- cellAdmixCore:::.celladmix_source_nearest_distance(cells, s$annotation)
+  expect_identical(cellAdmixCore:::.celladmix_source_nearest_distance(cells, s$annotation, num_threads = 4L), near)
+})
