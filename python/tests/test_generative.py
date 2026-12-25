@@ -1005,7 +1005,9 @@ class AnnotationAgreementTests(unittest.TestCase):
             types = list(profiles)
             m = sp.csr_matrix(np.array([profiles[t] for t in types], dtype=float).T)
             cells = [f"c{i}" for i in range(len(types))]
+            from celladmix.audit import _MatrixCounts
             return SimpleNamespace(_genes=["g1", "g2", "g3"], _cells=cells, _matrix=m,
+                                   _counts=_MatrixCounts(m, ["g1", "g2", "g3"], cells),
                                    _ctypes=pd.Series(types, index=cells))
 
         audits = {"p1a": stub({"A": [90, 5, 5], "B": [5, 90, 5]}),

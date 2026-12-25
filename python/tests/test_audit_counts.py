@@ -196,6 +196,23 @@ class AuditCountsTests(unittest.TestCase):
         near, near_types = source_nearest_distance(cells, series)
         np.testing.assert_array_equal(source_nearest_distance(cells, series, labels=labels, num_threads=4)[0], near)
 
+    def test_type_profiles_of_several_audits_are_those_of_their_matrices(self):
+        from celladmix.collection import CellAdmixCollectionAudit
+
+        both = CellAdmixCollectionAudit(None, {"s1": self.core, "s2": self.matrix})
+        profiles, n_cells = both._type_profiles()
+        matrix = self.matrix._matrix.tocsc()
+        types = self.matrix._ctypes.reindex(pd.Index(np.asarray(self.matrix._cells).astype(str)))
+        self.assertGreater(len(profiles), 2)
+        for (sample, t), profile in profiles.items():
+            cols = np.flatnonzero((types == t).to_numpy())
+            v = np.asarray(matrix[:, cols].sum(axis=1)).ravel()
+            np.testing.assert_array_equal(profile.to_numpy(), v / v.sum())
+            self.assertEqual(n_cells[(sample, t)], len(cols))
+        twice = CellAdmixCollectionAudit(None, {"s1": self.matrix, "s2": self.matrix})
+        frames_equal(self, both.sample_distances(), twice.sample_distances())
+        frames_equal(self, both.annotation_agreement(), twice.annotation_agreement())
+
     def test_dataset_audit_is_that_of_the_store_matrix(self):
         from celladmix.audit import CellAdmixAudit, _CoreCounts
 

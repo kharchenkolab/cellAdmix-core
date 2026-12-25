@@ -121,6 +121,22 @@ test_that("the generative model of the audit of a fit is that of the matrix audi
   expect_identical(s$core$type_profiles_counts(), s$matrix$type_profiles_counts())
 })
 
+test_that("the type profiles of several audits are those of their matrices", {
+  s <- audit_counts_state()
+  sums <- s$core$type_gene_sums()
+  expect_identical(sums, s$matrix$type_gene_sums())
+  tt <- s$matrix$type_profiles_counts()
+  for (t in names(sums$sums)) {
+    of_type <- which(!is.na(tt$cell_types) & tt$cell_types == t)
+    expect_identical(sums$sums[[t]], Matrix::rowSums(tt$counts[, of_type, drop = FALSE]))
+    expect_identical(unname(sums$n_cells[[t]]), length(of_type))
+  }
+  both <- CellAdmixCollectionAudit$new(NULL, list(s1 = s$core, s2 = s$matrix))
+  twice <- CellAdmixCollectionAudit$new(NULL, list(s1 = s$matrix, s2 = s$matrix))
+  expect_identical(both$sample_distances(), twice$sample_distances())
+  expect_identical(both$annotation_agreement(), twice$annotation_agreement())
+})
+
 test_that("the audit of a dataset is that of the store's matrix", {
   s <- audit_counts_state()
   ds <- s$fit$dataset

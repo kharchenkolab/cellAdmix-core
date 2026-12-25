@@ -1268,10 +1268,9 @@ class CellAdmixCollectionAudit:
             genes = pd.Index(np.asarray(audit._genes).astype(str))
             cells = pd.Index(np.asarray(audit._cells).astype(str))
             types = audit._ctypes.reindex(cells)
-            matrix = audit._matrix.tocsc()
             for t in sorted(set(types.dropna()) - {"None"}):
                 cols = np.flatnonzero((types == t).to_numpy())
-                v = np.asarray(matrix[:, cols].sum(axis=1)).ravel()
+                v = np.asarray(audit._counts.gene_sums(cols), dtype=float).ravel()
                 if v.sum() > 0:
                     profiles[(s, t)] = pd.Series(v / v.sum(), index=genes)
                     n_cells[(s, t)] = len(cols)

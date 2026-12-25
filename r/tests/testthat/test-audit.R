@@ -1107,7 +1107,10 @@ test_that("a label nearer to another type than to its counterparts is marked", {
     # one cell per type with the given counts over genes g1..g3
     m <- Matrix::Matrix(do.call(cbind, profiles), sparse = TRUE)
     dimnames(m) <- list(c("g1", "g2", "g3"), paste0("c", seq_along(profiles)))
-    list(type_profiles_counts = function() list(counts = m, cell_types = names(profiles)))
+    list(type_profiles_counts = function() list(counts = m, cell_types = names(profiles)),
+      type_gene_sums = function() list(
+        sums = lapply(stats::setNames(seq_along(profiles), names(profiles)), function(i) m[, i]),
+        n_cells = stats::setNames(rep(1L, length(profiles)), names(profiles))))
   }
   audits <- list(p1a = stub(list(A = c(90, 5, 5), B = c(5, 90, 5))),
     p1b = stub(list(A = c(85, 10, 5), B = c(10, 85, 5))),

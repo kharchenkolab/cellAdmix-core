@@ -1318,10 +1318,9 @@ CellAdmixCollectionAudit <- R6::R6Class(
       # plot_annotation_tree() shows them in a figure.
       profiles <- list()
       for (s in names(self$audits)) {
-        tt <- self$audits[[s]]$type_profiles_counts()
-        ct <- tt$cell_types
-        for (t in sort(unique(ct[!is.na(ct)]))) {
-          v <- Matrix::rowSums(tt$counts[, which(!is.na(ct) & ct == t), drop = FALSE])
+        tt <- self$audits[[s]]$type_gene_sums()
+        for (t in names(tt$sums)) {
+          v <- tt$sums[[t]]
           if (sum(v) > 0) profiles[[paste(s, t, sep = "\r")]] <- v / sum(v)
         }
       }
@@ -1381,13 +1380,12 @@ CellAdmixCollectionAudit <- R6::R6Class(
       }
       prof <- list(); key_s <- character(); key_t <- character(); n_cells <- integer()
       for (s in samples) {
-        tt <- self$audits[[s]]$type_profiles_counts()
-        ct <- tt$cell_types
-        for (t in sort(unique(ct[!is.na(ct) & ct != "None"]))) {
-          v <- Matrix::rowSums(tt$counts[, which(!is.na(ct) & ct == t), drop = FALSE])
+        tt <- self$audits[[s]]$type_gene_sums()
+        for (t in names(tt$sums)) {
+          v <- tt$sums[[t]]
           if (sum(v) > 0) {
             prof[[length(prof) + 1]] <- v / sum(v)
-            key_s <- c(key_s, s); key_t <- c(key_t, t); n_cells <- c(n_cells, sum(!is.na(ct) & ct == t))
+            key_s <- c(key_s, s); key_t <- c(key_t, t); n_cells <- c(n_cells, unname(tt$n_cells[[t]]))
           }
         }
       }

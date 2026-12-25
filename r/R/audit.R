@@ -1007,6 +1007,19 @@ CellAdmixAudit <- R6::R6Class(
       list(counts = counts, cell_types = stats::setNames(unname(ct), colnames(counts)))
     },
 
+    type_gene_sums = function() {
+      # The molecules of each gene summed over the cells of each type (a
+      # list by type, each a vector named by gene) and the types' cell
+      # numbers, for analyses over several audits.
+      cells <- .celladmix_held_cells(private$.counts)
+      ct <- unname(private$.cell_types[cells])
+      ct[ct == "None"] <- NA_character_
+      types <- sort(unique(ct[!is.na(ct)]))
+      of_type <- lapply(stats::setNames(types, types), function(t) which(!is.na(ct) & ct == t))
+      list(sums = lapply(of_type, function(positions) .celladmix_held_gene_sums(private$.counts, positions)),
+        n_cells = lengths(of_type))
+    },
+
     plot_annotation_tree = function(labels = NULL, levels = NULL, ...) {
       # The audit's cell types (or the given labels, for instance the finer
       # labels of a two-level fit) arranged by the distance between their
