@@ -24,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iostream>
+#include <iterator>
 #include <random>
 #include <set>
 #include <sstream>
@@ -929,3 +931,140 @@ TEST_CASE("A removal file carries the states of a correction without the runs an
   fs::remove_all(dir);
   fs::remove_all(c.bundle.dir);
 }
+
+TEST_CASE("A Xenium store is the same on any number of threads") {
+  const auto file_bytes = [](const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  const std::vector<std::string> files = {
+      "genes.parquet", "cells.parquet", "cell_gene_counts.parquet", "molecules.parquet",
+      "cell_offsets.parquet", "source_rows.parquet"};
+  // The bundle of the tests above (transcripts in row groups of 300 rows:
+  // cells and genes first occur in different row groups), and one whose
+  // transcript file also holds overlaps_nucleus as a number and as text,
+  // nucleus_distance, and cell ids that are numbers.
+  const auto plain = make_bundle("celladmix_store_threads");
+  auto with_nucleus = make_bundle("celladmix_store_threads_nucleus");
+  {
+    arrow::UInt64Builder transcript_id;
+    arrow::Int32Builder cell_id;
+    arrow::StringBuilder feature_name, category, overlaps_text;
+    arrow::FloatBuilder x, y, z, qv, distance;
+    arrow::UInt8Builder overlaps;
+    const auto& rows = with_nucleus.rows;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      ok(transcript_id.Append(1000 + i));
+      ok(cell_id.Append(rows[i].cell == "UNASSIGNED" ? -1 : std::stoi(rows[i].cell.substr(4)) + 1));
+      ok(feature_name.Append(rows[i].feature));
+      ok(category.Append(rows[i].category));
+      ok(x.Append(rows[i].x));
+      ok(y.Append(rows[i].y));
+      ok(z.Append(rows[i].z));
+      ok(qv.Append(rows[i].qv));
+      if (i % 17 == 0) ok(overlaps.AppendNull()); else ok(overlaps.Append(static_cast<std::uint8_t>(i % 3 == 0 ? 1 : 0)));
+      ok(distance.Append(static_cast<float>((i % 50) * 0.25)));
+    }
+    const auto table = arrow::Table::Make(
+        arrow::schema({arrow::field("transcript_id", arrow::uint64()), arrow::field("cell_id", arrow::int32()),
+                       arrow::field("feature_name", arrow::utf8()), arrow::field("x_location", arrow::float32()),
+                       arrow::field("y_location", arrow::float32()), arrow::field("z_location", arrow::float32()),
+                       arrow::field("qv", arrow::float32()), arrow::field("codeword_category", arrow::utf8()),
+                       arrow::field("overlaps_nucleus", arrow::uint8()), arrow::field("nucleus_distance", arrow::float32())}),
+        {value_of(transcript_id.Finish()), value_of(cell_id.Finish()), value_of(feature_name.Finish()),
+         value_of(x.Finish()), value_of(y.Finish()), value_of(z.Finish()), value_of(qv.Finish()),
+         value_of(category.Finish()), value_of(overlaps.Finish()), value_of(distance.Finish())});
+    auto sink = value_of(arrow::io::FileOutputStream::Open((with_nucleus.dir / "transcripts.parquet").string()));
+    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), sink, 257));
+    ok(sink->Close());
+    fs::remove(with_nucleus.dir / "cells.parquet");
+  }
+  struct Variant {
+    const Bundle* bundle;
+    double min_qv;
+    std::vector<CropBox> crops;
+    std::vector<std::string> cell_filter;
+    bool keep_unassigned;
+  };
+  CropBox left;
+  left.crop_id = "left";
+  left.xmin = 0.0; left.xmax = 60.0; left.ymin = 0.0; left.ymax = 200.0;
+  CropBox right;
+  right.crop_id = "right";
+  right.xmin = 80.0; right.xmax = 130.0; right.ymin = 0.0; right.ymax = 200.0;
+  std::vector<std::string> some_cells;
+  for (int c = 0; c < 120; c += 3) some_cells.push_back("cell" + std::to_string(c));
+  const std::vector<Variant> variants = {
+      {&plain, -1.0, {}, {}, false},
+      {&plain, 20.0, {left, right}, {}, false},
+      {&plain, -1.0, {}, some_cells, false},
+      {&plain, 12.0, {}, {}, true},
+      {&with_nucleus, -1.0, {}, {}, false},
+      {&with_nucleus, 15.0, {right}, {}, false},
+  };
+  int v = 0;
+  for (const auto& variant : variants) {
+    std::vector<std::string> first;
+    std::size_t n_molecules = 0;
+    for (const int threads : {1, 2, 3, 8}) {
+      const auto dir = scratch_dir("celladmix_store_threads_" + std::to_string(v) + "_" + std::to_string(threads));
+      XeniumLoadOptions load;
+      load.min_qv = variant.min_qv;
+      load.crops = variant.crops;
+      load.cell_filter = variant.cell_filter;
+      load.keep_unassigned = variant.keep_unassigned;
+      int progress_lines = 0;
+      load.progress = [&](const std::string&, double) { ++progress_lines; };
+      InputStoreBuildOptions options;
+      options.store_dir = (dir / "input_store").string();
+      options.parquet_row_group_size = 512;
+      options.num_threads = threads;
+      const auto manifest = build_xenium_input_store(variant.bundle->dir.string(), load, options);
+      REQUIRE(progress_lines > 2);
+      std::vector<std::string> bytes;
+      for (const auto& name : files) bytes.push_back(file_bytes(dir / "input_store" / name));
+      if (threads == 1) {
+        first = bytes;
+        n_molecules = manifest.n_molecules;
+        REQUIRE(n_molecules > 500);
+        REQUIRE(manifest.has_overlaps_nucleus == (variant.bundle == &with_nucleus));
+      } else {
+        REQUIRE(manifest.n_molecules == n_molecules);
+        for (std::size_t i = 0; i < files.size(); ++i) {
+          if (bytes[i] != first[i]) std::cerr << "  [differs between thread counts] variant " << v << " " << files[i] << "\n";
+          REQUIRE(bytes[i] == first[i]);
+        }
+      }
+      fs::remove_all(dir);
+    }
+    ++v;
+  }
+  // The stores hold what the rows say: the first variant against the rows.
+  {
+    const auto dir = scratch_dir("celladmix_store_threads_check");
+    XeniumLoadOptions load;
+    InputStoreBuildOptions options;
+    options.store_dir = (dir / "input_store").string();
+    options.num_threads = 4;
+    build_xenium_input_store(plain.dir.string(), load, options);
+    const auto data = load_input_store_data(options.store_dir);
+    const auto want = expected_in_store(plain.rows, -1.0, -1e9, 1e9);
+    // molecules in the order of the file get their obs_id in that order,
+    // cells and genes their index at their first molecule
+    std::vector<std::string> cells, genes;
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < plain.rows.size(); ++i) {
+      if (!want[i]) continue;
+      ++kept;
+      if (std::find(cells.begin(), cells.end(), plain.rows[i].cell) == cells.end()) cells.push_back(plain.rows[i].cell);
+      if (std::find(genes.begin(), genes.end(), plain.rows[i].feature) == genes.end()) genes.push_back(plain.rows[i].feature);
+    }
+    REQUIRE(data.transcripts.size() == kept);
+    REQUIRE(data.cells.cell_ids == cells);
+    REQUIRE(data.transcripts.genes == genes);
+    fs::remove_all(dir);
+  }
+  fs::remove_all(plain.dir);
+  fs::remove_all(with_nucleus.dir);
+}
+

@@ -1,6 +1,7 @@
 // Normalized disk-backed input store for source-independent downstream access.
 
 #include "celladmix/input_store.hpp"
+#include "celladmix/parallel.hpp"
 
 #include "celladmix/cell_gene_counts.hpp"
 
@@ -1142,6 +1143,52 @@ struct StringArrayView {
   }
 };
 
+// The values of a string column of a batch as codes: rows with equal values
+// have equal codes, numbered in the order in which the values first occur
+// (a missing value is the empty string). A column read as a dictionary is
+// coded per dictionary entry, any other per distinct string.
+struct BatchStringCodes {
+  std::vector<std::int32_t> code;      // per row
+  std::vector<std::string> values;     // per code
+
+  explicit BatchStringCodes(const std::shared_ptr<arrow::Array>& array) {
+    const StringArrayView view(array);
+    const std::int64_t n = array->length();
+    code.resize(static_cast<std::size_t>(n));
+    if (view.dict_arr != nullptr) {
+      std::vector<std::int32_t> by_entry(static_cast<std::size_t>(view.dict_arr->dictionary()->length()), -1);
+      std::int32_t null_code = -1;
+      for (std::int64_t i = 0; i < n; ++i) {
+        if (view.dict_arr->IsNull(i)) {
+          if (null_code < 0) {
+            null_code = static_cast<std::int32_t>(values.size());
+            values.emplace_back();
+          }
+          code[static_cast<std::size_t>(i)] = null_code;
+          continue;
+        }
+        auto& entry = by_entry[static_cast<std::size_t>(view.dict_indices.int64_value(i))];
+        if (entry < 0) {
+          entry = static_cast<std::int32_t>(values.size());
+          values.push_back(view.value(i));
+        }
+        code[static_cast<std::size_t>(i)] = entry;
+      }
+      return;
+    }
+    std::unordered_map<std::string, std::int32_t> by_value;
+    for (std::int64_t i = 0; i < n; ++i) {
+      std::string value = view.value(i);
+      auto it = by_value.find(value);
+      if (it == by_value.end()) {
+        it = by_value.emplace(value, static_cast<std::int32_t>(values.size())).first;
+        values.push_back(std::move(value));
+      }
+      code[static_cast<std::size_t>(i)] = it->second;
+    }
+  }
+};
+
 std::size_t find_first_field(
     const std::shared_ptr<arrow::Schema>& schema,
     const std::vector<std::string>& candidates,
@@ -1750,9 +1797,25 @@ class EncodedMoleculeAccumulator {
       const std::string& fov_id = "") {
     const int gene_id = add_gene(gene);
     const int cell_id_int = add_cell(cell_id, crop_id, cell_type, sample_id, fov_id);
+    add_molecule(cell_id_int, gene_id, x, y, z, qv, overlaps_nucleus, nucleus_distance, crop_id);
+  }
+
+  // A molecule of a cell and a gene that add_cell and add_gene have given
+  // their indices.
+  void add_molecule(
+      int cell_id_int,
+      int gene_id,
+      double x,
+      double y,
+      double z,
+      double qv,
+      int overlaps_nucleus,
+      double nucleus_distance,
+      const std::string& crop_id) {
     const auto cell = static_cast<std::size_t>(cell_id_int);
     if (out_.counts.transcript_counts[cell] == std::numeric_limits<int>::max()) {
-      throw std::runtime_error("a cell of the input holds more than 2^31 - 1 molecules: " + cell_id);
+      throw std::runtime_error(
+          "a cell of the input holds more than 2^31 - 1 molecules: " + out_.counts.cells.cell_ids[cell]);
     }
     out_.counts.transcript_counts[cell] += 1;
     sum_x_[cell] += x;
@@ -1798,7 +1861,9 @@ class EncodedMoleculeAccumulator {
     }
   }
 
-  EncodedMoleculeStore finalize() {
+  // The order of the molecules by cell and the cell-gene counts, on up to
+  // num_threads threads; neither depends on the number of threads.
+  EncodedMoleculeStore finalize(int num_threads = 1) {
     const std::size_t n_cells = out_.counts.cells.cell_ids.size();
     const std::size_t n = out_.size();
     for (std::size_t cell = 0; cell < n_cells; ++cell) {
@@ -1809,37 +1874,98 @@ class EncodedMoleculeAccumulator {
     }
     // The molecules ordered by cell and, within a cell, by obs_id: a
     // counting sort over the cell index, which keeps the order of arrival
-    // within each cell.
-    std::vector<std::uint64_t> next(n_cells + 1, 0);
+    // within each cell. The molecules are taken in consecutive parts, one
+    // per thread: the molecules of a cell in an earlier part come before
+    // those in a later one, so each part knows where its molecules of each
+    // cell go once the parts before it have been counted.
+    std::vector<std::uint64_t> first_position(n_cells + 1, 0);   // of each cell in the order by cell
     for (std::size_t cell = 0; cell < n_cells; ++cell) {
-      next[cell + 1] = next[cell] + static_cast<std::uint64_t>(out_.counts.transcript_counts[cell]);
+      first_position[cell + 1] =
+          first_position[cell] + static_cast<std::uint64_t>(out_.counts.transcript_counts[cell]);
     }
     out_.cell_order.assign(n, 0);
-    for (std::size_t i = 0; i < n; ++i) {
-      out_.cell_order[next[static_cast<std::size_t>(out_.cell_idx[i])]++] = i;
+    constexpr std::size_t min_part = 1024;
+    const int parts = static_cast<int>(std::max<std::size_t>(
+        1, std::min<std::size_t>(static_cast<std::size_t>(std::max(num_threads, 1)), n / min_part)));
+    if (parts <= 1) {
+      std::vector<std::uint64_t> next = first_position;
+      for (std::size_t i = 0; i < n; ++i) {
+        out_.cell_order[next[static_cast<std::size_t>(out_.cell_idx[i])]++] = i;
+      }
+    } else {
+      const auto part_begin = [&](int part) { return n / static_cast<std::size_t>(parts) * static_cast<std::size_t>(part); };
+      const auto part_end = [&](int part) { return part + 1 == parts ? n : part_begin(part + 1); };
+      std::vector<std::vector<std::uint64_t>> place(static_cast<std::size_t>(parts));
+      parallelize_on_demand(parts, parts, 1, [&](int, int start, int length) {
+        for (int part = start; part < start + length; ++part) {
+          auto& counted = place[static_cast<std::size_t>(part)];
+          counted.assign(n_cells, 0);
+          for (std::size_t i = part_begin(part); i < part_end(part); ++i) {
+            counted[static_cast<std::size_t>(out_.cell_idx[i])] += 1;
+          }
+        }
+      });
+      for (std::size_t cell = 0; cell < n_cells; ++cell) {
+        std::uint64_t position = first_position[cell];
+        for (int part = 0; part < parts; ++part) {
+          const std::uint64_t in_part = place[static_cast<std::size_t>(part)][cell];
+          place[static_cast<std::size_t>(part)][cell] = position;
+          position += in_part;
+        }
+      }
+      parallelize_on_demand(parts, parts, 1, [&](int, int start, int length) {
+        for (int part = start; part < start + length; ++part) {
+          auto& position = place[static_cast<std::size_t>(part)];
+          for (std::size_t i = part_begin(part); i < part_end(part); ++i) {
+            out_.cell_order[position[static_cast<std::size_t>(out_.cell_idx[i])]++] = i;
+          }
+        }
+      });
     }
     // Cell-gene counts from the molecules of each cell: its genes sorted,
-    // one entry per distinct gene.
+    // one entry per distinct gene. The cells are counted in consecutive
+    // groups on several threads and the groups appended in their order.
     out_.counts.indptr.reserve(n_cells + 1);
     out_.counts.indptr.push_back(0);
-    std::vector<int> genes;
-    std::uint64_t position = 0;
-    for (std::size_t cell = 0; cell < n_cells; ++cell) {
-      const std::uint64_t end = position + static_cast<std::uint64_t>(out_.counts.transcript_counts[cell]);
-      genes.clear();
-      for (; position < end; ++position) {
-        genes.push_back(out_.gene_idx[out_.cell_order[position]]);
-      }
-      std::sort(genes.begin(), genes.end());
-      for (std::size_t i = 0; i < genes.size();) {
-        std::size_t j = i;
-        while (j < genes.size() && genes[j] == genes[i]) ++j;
-        out_.counts.indices.push_back(genes[i]);
-        out_.counts.values.push_back(static_cast<double>(j - i));
-        i = j;
-      }
-      out_.counts.indptr.push_back(static_cast<std::int64_t>(out_.counts.indices.size()));
-    }
+    struct CountedCells {
+      std::vector<int> entries;   // entries of each cell of the group
+      std::vector<int> indices;
+      std::vector<double> values;
+    };
+    constexpr std::size_t group_cells = 2048;
+    const int n_groups = static_cast<int>((n_cells + group_cells - 1) / group_cells);
+    ordered_parallel<CountedCells>(
+        n_groups, std::max(num_threads, 1),
+        [&](int, int group) {
+          CountedCells counted;
+          const std::size_t first = static_cast<std::size_t>(group) * group_cells;
+          const std::size_t last = std::min(n_cells, first + group_cells);
+          std::vector<int> genes;
+          for (std::size_t cell = first; cell < last; ++cell) {
+            genes.clear();
+            for (std::uint64_t position = first_position[cell]; position < first_position[cell + 1]; ++position) {
+              genes.push_back(out_.gene_idx[out_.cell_order[position]]);
+            }
+            std::sort(genes.begin(), genes.end());
+            const std::size_t before = counted.indices.size();
+            for (std::size_t i = 0; i < genes.size();) {
+              std::size_t j = i;
+              while (j < genes.size() && genes[j] == genes[i]) ++j;
+              counted.indices.push_back(genes[i]);
+              counted.values.push_back(static_cast<double>(j - i));
+              i = j;
+            }
+            counted.entries.push_back(static_cast<int>(counted.indices.size() - before));
+          }
+          return counted;
+        },
+        [&](int, CountedCells& counted) {
+          out_.counts.indices.insert(out_.counts.indices.end(), counted.indices.begin(), counted.indices.end());
+          out_.counts.values.insert(out_.counts.values.end(), counted.values.begin(), counted.values.end());
+          for (const int entries : counted.entries) {
+            out_.counts.indptr.push_back(out_.counts.indptr.back() + entries);
+          }
+        });
     out_.has_qv = store_qv_;
     out_.has_overlaps_nucleus = store_overlaps_nucleus_;
     out_.has_nucleus_distance = store_nucleus_distance_;
@@ -2007,9 +2133,18 @@ XeniumParquetCountsResult build_xenium_counts_from_parquet(
   return out;
 }
 
+// The molecules of a Xenium transcript file for a full store. The row groups
+// of the file are read and parsed on num_threads threads, each with a
+// reader of its own: every row group gives the rows it keeps with its own
+// numbering of the cells and genes among them, in the order in which they
+// first occur. The row groups are then taken in the order of the file, where
+// the cells and genes receive their indices in the order of their first
+// molecule and the molecules their obs_id, as a pass over the file in one
+// thread gives them.
 EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
     const std::string& path,
-    const XeniumLoadOptions& options) {
+    const XeniumLoadOptions& options,
+    int num_threads) {
   auto stage_start = std::chrono::steady_clock::now();
   auto emit_progress = [&](const std::string& message) {
     if (!options.progress) return;
@@ -2072,117 +2207,315 @@ EncodedMoleculeStore build_xenium_encoded_store_from_parquet(
   // The high-performance store keeps a stable integer obs_id and avoids
   // materializing per-molecule transcript_id strings.
   out.has_transcript_id = false;
-  SourceRowCursor source_rows(path, row_groups);
+  const auto metadata = reader->parquet_reader()->metadata();
+  std::vector<std::int64_t> group_first_row(static_cast<std::size_t>(metadata->num_row_groups()) + 1, 0);
+  for (int rg = 0; rg < metadata->num_row_groups(); ++rg) {
+    group_first_row[static_cast<std::size_t>(rg) + 1] =
+        group_first_row[static_cast<std::size_t>(rg)] + metadata->RowGroup(rg)->num_rows();
+  }
   out.has_source_rows = true;
-  out.source_rows.assign(static_cast<std::size_t>(source_rows.n_source_rows()), false);
+  out.source_rows.assign(static_cast<std::size_t>(group_first_row.back()), false);
   if (row_groups.empty()) {
     return out;
   }
+  reader.reset();
 
-  auto batch_reader = arrow_unwrap(
-      reader->GetRecordBatchReader(row_groups, projected),
-      "Create Xenium transcript batch reader");
-  std::shared_ptr<arrow::RecordBatch> batch;
+  // String columns are read as dictionaries where the file holds strings:
+  // their values are then examined once per dictionary entry of a batch.
+  std::vector<int> dictionary_columns;
+  {
+    std::vector<std::size_t> string_columns = {gene_col, cell_col};
+    if (use_codeword_category_filter) string_columns.push_back(*codeword_category_col);
+    if (use_is_gene_filter) string_columns.push_back(*is_gene_col);
+    if (overlaps_col.has_value()) string_columns.push_back(*overlaps_col);
+    for (const auto column : string_columns) {
+      const auto type = schema->field(static_cast<int>(column))->type()->id();
+      if (type == arrow::Type::STRING || type == arrow::Type::LARGE_STRING) {
+        dictionary_columns.push_back(static_cast<int>(column));
+      }
+    }
+  }
+  const auto cell_filter = make_string_filter_set(options.cell_filter);
+  const auto gene_filter = make_string_filter_set(options.gene_filter);
+
+  // The rows a row group keeps. Cells, genes and crops are numbered within
+  // the row group in the order of their first kept row.
+  struct ParsedGroup {
+    std::int64_t rows = 0;
+    std::vector<bool> kept;               // per row of the row group
+    std::vector<std::int32_t> cell;       // per kept row: position in `cells`
+    std::vector<std::int32_t> gene;       // position in `genes`
+    std::vector<std::int32_t> crop;       // position in `crops` (0: none); empty when no row lies in a crop
+    std::vector<double> x;
+    std::vector<double> y;
+    std::vector<double> z;
+    std::vector<double> qv;
+    std::vector<std::int8_t> overlaps_nucleus;
+    std::vector<double> nucleus_distance;
+    std::vector<std::string> cells;
+    std::vector<std::string> genes;
+    std::vector<std::string> crops = {std::string()};
+  };
+  const int n_tasks = static_cast<int>(row_groups.size());
+  const int threads = std::max(1, std::min(num_threads, n_tasks));
+  std::vector<std::unique_ptr<parquet::arrow::FileReader>> readers(static_cast<std::size_t>(threads));
+  auto open_reader = [&]() {
+    auto file = arrow_unwrap(arrow::io::ReadableFile::Open(path), "Open Xenium transcript parquet");
+    parquet::ArrowReaderProperties properties;
+    properties.set_use_threads(threads == 1);
+    properties.set_batch_size(65536);
+    for (const int column : dictionary_columns) properties.set_read_dictionary(column, true);
+    parquet::arrow::FileReaderBuilder group_builder;
+    arrow_check(
+        group_builder.Open(file, parquet::default_reader_properties(), metadata),
+        "Open Xenium transcript parquet reader");
+    group_builder.properties(properties);
+    return arrow_unwrap(group_builder.Build(), "Build Xenium transcript parquet reader");
+  };
+
+  auto parse_group = [&](int worker, int task) {
+    auto& group_reader = readers[static_cast<std::size_t>(worker)];
+    if (!group_reader) group_reader = open_reader();
+    const int rg = row_groups[static_cast<std::size_t>(task)];
+    ParsedGroup group;
+    group.rows = group_first_row[static_cast<std::size_t>(rg) + 1] - group_first_row[static_cast<std::size_t>(rg)];
+    group.kept.assign(static_cast<std::size_t>(group.rows), false);
+    std::unordered_map<std::string, std::int32_t> cell_lookup;
+    std::unordered_map<std::string, std::int32_t> gene_lookup;
+    std::unordered_map<std::string, std::int32_t> crop_lookup;
+    auto batch_reader = arrow_unwrap(
+        group_reader->GetRecordBatchReader(std::vector<int>{rg}, projected),
+        "Create Xenium transcript batch reader");
+    std::shared_ptr<arrow::RecordBatch> batch;
+    std::size_t row_in_group = 0;
+    while (true) {
+      arrow_check(batch_reader->ReadNext(&batch), "Read Xenium transcript batch");
+      if (!batch) break;
+      int col = 0;
+      NumericArrayView x_view(batch->column(col++));
+      NumericArrayView y_view(batch->column(col++));
+      std::optional<NumericArrayView> z_view;
+      if (z_col.has_value()) z_view.emplace(batch->column(col++));
+      std::optional<NumericArrayView> qv_view;
+      if (qv_col.has_value()) qv_view.emplace(batch->column(col++));
+      // overlaps_nucleus: a number is read as it is (not zero: 1, zero: 0,
+      // missing: -1, which is what its text gives); text is parsed once per
+      // distinct value.
+      std::optional<StringArrayView> overlaps_view;
+      std::optional<BatchStringCodes> overlaps_codes;
+      std::vector<std::int8_t> overlaps_of_code;
+      if (overlaps_col.has_value()) {
+        const auto& array = batch->column(col++);
+        overlaps_view.emplace(array);
+        if (!overlaps_view->numeric_mode) {
+          overlaps_codes.emplace(array);
+          for (const auto& value : overlaps_codes->values) {
+            overlaps_of_code.push_back(static_cast<std::int8_t>(parse_bool_or_missing(value)));
+          }
+        }
+      }
+      std::optional<NumericArrayView> nucleus_distance_view;
+      if (nucleus_distance_col.has_value()) nucleus_distance_view.emplace(batch->column(col++));
+      const BatchStringCodes gene_codes(batch->column(col++));
+      const BatchStringCodes cell_codes(batch->column(col++));
+      std::optional<BatchStringCodes> category_codes;
+      if (use_codeword_category_filter) category_codes.emplace(batch->column(col++));
+      std::optional<BatchStringCodes> is_gene_codes;
+      if (use_is_gene_filter) is_gene_codes.emplace(batch->column(col++));
+
+      // Per distinct value of the batch: whether it passes the filters on
+      // its own, and its number within the row group once a kept row uses it.
+      std::vector<char> cell_passes(cell_codes.values.size(), 0);
+      for (std::size_t c = 0; c < cell_codes.values.size(); ++c) {
+        const std::string& cell_id = cell_codes.values[c];
+        cell_passes[c] = (options.keep_unassigned || !is_unassigned_cell_id(cell_id)) &&
+            passes_string_filter(cell_id, cell_filter);
+      }
+      std::vector<char> gene_passes(gene_codes.values.size(), 0);
+      for (std::size_t g = 0; g < gene_codes.values.size(); ++g) {
+        const std::string& gene = gene_codes.values[g];
+        gene_passes[g] = !gene.empty() && passes_string_filter(gene, gene_filter);
+      }
+      std::vector<std::int32_t> cell_in_group(cell_codes.values.size(), -1);
+      std::vector<std::int32_t> gene_in_group(gene_codes.values.size(), -1);
+      // Whether a feature is kept depends on its name with its codeword
+      // category or its is_gene value: decided once per combination.
+      std::unordered_map<std::uint64_t, char> feature_kept;
+      const std::string no_value;
+
+      for (std::int64_t row = 0; row < batch->num_rows(); ++row, ++row_in_group) {
+        const double x = x_view.value(row);
+        const double y = y_view.value(row);
+        const double z = z_view.has_value() ? z_view->value(row) : 0.0;
+        if (!passes_union_bounds(x, y, z, bounds)) {
+          continue;
+        }
+        const double qv = qv_view.has_value() ? qv_view->value(row) : 0.0;
+        if (options.min_qv >= 0.0 && qv_view.has_value() &&
+            (!std::isfinite(qv) || qv < options.min_qv)) {
+          continue;
+        }
+        std::int32_t crop = 0;
+        if (!options.crops.empty()) {
+          const std::string crop_id = assign_crop_id(x, y, z, options.crops);
+          if (crop_id.empty()) {
+            continue;
+          }
+          const auto found = crop_lookup.find(crop_id);
+          if (found != crop_lookup.end()) {
+            crop = found->second;
+          } else {
+            crop = static_cast<std::int32_t>(group.crops.size());
+            crop_lookup.emplace(crop_id, crop);
+            group.crops.push_back(crop_id);
+          }
+        }
+        const std::size_t cell_code = static_cast<std::size_t>(cell_codes.code[static_cast<std::size_t>(row)]);
+        if (!cell_passes[cell_code]) {
+          continue;
+        }
+        const std::size_t gene_code = static_cast<std::size_t>(gene_codes.code[static_cast<std::size_t>(row)]);
+        if (!gene_passes[gene_code]) {
+          continue;
+        }
+        if (!options.keep_non_gene) {
+          const std::int32_t category =
+              category_codes.has_value() ? category_codes->code[static_cast<std::size_t>(row)] : -1;
+          const std::int32_t is_gene =
+              is_gene_codes.has_value() ? is_gene_codes->code[static_cast<std::size_t>(row)] : -1;
+          const std::uint64_t key = (static_cast<std::uint64_t>(gene_code) << 32) ^
+              (static_cast<std::uint64_t>(static_cast<std::uint32_t>(category + 1)) << 16) ^
+              static_cast<std::uint64_t>(static_cast<std::uint32_t>(is_gene + 1));
+          auto decided = feature_kept.find(key);
+          if (decided == feature_kept.end()) {
+            const bool keep = xenium_keeps_feature(
+                options,
+                gene_codes.values[gene_code],
+                category >= 0 ? category_codes->values[static_cast<std::size_t>(category)] : no_value,
+                is_gene >= 0 ? is_gene_codes->values[static_cast<std::size_t>(is_gene)] : no_value);
+            decided = feature_kept.emplace(key, keep ? 1 : 0).first;
+          }
+          if (!decided->second) {
+            continue;
+          }
+        }
+        // A kept row: its cell and gene get their numbers within the row
+        // group at their first kept row.
+        std::int32_t& cell = cell_in_group[cell_code];
+        if (cell < 0) {
+          const auto found = cell_lookup.find(cell_codes.values[cell_code]);
+          if (found != cell_lookup.end()) {
+            cell = found->second;
+          } else {
+            cell = static_cast<std::int32_t>(group.cells.size());
+            cell_lookup.emplace(cell_codes.values[cell_code], cell);
+            group.cells.push_back(cell_codes.values[cell_code]);
+          }
+        }
+        std::int32_t& gene = gene_in_group[gene_code];
+        if (gene < 0) {
+          const auto found = gene_lookup.find(gene_codes.values[gene_code]);
+          if (found != gene_lookup.end()) {
+            gene = found->second;
+          } else {
+            gene = static_cast<std::int32_t>(group.genes.size());
+            gene_lookup.emplace(gene_codes.values[gene_code], gene);
+            group.genes.push_back(gene_codes.values[gene_code]);
+          }
+        }
+        group.kept[row_in_group] = true;
+        group.cell.push_back(cell);
+        group.gene.push_back(gene);
+        if (crop != 0 && group.crop.empty()) group.crop.assign(group.cell.size() - 1, 0);
+        if (!group.crop.empty() || crop != 0) group.crop.push_back(crop);
+        group.x.push_back(x);
+        group.y.push_back(y);
+        group.z.push_back(z);
+        if (qv_view.has_value()) group.qv.push_back(qv);
+        if (overlaps_view.has_value()) {
+          std::int8_t overlaps = -1;
+          if (overlaps_view->numeric_mode) {
+            if (overlaps_view->numeric_arr.is_valid(row)) {
+              overlaps = overlaps_view->numeric_arr.value(row) != 0.0 ? 1 : 0;
+            }
+          } else {
+            overlaps = overlaps_of_code[static_cast<std::size_t>(overlaps_codes->code[static_cast<std::size_t>(row)])];
+          }
+          group.overlaps_nucleus.push_back(overlaps);
+        }
+        if (nucleus_distance_view.has_value()) {
+          group.nucleus_distance.push_back(nucleus_distance_view->value(row));
+        }
+      }
+    }
+    if (static_cast<std::int64_t>(row_in_group) != group.rows) {
+      throw std::runtime_error("A row group of the Xenium transcript file delivered another number of rows than it holds");
+    }
+    return group;
+  };
+
   EncodedMoleculeAccumulator accumulator(
       qv_col.has_value(),
       overlaps_col.has_value(),
       nucleus_distance_col.has_value());
-  const auto cell_filter = make_string_filter_set(options.cell_filter);
-  const auto gene_filter = make_string_filter_set(options.gene_filter);
-  int batch_count = 0;
+  int groups_done = 0;
   constexpr std::int64_t progress_row_interval = 1000000;
   std::int64_t next_progress_rows = progress_row_interval;
-  while (true) {
-    arrow_check(batch_reader->ReadNext(&batch), "Read Xenium transcript batch");
-    if (!batch) break;
-    ++batch_count;
-    out.scanned_rows += batch->num_rows();
+  auto last_progress = std::chrono::steady_clock::now();
+  std::vector<int> cell_of_group;
+  std::vector<int> gene_of_group;
+  const double no_distance = std::numeric_limits<double>::quiet_NaN();
+  ordered_parallel<ParsedGroup>(
+      n_tasks, threads, parse_group,
+      [&](int task, ParsedGroup& group) {
+        ++groups_done;
+        out.scanned_rows += group.rows;
+        // The genes and cells of the row group in the order of their first
+        // kept row, which is the order in which a pass over the rows meets
+        // the new ones among them.
+        gene_of_group.clear();
+        for (const auto& gene : group.genes) gene_of_group.push_back(accumulator.add_gene(gene));
+        cell_of_group.clear();
+        for (const auto& cell : group.cells) cell_of_group.push_back(accumulator.add_cell(cell, std::string()));
+        const std::size_t first_row = static_cast<std::size_t>(
+            group_first_row[static_cast<std::size_t>(row_groups[static_cast<std::size_t>(task)])]);
+        for (std::size_t row = 0; row < group.kept.size(); ++row) {
+          if (group.kept[row]) out.source_rows[first_row + row] = true;
+        }
+        const std::size_t n_kept = group.cell.size();
+        for (std::size_t i = 0; i < n_kept; ++i) {
+          accumulator.add_molecule(
+              cell_of_group[static_cast<std::size_t>(group.cell[i])],
+              gene_of_group[static_cast<std::size_t>(group.gene[i])],
+              group.x[i],
+              group.y[i],
+              group.z[i],
+              group.qv.empty() ? 0.0 : group.qv[i],
+              group.overlaps_nucleus.empty() ? -1 : static_cast<int>(group.overlaps_nucleus[i]),
+              group.nucleus_distance.empty() ? no_distance : group.nucleus_distance[i],
+              group.crops[group.crop.empty() ? 0 : static_cast<std::size_t>(group.crop[i])]);
+        }
+        out.kept_rows += static_cast<std::int64_t>(n_kept);
+        // A line for the first row group, then when another million rows
+        // has been scanned and ten seconds have passed since the last line.
+        if (options.progress) {
+          const auto now = std::chrono::steady_clock::now();
+          const bool due = out.scanned_rows >= next_progress_rows &&
+              std::chrono::duration<double>(now - last_progress).count() >= 10.0;
+          if (groups_done == 1 || due || groups_done == n_tasks) {
+            emit_progress(
+                "Scanned full-store transcript row groups: " + std::to_string(groups_done) + " of " +
+                std::to_string(n_tasks) + ", rows=" + std::to_string(out.scanned_rows) +
+                ", kept=" + std::to_string(out.kept_rows));
+            last_progress = now;
+          }
+          while (next_progress_rows <= out.scanned_rows) {
+            next_progress_rows += progress_row_interval;
+          }
+        }
+      });
 
-    int col = 0;
-    NumericArrayView x_view(batch->column(col++));
-    NumericArrayView y_view(batch->column(col++));
-    std::optional<NumericArrayView> z_view;
-    if (z_col.has_value()) z_view.emplace(batch->column(col++));
-    std::optional<NumericArrayView> qv_view;
-    if (qv_col.has_value()) qv_view.emplace(batch->column(col++));
-    std::optional<StringArrayView> overlaps_view;
-    if (overlaps_col.has_value()) overlaps_view.emplace(batch->column(col++));
-    std::optional<NumericArrayView> nucleus_distance_view;
-    if (nucleus_distance_col.has_value()) nucleus_distance_view.emplace(batch->column(col++));
-    StringArrayView gene_view(batch->column(col++));
-    StringArrayView cell_view(batch->column(col++));
-    std::optional<StringArrayView> codeword_category_view;
-    if (use_codeword_category_filter) codeword_category_view.emplace(batch->column(col++));
-    std::optional<StringArrayView> is_gene_view;
-    if (use_is_gene_filter) is_gene_view.emplace(batch->column(col++));
-
-    for (int64_t row = 0; row < batch->num_rows(); ++row) {
-      const std::int64_t source_row = source_rows.next();
-      const double x = x_view.value(row);
-      const double y = y_view.value(row);
-      const double z = z_view.has_value() ? z_view->value(row) : 0.0;
-      if (!passes_union_bounds(x, y, z, bounds)) {
-        continue;
-      }
-      const double qv = qv_view.has_value() ? qv_view->value(row) : 0.0;
-      if (options.min_qv >= 0.0 && qv_view.has_value() &&
-          (!std::isfinite(qv) || qv < options.min_qv)) {
-        continue;
-      }
-      const std::string crop_id = assign_crop_id(x, y, z, options.crops);
-      if (!options.crops.empty() && crop_id.empty()) {
-        continue;
-      }
-      const std::string cell_id = cell_view.value(row);
-      if (!options.keep_unassigned && is_unassigned_cell_id(cell_id)) {
-        continue;
-      }
-      if (!passes_string_filter(cell_id, cell_filter)) {
-        continue;
-      }
-      const std::string gene = gene_view.value(row);
-      if (gene.empty()) {
-        continue;
-      }
-      if (!options.keep_non_gene &&
-          !xenium_keeps_feature(
-              options,
-              gene,
-              codeword_category_view.has_value() ? codeword_category_view->value(row) : std::string(),
-              is_gene_view.has_value() ? is_gene_view->value(row) : std::string())) {
-        continue;
-      }
-      if (!passes_string_filter(gene, gene_filter)) {
-        continue;
-      }
-      out.source_rows[static_cast<std::size_t>(source_row)] = true;
-      accumulator.add_transcript(
-          cell_id,
-          gene,
-          x,
-          y,
-          z,
-          qv,
-          overlaps_view.has_value() ? parse_bool_or_missing(overlaps_view->value(row)) : -1,
-          nucleus_distance_view.has_value()
-              ? nucleus_distance_view->value(row)
-              : std::numeric_limits<double>::quiet_NaN(),
-          crop_id);
-      ++out.kept_rows;
-    }
-
-    if (options.progress && (out.scanned_rows >= next_progress_rows || batch_count == 1)) {
-      emit_progress(
-          "Scanned full-store transcript batches: " + std::to_string(batch_count) +
-          ", rows=" + std::to_string(out.scanned_rows) +
-          ", kept=" + std::to_string(out.kept_rows));
-      while (next_progress_rows <= out.scanned_rows) {
-        next_progress_rows += progress_row_interval;
-      }
-    }
-  }
-
-  auto encoded = accumulator.finalize();
+  auto encoded = accumulator.finalize(num_threads);
   encoded.has_z = out.has_z;
   encoded.has_qv = out.has_qv;
   encoded.has_transcript_id = out.has_transcript_id;
@@ -2874,12 +3207,14 @@ void write_molecules(
 
 // molecules.parquet and cell_offsets.parquet of a store: the molecules by
 // cell and, within a cell, by obs_id, written in pieces gathered from the
-// columns held in reading order.
+// columns held in reading order. Up to four pieces are gathered at a time on
+// threads of their own; they are written in their order by this thread.
 void write_encoded_molecules(
     const std::filesystem::path& path,
     const std::filesystem::path& offsets_path,
     const EncodedMoleculeStore& store,
-    int row_group_size) {
+    int row_group_size,
+    int num_threads = 1) {
   const std::size_t n = store.size();
   if (store.cell_order.size() != n) {
     throw std::runtime_error("the molecules of the store being written have not been ordered by cell");
@@ -2955,9 +3290,14 @@ void write_encoded_molecules(
     return arrays;
   };
   const std::size_t piece = static_cast<std::size_t>(writer.piece_rows());
-  for (std::size_t start = 0; start < n; start += piece) {
-    writer.write(write_piece(start, std::min(n, start + piece)));
-  }
+  using PieceArrays = std::vector<std::shared_ptr<arrow::Array>>;
+  ordered_parallel<PieceArrays>(
+      static_cast<int>((n + piece - 1) / piece), std::min(std::max(num_threads, 1), 4),
+      [&](int, int task) {
+        const std::size_t start = static_cast<std::size_t>(task) * piece;
+        return write_piece(start, std::min(n, start + piece));
+      },
+      [&](int, PieceArrays& arrays) { writer.write(arrays); });
   writer.close(write_piece(0, 0));
 
   // Row range of each cell: consecutive, in cell order; a cell without
@@ -3362,7 +3702,8 @@ InputStoreManifest write_encoded_full_store(
       paths.molecules_parquet,
       paths.cell_offsets_parquet,
       encoded,
-      options.parquet_row_group_size);
+      options.parquet_row_group_size,
+      options.num_threads);
 
   InputStoreManifest manifest;
   manifest.root_dir = paths.root_dir;
@@ -3536,7 +3877,8 @@ InputStoreManifest build_xenium_input_store(
   }
 
   if (store_options.materialize_molecules && use_parquet) {
-    auto encoded = build_xenium_encoded_store_from_parquet(transcripts_parquet, load_options);
+    auto encoded = build_xenium_encoded_store_from_parquet(
+        transcripts_parquet, load_options, std::max(store_options.num_threads, 1));
     if (load_options.read_cells) {
       enrich_counts_from_cells_parquet(encoded.counts, cells_parquet);
     }
