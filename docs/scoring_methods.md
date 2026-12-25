@@ -802,6 +802,10 @@ of all molecules gives. Each step holds the following.
 - **Position statistics and cell factor fractions.** Sums per cell type and
   factor, or per cell and factor, accumulated while the molecules are read.
 - **Correction.** One bit per molecule and a bounded buffer of output rows.
+  The molecules are read on the dataset's threads, for the votes of the
+  members and again for the writing; the votes are counted, and the rows
+  put in the tile order of the corrected run and written, by one thread
+  that takes the row groups in their order.
   The removal file written with the corrected run
   ([interface.md](interface.md#the-removal-file-of-a-corrected-run)) is
   made from the row numbers the runs and the input store record, read
@@ -842,6 +846,41 @@ read as a stream (a Xenium bundle that has `transcripts.csv.gz` but no
 `transcripts.parquet`, or a tabular molecule file with a segmentation mask);
 and the nonzero entries of a count matrix handed to R, whose sparse matrices
 are indexed with 32-bit integers.
+
+### Threads of the Store Build and the Fit
+
+The store build and the fit use the dataset's threads (`num_threads`), and
+every file they write is the same on any number of threads.
+
+- **Input store.** The row groups of a Parquet transcript file are read and
+  parsed side by side. Cells and genes receive their indices, and molecules
+  their order, as one pass over the file gives them. The molecules are
+  ordered by cell and counted per cell and gene on the threads. The store's
+  Parquet files are encoded by one thread, which takes about half a
+  microsecond per molecule and bounds the time of the build on many threads.
+  A transcript file given as delimited text is read by one thread.
+- **Sampled training rows.** The cells that hold sampled rows are read from
+  the store in ranges, each range by one thread, and the neighborhood of a
+  sampled molecule is searched within its cell as soon as the cell is read.
+  No table of the molecules of those cells is held, so the step needs
+  memory for a few ranges per thread and sets no limit on the size of the
+  cells or of the section.
+- **Factorization.** The restarts (`nmf_n_runs`) run side by side. With more
+  threads than restarts each restart works on its share of the threads. A
+  restart adds its sums in a fixed order, so its result, and with it the
+  whole fit, does not depend on the number of threads.
+- **Molecule blocks.** The molecules are scored, labeled and written in
+  blocks of whole cells of about half a million molecules. Several blocks
+  are in work at a time, one per thread; one thread writes them in their
+  order, which again takes about half a microsecond per molecule.
+
+With `verbose` the steps report their progress about once a minute on
+large inputs: the row groups of the transcript file scanned and the rows
+kept, the sampled training rows done, and the molecule blocks written. The
+final line of the molecule blocks gives the time spent reading, projecting,
+smoothing and writing, each summed over the blocks; with several blocks in
+work at a time the sums exceed the time that passed, which stands at the
+end of the line.
 
 ## Strengths and Weaknesses
 

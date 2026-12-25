@@ -5,8 +5,21 @@
 
 celladmix_simulate_nsclc <- cellAdmixCore:::celladmix_simulate_nsclc
 
+# A Python with pandas and pyarrow (CELLADMIX_PYTHON), to write the Parquet
+# file where the arrow package of R is not installed.
+threads_test_python <- function() {
+  python <- Sys.getenv("CELLADMIX_PYTHON", "")
+  if (!nzchar(python)) return("")
+  ok <- suppressWarnings(system2(python, c("-c", shQuote("import pandas, pyarrow")),
+    stdout = FALSE, stderr = FALSE))
+  if (identical(as.integer(ok), 0L)) python else ""
+}
+
 test_that("the files of a store, a fit and a correction are the same on any number of threads", {
-  skip_if_not_installed("arrow")
+  python <- threads_test_python()
+  has_arrow <- requireNamespace("arrow", quietly = TRUE)
+  skip_if(!has_arrow && !nzchar(python),
+    "neither the arrow package nor CELLADMIX_PYTHON with pandas and pyarrow is available")
   td <- tempfile("xenium_threads_mock_")
   sim <- celladmix_simulate_nsclc(
     transcripts_per_cell = 60L,
@@ -17,10 +30,18 @@ test_that("the files of a store, a fit and a correction are the same on any numb
   # The transcripts as a Parquet file in row groups of 500 rows, the form
   # the store builder parses on several threads.
   text <- file.path(td, "transcripts.csv.gz")
-  arrow::write_parquet(utils::read.csv(gzfile(text), stringsAsFactors = FALSE),
-    file.path(td, "transcripts.parquet"), chunk_size = 500L)
+  parquet <- file.path(td, "transcripts.parquet")
+  if (has_arrow) {
+    arrow::write_parquet(utils::read.csv(gzfile(text), stringsAsFactors = FALSE), parquet, chunk_size = 500L)
+  } else {
+    status <- system2(python, c("-c", shQuote(paste0(
+      "import pandas as pd, pyarrow as pa, pyarrow.parquet as pq; ",
+      "pq.write_table(pa.Table.from_pandas(pd.read_csv('", text, "'), preserve_index=False), '",
+      parquet, "', row_group_size=500)"))))
+    expect_equal(as.integer(status), 0L)
+  }
+  expect_true(file.exists(parquet))
   unlink(text)
-  expect_gt(arrow::ParquetFileReader$create(file.path(td, "transcripts.parquet"))$num_row_groups, 3L)
   annotation <- data.frame(
     cell_id = as.character(sim$cells$cell_id),
     cell_type = as.character(sim$cells$cell_type),
@@ -54,7 +75,7 @@ test_that("the files of a store, a fit and a correction are the same on any numb
       if (basename(f) == "correction_removal.parquet") {
         content <- tempfile()
         on.exit(unlink(content))
-        saveRDS(as.data.frame(arrow::read_parquet(path)), content, compress = FALSE)
+        saveRDS(celladmix_read_correction_source_rows(path)$state, content, compress = FALSE)
         path <- content
       }
       unname(tools::md5sum(path))
